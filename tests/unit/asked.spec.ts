@@ -1,7 +1,7 @@
 // @vitest-environment node
 /** What Claude Code asks its user is told by the report program of its machine, and an answer goes back by the hook that runs beside the question (`cli/asked.mjs`, `cli/ask-hook.sh`). */
 import { spawn, spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, readdirSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest'
 import { asking } from '../../cli/asked.mjs'
@@ -254,8 +254,11 @@ it('hook.mjs flushes >80 KiB answers without pipe truncation, drops corrupt stdi
   const lateRow = await d.told(program)
   process.kill(late.pid, 'SIGSTOP')
   onTestFinished(() => { try { process.kill(late.pid, 'SIGCONT') } catch { /* gone */ } })
+  const lateAns = program.answer(ONE, lateRow.key, PICKED)
+  await new Promise(go => { setTimeout(go, 100) })
   later(30_000)
-  expect(await program.answer(ONE, lateRow.key, PICKED)).toEqual({ ok: false, code: 'failed' })
+  expect(await lateAns).toEqual({ ok: false, code: 'failed' })
+  vi.restoreAllMocks()
   expect(d.files()).toEqual([])
   process.kill(late.pid, 'SIGCONT')
   expect(await late.over).toEqual({ code: 0, out: '' })
@@ -362,5 +365,51 @@ it('hook.mjs requires a fresh on.<pid> mtime (<= 60s abs), survives brief sleep 
   later(10_500)
   await vi.waitFor(() => { expect(statSync(mySign).mtimeMs).toBeGreaterThan(t0 + 9_000) }, { timeout: 5_000, interval: 40 })
   vi.restoreAllMocks()
+
+  // 5. Reporter-side clock dialed back by 15s: Math.abs(now - touched) >= 10s still refreshes on.<pid>
+  const tBeforeBack = statSync(mySign).mtimeMs
+  later(-15_000)
+  await vi.waitFor(() => { expect(statSync(mySign).mtimeMs).toBeLessThan(tBeforeBack - 10_000) }, { timeout: 5_000, interval: 40 })
+  vi.restoreAllMocks()
+
+  // 6. Deleting on.<pid> mid-run or making asking/ unwritable never throws in look() and look() keeps working afterward
+  rmSync(mySign, { force: true })
+  later(12_000)
+  await vi.waitFor(() => { expect(existsSync(mySign)).toBe(true) }, { timeout: 5_000, interval: 40 })
+  vi.restoreAllMocks()
+  // Delete mySign FIRST, then chmod dir to 0o500 so writeFileSync(here) genuinely fails with EACCES on macOS/Linux!
+  rmSync(mySign, { force: true })
+  chmodSync(d.dir, 0o500)
+  onTestFinished(() => { try { chmodSync(d.dir, 0o700) } catch { /* gone */ } })
+  later(25_000)
+  await new Promise(r => { setTimeout(r, 150) }) // several look() ticks while dir is read-only — EACCES must be caught
+  expect(existsSync(mySign)).toBe(false)
+  vi.restoreAllMocks()
+  chmodSync(d.dir, 0o700)
+  // After dir becomes writable again, look() is still alive: recreates mySign and picks up a real question!
+  later(36_000)
+  await vi.waitFor(() => { expect(existsSync(mySign)).toBe(true) }, { timeout: 5_000, interval: 40 })
+  vi.restoreAllMocks()
+  const afterRo = d.ask({ hook: 'mjs', userProfileOnly: true, tickMs: 15 })
+  await d.told(program)
+  writeFileSync(join(d.dir, `${String(afterRo.pid)}.answer`), okAns)
+  expect(await afterRo.over).toEqual({ code: 0, out: okAns })
   program.end()
+
+  // 7. Intermittent disconnects summing > 60 ticks (5 x 350ms stale bursts separated by 150ms fresh touches:
+  //    each burst <= 23 ticks < 60 even at 15ms/tick, while 5 bursts >= 70 ticks > 60 even under 25ms/tick Linux load)
+  setAgeMs(otherSign, 0)
+  const flaky = d.ask({ hook: 'mjs', userProfileOnly: true, tickMs: 15 })
+  const flakyJson = join(d.dir, `${String(flaky.pid)}.json`)
+  await vi.waitFor(() => { expect(existsSync(flakyJson)).toBe(true) }, { timeout: 5_000 })
+  for (let round = 0; round < 5; round++) {
+    setAgeMs(otherSign, -300_000)
+    await new Promise(r => { setTimeout(r, 350) })
+    setAgeMs(otherSign, 0)
+    await new Promise(r => { setTimeout(r, 150) })
+  }
+  expect(existsSync(flakyJson)).toBe(true)
+  writeFileSync(join(d.dir, `${String(flaky.pid)}.answer`), okAns)
+  expect(await flaky.over).toEqual({ code: 0, out: okAns })
+  expect(d.files()).toEqual([])
 }, 30_000)

@@ -5,8 +5,9 @@
  * kept-words, read-vs-recall race, idempotency, adversarial callers/delegates, and zero plaintext/hash in API & audit.
  */
 import { createHash } from 'node:crypto'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { zstdCompressSync } from 'node:zlib'
 import { expect, it } from 'vitest'
 import { asleep, HAS, host, known, words } from './owner-sessions.ts'
 
@@ -146,18 +147,203 @@ it('handles recall vs read race atomically: never reports recalled:true when ses
   expect(h.has.heard()).toContain('err-msg')
 })
 
-it('recalls an owner saying kept for a sleeping DSH session without waking it unnecessarily', async () => {
-  const h = await host({ home: known() })
-  const voice = h.token('session.owner-voice'), read = h.token('session.read')
-  h.unload()
-  expect(await h.call('POST', 'user/session/prompt', { id: HAS, mode: 'queue', text: 'sleep-secret', speaker: OWNER, request_id: 'r-sleep' }, voice)).toMatchObject({ ok: true, delivered: 'queued' })
-  const page = await h.call('GET', `user/session?id=${HAS}&format=events&limit=10`, undefined, read)
+it('recalls an owner saying kept for a sleeping DSH session without waking it unnecessarily, and replays recalled:true on repeat or after host restart', async () => {
+  const voiceMsg = (delegateId: string) => ({
+    id: 'a2a-owner-voice-kept-sleep', role: 'user',
+    content: [{ type: 'text', text: 'sleep-secret' }],
+    source: { kind: 'user', speaker: OWNER, delegateName: 'voice', delegateId, requestId: 'r-sleep' },
+  })
+  const h = await asleep({ kept: [] })
+  const voice = h.token('session.owner-voice'), otherVoice = h.token('session.owner-voice'), read = h.token('session.read')
+  // Discover voice's delegate id from owner-delegates.json and seed kept-words.json on disk while session stays asleep
+  const delegates = JSON.parse(readFileSync(join(h.home, 'a2a', 'owner-delegates.json'), 'utf8')).delegates as Array<{ id: string; sha256: string }>
+  const voiceId = delegates.find(d => d.sha256 === createHash('sha256').update(voice).digest('hex'))!.id
+  writeFileSync(join(h.home, 'a2a', 'kept-words.json'), JSON.stringify({ [HAS]: [voiceMsg(voiceId)] }))
+  const h1 = await host({ home: h.home, stored: { queued: [], steered: [] } })
+  h1.controller.resolveAgent.mockRejectedValue(new Error('must stay asleep'))
+
+  const page = await h1.call('GET', `user/session?id=${HAS}&format=events&limit=10`, undefined, read)
   expect(page.queued).toEqual([{ text: 'sleep-secret', at: expect.any(Number), request_id: 'r-sleep', said: 'r-sleep' }])
 
-  const rec = await h.call('POST', 'user/session/recall', { id: HAS, said: 'r-sleep', speaker: OWNER, request_id: 'rc-sleep' }, voice)
+  // First recall removes from kept-words.json without waking the session
+  const rec = await h1.call('POST', 'user/session/recall', { id: HAS, said: 'r-sleep', speaker: OWNER, request_id: 'rc-sleep' }, voice)
   expect(rec).toEqual({ status: 200, ok: true, id: HAS, recalled: true, request_id: 'rc-sleep' })
-  const after = await h.call('GET', `user/session?id=${HAS}&format=events&limit=10`, undefined, read)
+  expect(h1.controller.resolveAgent).not.toHaveBeenCalled()
+  const after = await h1.call('GET', `user/session?id=${HAS}&format=events&limit=10`, undefined, read)
   expect(after.queued).toEqual([])
+
+  // Second recall of the same sleeping-kept saying (same and fresh request_id) must return recalled:true, replayed:true (NOT gone)
+  expect(await h1.call('POST', 'user/session/recall', { id: HAS, said: 'r-sleep', speaker: OWNER, request_id: 'rc-sleep' }, voice)).toEqual({ status: 200, ok: true, id: HAS, recalled: true, replayed: true, request_id: 'rc-sleep' })
+  expect(await h1.call('POST', 'user/session/recall', { id: HAS, said: 'r-sleep', speaker: OWNER, request_id: 'rc-sleep-2' }, voice)).toEqual({ status: 200, ok: true, id: HAS, recalled: true, replayed: true, request_id: 'rc-sleep-2' })
+  // Another delegate still gets gone (never leaks replayed)
+  expect(await h1.call('POST', 'user/session/recall', { id: HAS, said: 'r-sleep', speaker: OWNER, request_id: 'rc-sleep-other' }, otherVoice)).toEqual({ status: 200, ok: true, id: HAS, recalled: false, why: 'gone', request_id: 'rc-sleep-other' })
+
+  // After a host restart while the session is still asleep, re-recall still returns recalled:true, replayed:true (and kept-recalled.json holds no plaintext or hash)
+  const recalledDisk = readFileSync(join(h.home, 'a2a', 'kept-recalled.json'), 'utf8')
+  expect(recalledDisk).not.toContain('sleep-secret')
+  expect(recalledDisk).not.toContain(createHash('sha256').update('sleep-secret').digest('hex'))
+  const h2 = await host({ home: h.home, stored: { queued: [], steered: [] } })
+  expect(await h2.call('POST', 'user/session/recall', { id: HAS, said: 'r-sleep', speaker: OWNER, request_id: 'rc-sleep-restart' }, voice)).toEqual({ status: 200, ok: true, id: HAS, recalled: true, replayed: true, request_id: 'rc-sleep-restart' })
+  expect(await h2.call('POST', 'user/session/recall', { id: HAS, said: 'r-sleep', speaker: OWNER, request_id: 'rc-sleep-restart-other' }, otherVoice)).toEqual({ status: 200, ok: true, id: HAS, recalled: false, why: 'gone', request_id: 'rc-sleep-restart-other' })
+})
+
+it('handles corrupt/malformed kept-recalled.json, unwritable dir, >200 eviction cap, and sleeping recall alongside a >2 MiB log', async () => {
+  // 1. Corrupt / malformed kept-recalled.json (non-array value, null/bad elements alongside valid entry) must NEVER 500
+  const homeMalformed = known()
+  mkdirSync(join(homeMalformed, 'a2a'), { recursive: true })
+  const hProbe = await host({ home: homeMalformed })
+  const voice = hProbe.token('session.owner-voice')
+  expect(await hProbe.call('POST', 'user/session/prompt', { id: HAS, mode: 'queue', text: 'probe', speaker: OWNER, request_id: 'r-probe-m' }, voice)).toMatchObject({ ok: true })
+  const delegateId = ((hProbe.has.agent.inbox.nextTurn[0] as unknown as { source?: { delegateId?: string } })?.source?.delegateId) ?? null
+  expect(delegateId).toBeTruthy()
+  writeFileSync(join(homeMalformed, 'a2a', 'kept-recalled.json'), JSON.stringify({
+    [HAS]: [null, 42, {}, { said: 123 }, { said: 'r-valid-kept', delegateId }],
+    'session-bad-1': null,
+    'session-bad-2': 'not-an-array',
+  }), { mode: 0o600 })
+  const hMalformed = await host({ home: homeMalformed, stored: { queued: [], steered: [] } })
+  // Must NOT throw 500 on null/malformed items; valid entry still replays and unknown returns gone
+  expect(await hMalformed.call('POST', 'user/session/recall', { id: HAS, said: 'r-valid-kept', speaker: OWNER, request_id: 'rc-m1' }, voice))
+    .toEqual({ status: 200, ok: true, id: HAS, recalled: true, replayed: true, request_id: 'rc-m1' })
+  expect(await hMalformed.call('POST', 'user/session/recall', { id: HAS, said: 'r-missing-kept', speaker: OWNER, request_id: 'rc-m2' }, voice))
+    .toEqual({ status: 200, ok: true, id: HAS, recalled: false, why: 'gone', request_id: 'rc-m2' })
+
+  // 2. Corrupt JSON syntax in kept-recalled.json is tolerated cleanly
+  const homeSyntax = known()
+  mkdirSync(join(homeSyntax, 'a2a'), { recursive: true })
+  writeFileSync(join(homeSyntax, 'a2a', 'kept-recalled.json'), '{broken json', { mode: 0o600 })
+  const hSyntax = await host({ home: homeSyntax, stored: { queued: [], steered: [] } })
+  const vSyntax = hSyntax.token('session.owner-voice')
+  expect(await hSyntax.call('POST', 'user/session/recall', { id: HAS, said: 'r-any', speaker: OWNER, request_id: 'rc-syn' }, vSyntax))
+    .toEqual({ status: 200, ok: true, id: HAS, recalled: false, why: 'gone', request_id: 'rc-syn' })
+
+  // 3. Per-session >200 cap evicts oldest head + unwritable dir warns and still works in memory + sleeping recall works alongside >2 MiB log
+  const hInit = await asleep({ kept: [] })
+  const homeCap = hInit.home
+  const vCap = hInit.token('session.owner-voice')
+  const delegates = JSON.parse(readFileSync(join(homeCap, 'a2a', 'owner-delegates.json'), 'utf8')).delegates as Array<{ id: string; sha256: string }>
+  const vCapId = delegates.find(d => d.sha256 === createHash('sha256').update(vCap).digest('hex'))!.id
+  // Seed a >2.3 MiB on-disk log for HAS alongside kept-words.json so sleeping recall does NOT depend on log tail
+  const capLogDir = join(homeCap, 'sessions', 'ws-1', HAS)
+  mkdirSync(capLogDir, { recursive: true })
+  const filler = JSON.stringify({ type: 'assistant/text', time: 1_700_000_000_100, data: { text: 'x'.repeat(4000) } })
+  writeFileSync(join(capLogDir, 'session.v1.jsonl'), [JSON.stringify({ type: 'session/header', id: HAS }), ...Array.from({ length: 620 }, () => filler)].join('\n') + '\n', 'utf8')
+  const keptMsgs = Array.from({ length: 205 }, (_, i) => ({
+    id: `a2a-kept-${String(i)}`, role: 'user', content: [{ type: 'text', text: `m-${String(i)}` }],
+    source: { kind: 'user', speaker: OWNER, delegateName: 'voice', delegateId: vCapId, requestId: `r-cap-${String(i)}` },
+  }))
+  writeFileSync(join(homeCap, 'a2a', 'kept-words.json'), JSON.stringify({ [HAS]: keptMsgs }))
+  const hCap = await host({ home: homeCap, stored: { queued: [], steered: [] } })
+  for (let i = 0; i < 205; i++) {
+    const sid = `r-cap-${String(i)}`
+    expect(await hCap.call('POST', 'user/session/recall', { id: HAS, said: sid, speaker: OWNER, request_id: `rc-${String(i)}` }, vCap))
+      .toEqual({ status: 200, ok: true, id: HAS, recalled: true, request_id: `rc-${String(i)}` })
+  }
+  const saved = JSON.parse(readFileSync(join(homeCap, 'a2a', 'kept-recalled.json'), 'utf8')) as Record<string, Array<{ said: string }>>
+  expect(saved[HAS]).toHaveLength(200)
+  expect(saved[HAS]![0]!.said).toBe('r-cap-5')
+  expect(saved[HAS]![199]!.said).toBe('r-cap-204')
+  // Restart with >2 MiB log on disk: newest 200 replay from kept-recalled.json, evicted oldest 5 return gone
+  const hCap2 = await host({ home: homeCap, stored: { queued: [], steered: [] } })
+  expect(await hCap2.call('POST', 'user/session/recall', { id: HAS, said: 'r-cap-204', speaker: OWNER, request_id: 'rc-cap-new' }, vCap))
+    .toEqual({ status: 200, ok: true, id: HAS, recalled: true, replayed: true, request_id: 'rc-cap-new' })
+  expect(await hCap2.call('POST', 'user/session/recall', { id: HAS, said: 'r-cap-0', speaker: OWNER, request_id: 'rc-cap-old' }, vCap))
+    .toEqual({ status: 200, ok: true, id: HAS, recalled: false, why: 'gone', request_id: 'rc-cap-old' })
+
+  // Unwritable a2a directory: falls back to in-memory kept-recalled without throwing
+  const a2aDir = join(homeCap, 'a2a')
+  writeFileSync(join(a2aDir, 'kept-words.json'), JSON.stringify({
+    [HAS]: [{ id: 'a2a-kept-ro', role: 'user', content: [{ type: 'text', text: 'ro-msg' }], source: { kind: 'user', speaker: OWNER, delegateName: 'voice', delegateId: vCapId, requestId: 'r-ro-1' } }],
+  }))
+  const hRo = await host({ home: homeCap, stored: { queued: [], steered: [] } })
+  chmodSync(a2aDir, 0o500)
+  try {
+    expect(await hRo.call('POST', 'user/session/recall', { id: HAS, said: 'r-ro-1', speaker: OWNER, request_id: 'rc-ro-1' }, vCap))
+      .toEqual({ status: 200, ok: true, id: HAS, recalled: true, request_id: 'rc-ro-1' })
+    expect(await hRo.call('POST', 'user/session/recall', { id: HAS, said: 'r-ro-1', speaker: OWNER, request_id: 'rc-ro-2' }, vCap))
+      .toEqual({ status: 200, ok: true, id: HAS, recalled: true, replayed: true, request_id: 'rc-ro-2' })
+  } finally {
+    chmodSync(a2aDir, 0o700)
+  }
+})
+
+it('does not guess canceled queue indices on truncated >2 MiB logs (plain .jsonl and .jsonl.zstd) before session/end-seed, while still recognizing read messages', async () => {
+  const homeDir = known()
+  const h1 = await host({ home: homeDir })
+  const voiceA = h1.token('session.owner-voice')
+  expect(await h1.call('POST', 'user/session/prompt', { id: HAS, mode: 'queue', text: 'probe-id', speaker: OWNER, request_id: 'r-probe-id' }, voiceA)).toMatchObject({ ok: true })
+  const delegateId = ((h1.has.agent.inbox.nextTurn[0] as unknown as { source?: { delegateId?: string } })?.source?.delegateId) ?? null
+  expect(delegateId).toBeTruthy()
+
+  const ownerMsg = (id: string, said: string, text: string) => ({
+    id, role: 'user', content: [{ type: 'text', text }],
+    source: { kind: 'user', speaker: OWNER, delegateId, delegateName: 'voice', requestId: said },
+  })
+  const earlyCancel = ownerMsg('m-early', 'r-early-cancel', 'early owner msg')
+  const preTailResidual = { id: 'm-residual', role: 'user', content: [{ type: 'text', text: 'residual before 2MiB' }], source: { kind: 'a2a-relay' } }
+  const tailUncanceled = ownerMsg('m-tail', 'r-tail-not-canceled', 'tail owner msg')
+  const tailRead = ownerMsg('m-read', 'r-tail-read', 'read owner msg')
+  const padLine = JSON.stringify({ type: 'assistant/text', time: 1_700_000_000_100, data: { text: 'p'.repeat(4000) } })
+
+  // 1) Plain >2.5 MiB .jsonl log with pre-tail queue residuals and splice before any session/end-seed
+  const lines: string[] = [
+    JSON.stringify({ type: 'session/header', id: HAS }),
+    JSON.stringify({ type: 'agent/inbox/spliced', time: 1_700_000_000_001, data: { target: 'next-turn', start: 0, inserted: [earlyCancel, preTailResidual] } }),
+  ]
+  for (let i = 0; i < 620; i++) lines.push(padLine) // ~2.5 MiB > 2 MiB
+  lines.push(
+    JSON.stringify({ type: 'agent/inbox/spliced', time: 1_700_000_000_500, data: { target: 'next-turn', start: 2, inserted: [tailUncanceled] } }),
+    JSON.stringify({ type: 'agent/inbox/spliced', time: 1_700_000_000_501, data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [], outcome: 'canceled' } }),
+    JSON.stringify({ type: 'agent/inbox/spliced', time: 1_700_000_000_502, data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [], outcome: 'canceled' } }),
+    JSON.stringify({ type: 'agent/inbox/spliced', time: 1_700_000_000_503, data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] } }),
+    JSON.stringify({ type: 'user/message', time: 1_700_000_000_504, data: tailRead }),
+  )
+  const sessionsDir = join(homeDir, 'sessions', 'ws-1', HAS)
+  mkdirSync(sessionsDir, { recursive: true })
+  writeFileSync(join(sessionsDir, 'session.v1.jsonl'), lines.join('\n') + '\n', 'utf8')
+
+  const h2 = await host({ home: homeDir, stored: { queued: [], steered: [] } })
+  // Neither `r-tail-not-canceled` nor `r-early-cancel` is guessed as canceled -> both return why:'gone'
+  expect(await h2.call('POST', 'user/session/recall', { id: HAS, said: 'r-tail-not-canceled', speaker: OWNER, request_id: 'rc-tail' }, voiceA))
+    .toEqual({ status: 200, ok: true, id: HAS, recalled: false, why: 'gone', request_id: 'rc-tail' })
+  expect(await h2.call('POST', 'user/session/recall', { id: HAS, said: 'r-early-cancel', speaker: OWNER, request_id: 'rc-early' }, voiceA))
+    .toEqual({ status: 200, ok: true, id: HAS, recalled: false, why: 'gone', request_id: 'rc-early' })
+  // A `user/message` seen in the tail IS still recognized as why:'read'
+  expect(await h2.call('POST', 'user/session/recall', { id: HAS, said: 'r-tail-read', speaker: OWNER, request_id: 'rc-read' }, voiceA))
+    .toEqual({ status: 200, ok: true, id: HAS, recalled: false, why: 'read', request_id: 'rc-read' })
+
+  // 2) Compressed .jsonl.zstd log with >4096 frames (droppedFrames > 0) and pre-seed splice in tail:
+  //    MUST NOT mis-attribute `r-tail-not-canceled` as canceled, and MUST still recognize `r-tail-read` as read!
+  rmSync(join(sessionsDir, 'session.v1.jsonl'), { force: true })
+  const headFrame = zstdCompressSync(Buffer.from(
+    JSON.stringify({ type: 'session/header', id: HAS }) + '\n'
+    + JSON.stringify({ type: 'agent/inbox/spliced', time: 1_700_000_000_001, data: { target: 'next-turn', start: 0, inserted: [earlyCancel, preTailResidual] } }) + '\n',
+    'utf8',
+  ))
+  const padFrame = zstdCompressSync(Buffer.from(JSON.stringify({ type: 'assistant/text', time: 1_700_000_000_100, data: { text: 'z' } }) + '\n', 'utf8'))
+  const tailFrame = zstdCompressSync(Buffer.from([
+    JSON.stringify({ type: 'agent/inbox/spliced', time: 1_700_000_000_500, data: { target: 'next-turn', start: 2, inserted: [tailUncanceled] } }),
+    JSON.stringify({ type: 'agent/inbox/spliced', time: 1_700_000_000_501, data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [], outcome: 'canceled' } }),
+    JSON.stringify({ type: 'agent/inbox/spliced', time: 1_700_000_000_502, data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [], outcome: 'canceled' } }),
+    JSON.stringify({ type: 'agent/inbox/spliced', time: 1_700_000_000_503, data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] } }),
+    JSON.stringify({ type: 'user/message', time: 1_700_000_000_504, data: tailRead }),
+  ].join('\n') + '\n', 'utf8'))
+  const zstdParts: Buffer[] = [headFrame]
+  for (let i = 0; i < 4120; i++) zstdParts.push(padFrame) // > 4096 retained frames!
+  zstdParts.push(tailFrame)
+  writeFileSync(join(sessionsDir, 'session.v1.jsonl.zstd'), Buffer.concat(zstdParts))
+
+  expect(await h2.call('POST', 'user/session/recall', { id: HAS, said: 'r-tail-not-canceled', speaker: OWNER, request_id: 'rc-z-tail' }, voiceA))
+    .toEqual({ status: 200, ok: true, id: HAS, recalled: false, why: 'gone', request_id: 'rc-z-tail' })
+  expect(await h2.call('POST', 'user/session/recall', { id: HAS, said: 'r-early-cancel', speaker: OWNER, request_id: 'rc-z-early' }, voiceA))
+    .toEqual({ status: 200, ok: true, id: HAS, recalled: false, why: 'gone', request_id: 'rc-z-early' })
+  expect(await h2.call('POST', 'user/session/recall', { id: HAS, said: 'r-tail-read', speaker: OWNER, request_id: 'rc-z-read' }, voiceA))
+    .toEqual({ status: 200, ok: true, id: HAS, recalled: false, why: 'read', request_id: 'rc-z-read' })
+
+  // 3) Corrupt/unreadable .jsonl.zstd log falls back cleanly to why:'gone'
+  writeFileSync(join(sessionsDir, 'session.v1.jsonl.zstd'), Buffer.from('not-a-valid-zstd-stream'))
+  expect(await h2.call('POST', 'user/session/recall', { id: HAS, said: 'r-tail-read', speaker: OWNER, request_id: 'rc-z-corrupt' }, voiceA))
+    .toEqual({ status: 200, ok: true, id: HAS, recalled: false, why: 'gone', request_id: 'rc-z-corrupt' })
 })
 
 it('shows kept-words from disk for an unloaded asleep session', async () => {

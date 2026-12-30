@@ -337,14 +337,33 @@ function runWindowsLocksAsync(valid, timeoutMs = WIN_LOCKS_TIMEOUT_MS) {
       resolve({ ok: false, error: 'spawn-failed' })
       return
     }
-    let settled = false, bytes = 0
+    let settled = false, killing = false, bytes = 0
     const chunks = []
     const killClean = () => {
+      if (settled || killing) return
+      killing = true
+      const killDirect = () => { try { child.kill('SIGKILL') } catch { /* already gone */ } }
       const taskkill = join(sysRoot, 'System32', 'taskkill.exe')
       if (child.pid && existsSync(taskkill)) {
-        try { spawn(taskkill, ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }).unref() } catch { /* ignore */ }
+        try {
+          const tk = spawn(taskkill, ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true })
+          let done = false
+          const after = timedOut => {
+            if (done) return
+            done = true
+            clearTimeout(tkTimer)
+            if (timedOut) { try { tk.kill('SIGKILL') } catch { /* already gone */ } }
+            killDirect()
+          }
+          const tkTimer = setTimeout(() => after(true), 2_000)
+          tkTimer.unref?.()
+          tk.once('close', () => after(false))
+          tk.once('error', () => after(false))
+          tk.unref()
+          return
+        } catch { /* fall through to SIGKILL */ }
       }
-      try { child.kill('SIGKILL') } catch { /* already gone */ }
+      killDirect()
     }
     const finish = result => {
       if (settled) return
@@ -358,6 +377,7 @@ function runWindowsLocksAsync(valid, timeoutMs = WIN_LOCKS_TIMEOUT_MS) {
     }, timeoutMs)
     timer.unref?.()
     child.stdout?.on('data', chunk => {
+      if (settled) return
       bytes += chunk.length
       if (bytes > WIN_LOCKS_STDOUT_MAX) {
         killClean()
@@ -523,6 +543,7 @@ export function antigravitySessions(home, skip = [], only = undefined, opts = un
   const shmPresent = rootStat?.isDirectory() === true && regularFile(root, join(root, 'conversation_summaries.db-shm'), DB_MAX_BYTES) !== undefined
   const fingerprint = `${shmPresent ? '1' : '0'}\n${names}`
   const ttlMs = shmPresent || entry.held.size > 0 || entry.lastFailed ? WIN_LOCKS_TTL_MS : WIN_LOCKS_IDLE_TTL_MS
+  const myGen = entry.gen
   return (async () => {
     const nowMs = nowFn()
     const needsRefresh = entry.checkedAt === 0
@@ -531,6 +552,17 @@ export function antigravitySessions(home, skip = [], only = undefined, opts = un
     const activeFlight = entry.inFlight !== undefined && entry.inFlightGen === entry.gen ? entry.inFlight : undefined
     if (needsRefresh || activeFlight !== undefined) {
       let flight = activeFlight
+      if (flight === undefined) {
+        // Wait for any superseded in-flight probe (e.g. after locks dropped to 0 and returned) before spawning a new helper.
+        while (entry.inFlight !== undefined && entry.inFlightGen !== entry.gen) {
+          await entry.inFlight.catch(() => {})
+        }
+        // If locks changed again while waiting (gen incremented), this call's `valid` snapshot is stale — do not launch a probe with it.
+        if (entry.gen !== myGen) {
+          return buildAntigravityRows(home, effectiveWinHeld(entry, valid, nowFn()), skip, true, only)
+        }
+        flight = entry.inFlight !== undefined && entry.inFlightGen === entry.gen ? entry.inFlight : undefined
+      }
       if (flight === undefined) {
         const snapshotValid = valid, snapshotFp = fingerprint, gen = entry.gen
         entry.inFlightGen = gen

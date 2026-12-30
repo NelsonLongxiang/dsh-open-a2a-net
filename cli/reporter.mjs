@@ -222,7 +222,11 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
       }
       return list
     }
-    const extraWithMem = extra.map(withSharedMemory)
+    // Recalling or clearing held/expired messages never types into any window or needs an online native server, so keep `recall` open whenever held items exist.
+    const withHeldRecall = row => (say?.heldQueued(row.id).length ?? 0) > 0 && (row.ways?.recall !== true || (row.mute === 'window' && !typing()))
+      ? { ...row, ...(row.mute === 'window' && !typing() ? { mute: 'off' } : {}), ways: { ...(row.ways ?? {}), recall: true } }
+      : row
+    const extraWithMem = extra.map(list => withSharedMemory(list).map(withHeldRecall))
     /** Whether the owner can speak in its window, or why not. */
     const voice = ({ harness, why, pid }) => {
       if (why === 'exited' || !says || !typing() || process.platform === 'win32') return { mute: why === 'exited' ? why : 'off' }
@@ -237,16 +241,13 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
     const sessions = [...heldRowsWithMem, ...rows.map(({ pid, ...row }) => {
       const mem = row.why === 'exited' ? undefined : measuredMemory(pid)
       const withMem = mem === undefined ? row : { ...row, memory: mem }
-      if (withMem.say === true) return withMem
+      if (withMem.say === true) return withHeldRecall(withMem)
       const heard = sendTo.includes(withMem.harness) ? { mute: withMem.why === 'dialog' || withMem.why === 'exited' ? withMem.why : withMem.harness === 'claude-code' ? 'window' : 'off' } : voice({ ...withMem, pid })
       // Antigravity's windows are answered with keys: only where words can be typed as well.
       const asked = [...(questions?.of(withMem.id) ?? []), ...askedOf(withMem.asks?.(), heard.mute === 'dialog')]
       const built = { ...withMem, ...(asked.length > 0 ? { waiting: [...asked, ...(withMem.waiting ?? [])].slice(0, 16) } : {}), ...heard }
       const withGoal = built.harness === 'claude-code' || built.harness === 'antigravity' ? goalOn(built, built.goals === true) : built
-      // Recalling or clearing held/expired messages never types into any window, so keep `recall` open even under `no-typing` or without `--say`.
-      return withGoal.ways?.recall !== true && (say?.heldQueued(withGoal.id).length ?? 0) > 0
-        ? { ...withGoal, ways: { ...(withGoal.ways ?? {}), recall: true } }
-        : withGoal
+      return withHeldRecall(withGoal)
     })]
     const images = speaking ? { images: true } : {}
     const statsField = sample?.stats !== undefined ? { stats: sample.stats } : {}
@@ -445,7 +446,8 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
         }
         const route = routes.get(id)
         const usesHeld = id.startsWith('pi-web:')
-          || ((id.startsWith('claude-code:') || id.startsWith('antigravity:')) && route?.recall === undefined && (route === undefined || route.console !== undefined))
+          || ((id.startsWith('claude-code:') || id.startsWith('antigravity:')) && route?.recall === undefined
+            && (route === undefined || route.console !== undefined || (say?.heldQueued(id).length ?? 0) > 0 || say?.wasRecalled(id, said, by) === true))
         if (usesHeld) {
           const heldOut = await say?.recallHeld(id, said, by)
           if (heldOut !== undefined) return heldOut
@@ -563,13 +565,15 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
               ? { dest: 'codex' }
               : typeof what.session === 'string' && what.session.startsWith('pi-web:')
                 ? { dest: 'pi-web' }
-                : what.do === 'answer' && typeof what.session === 'string' && what.session.startsWith('claude-code:')
-                  ? (sendTo.includes('claude-code') ? { dest: 'claude-code' } : { dest: 'window' })
-                  : ccWay?.console !== undefined
-                    ? true
-                    : ccWay !== undefined
-                      ? { dest: 'claude-code' }
-                      : { dest: 'window' }
+                : typeof what.session === 'string' && what.session.startsWith('claude-code:')
+                  ? (what.do === 'answer'
+                    ? (sendTo.includes('claude-code') ? { dest: 'claude-code' } : { dest: 'window' })
+                    : ccWay?.console !== undefined
+                      ? true
+                      : (ccWay !== undefined || sendTo.includes('claude-code'))
+                        ? { dest: 'claude-code' }
+                        : { dest: 'window' })
+                  : { dest: 'window' }
           const closed = letIn?.(ask.browser, need)
           if (closed !== undefined) {
             await bring(ask, { did: { ok: false, code: closed.code, ...(closed.confirm !== undefined ? { confirm: closed.confirm } : {}) } }).catch(() => undefined)

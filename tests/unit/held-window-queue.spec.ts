@@ -12,13 +12,14 @@
  * - Adversarial wrong-delegate `by` cannot recall held or lost items
  */
 import { createHash } from 'node:crypto'
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { gunzipSync } from 'node:zlib'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { standingGoals, turnAtRest } from '../../cli/goals.mjs'
 import { HOLD_MS, heldWindowQueue, LOST_KEEP_MS } from '../../cli/held-queue.mjs'
-import { turnWays } from '../../src/machine-reports.ts'
+import { readMachineReport, turnWays } from '../../src/machine-reports.ts'
 import { browserGate, sayer, since } from '../../cli/say.mjs'
 
 const OWNER = { kind: 'owner', id: 'u-1', name: 'Owner' } as const
@@ -501,4 +502,275 @@ describe('reporter-held window queue (TASK-172 Step 2)', () => {
     await Promise.all(make().flushHeld([{ id: CC, state: 'idle' }]))
     expect(typed).toEqual(['win console held'])
   })
+
+  it('Windows --send-to claude-code with no-typing still advertises recall:true and recalls already-held messages (both standalone and real inbox-fallback, including expired lost items)', async () => {
+    const root = tmp('win-cc-notyping-recall-')
+    const home = join(root, 'home'), folder = join(root, 'cli'), winSys = join(root, 'Windows')
+    const psDir = join(winSys, 'System32', 'WindowsPowerShell', 'v1.0')
+    mkdirSync(psDir, { recursive: true })
+    const psHelper = join(root, 'fake-ps.cjs')
+    writeFileSync(psHelper, `console.log(JSON.stringify([{ ProcessId: ${process.pid}, CreationDate: '20261230080000.000000+000' }]));`)
+    writeFileSync(join(psDir, 'powershell.exe'), `#!/bin/sh\nNODE_OPTIONS= exec ${JSON.stringify(process.execPath)} ${JSON.stringify(psHelper)} "$@"\n`, { mode: 0o755 })
+    chmodSync(join(psDir, 'powershell.exe'), 0o755)
+
+    const idStandalone = '11111111-1111-4111-8111-111111111111'
+    const idInbox = '22222222-2222-4222-8222-222222222222'
+    const idNoHeld = '55555555-5555-4555-8555-555555555555'
+    const sessStandalone = `claude-code:${idStandalone}`
+    const sessInbox = `claude-code:${idInbox}`
+    const sessNoHeld = `claude-code:${idNoHeld}`
+    const ccSessions = join(home, '.claude', 'sessions'), ccProj = join(home, '.claude', 'projects', 'demo')
+    mkdirSync(ccSessions, { recursive: true }); mkdirSync(ccProj, { recursive: true }); mkdirSync(folder, { recursive: true })
+    const now = Date.now()
+    // Standalone Claude Code session (no inbox pipe), real registered inbox-capable Claude Code session
+    // (<pid>.json with kind:'interactive', 18-digit procStart, peerProtocol:1, messagingSocketPath, and <pid>.<64hex>.key),
+    // plus a third standalone session with ZERO held messages (must keep mute:'window' and no recall:true!).
+    writeFileSync(join(ccSessions, `${String(process.ppid)}.json`), JSON.stringify({
+      pid: process.ppid, sessionId: idStandalone, name: 'Win Standalone', cwd: 'C:\\work\\a', status: 'idle', statusUpdatedAt: now,
+    }))
+    writeFileSync(join(ccSessions, `${String(process.pid)}.json`), JSON.stringify({
+      pid: process.pid, sessionId: idInbox, name: 'Win Inbox', cwd: 'C:\\work\\b', status: 'idle', statusUpdatedAt: now,
+      kind: 'interactive', procStart: '134115552000000000',
+      peerProtocol: 1, messagingSocketPath: '\\\\.\\pipe\\LOCAL\\cc-msg-' + 'a'.repeat(32),
+    }))
+    writeFileSync(join(ccSessions, `${String(process.pid)}.${'b'.repeat(64)}.key`), 'secret-key')
+    writeFileSync(join(ccSessions, '999998.json'), JSON.stringify({
+      pid: process.ppid, sessionId: idNoHeld, name: 'Win No Held', cwd: 'C:\\work\\c', status: 'idle', statusUpdatedAt: now,
+    }))
+    writeFileSync(join(ccProj, `${idStandalone}.jsonl`), JSON.stringify({ type: 'assistant', timestamp: new Date(now).toISOString(), message: { content: [{ type: 'text', text: 'hi' }] } }) + '\n')
+    writeFileSync(join(ccProj, `${idInbox}.jsonl`), JSON.stringify({ type: 'assistant', timestamp: new Date(now).toISOString(), message: { content: [{ type: 'text', text: 'hi' }] } }) + '\n')
+    writeFileSync(join(ccProj, `${idNoHeld}.jsonl`), JSON.stringify({ type: 'assistant', timestamp: new Date(now).toISOString(), message: { content: [{ type: 'text', text: 'hi' }] } }) + '\n')
+
+    // Put `no-typing` flag + already-held messages (including an EXPIRED `lost` item on sessInbox!) + browser grants
+    const WRONG_DEST_BROWSER = { name: 'WrongDest', mark: 'wrongdest-browser-mark-0001' }
+    const UNAPPROVED_BROWSER = { name: 'Unknown', mark: 'unapproved-browser-mark-0001' }
+    writeFileSync(join(folder, 'no-typing'), '')
+    writeFileSync(join(folder, 'browsers.json'), JSON.stringify({
+      [MARK]: { name: 'Chrome', allowed: true, destinations: ['claude-code'], at: now },
+      [WRONG_DEST_BROWSER.mark]: { name: 'WrongDest', allowed: true, destinations: ['codex'], at: now },
+    }), { mode: 0o600 })
+    writeFileSync(join(folder, 'held-queue.json'), JSON.stringify([
+      { session: sessStandalone, text: 'held standalone secret', at: now, request_id: 'r-stand-1', said: 'r-stand-1', browser: BROWSER, speaker: OWNER, by: 'del-A', atConsole: true },
+      { session: sessInbox, text: 'held inbox secret', at: now, request_id: 'r-inbox-1', said: 'r-inbox-1', browser: BROWSER, speaker: OWNER, by: 'del-A', atConsole: true },
+      { session: sessInbox, text: 'expired inbox secret', at: now - 3_600_000, request_id: 'r-inbox-lost', said: 'r-inbox-lost', browser: BROWSER, speaker: OWNER, by: 'del-A', atConsole: true, lost: 'expired' },
+    ]), { mode: 0o600 })
+
+    const origDesc = Object.getOwnPropertyDescriptor(process, 'platform')!
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true })
+    vi.stubEnv('SystemRoot', winSys)
+    const payloads: Array<{ sessions: Array<Record<string, unknown>> }> = []
+    const waiters = new Map<string, Array<(v: unknown) => void>>()
+    const pending = new Map<string, Array<Record<string, unknown>>>()
+    const replies = new Map<string, (v: Record<string, unknown>) => void>()
+    const sendAsk = (kind: string, ask: Record<string, unknown>): Promise<Record<string, unknown>> => new Promise(resolve => {
+      replies.set(String(ask.id), resolve)
+      const w = waiters.get(kind)?.shift()
+      if (w) w({ ok: true, ask })
+      else { const q = pending.get(kind) ?? []; q.push(ask); pending.set(kind, q) }
+    })
+    const stopCtl = new AbortController()
+    try {
+      vi.resetModules()
+      const { reporter } = await import('../../cli/reporter.mjs')
+      const rep = reporter({
+        call: async (method: string, path: string, body: unknown, _ms?: number, headers: Record<string, string> = {}, signal?: AbortSignal) => {
+          if (method === 'POST' && path === '/__dsh_a2a/user/sessions') {
+            const raw = Buffer.isBuffer(body) ? (headers['Content-Encoding'] === 'gzip' ? gunzipSync(body).toString('utf8') : body.toString('utf8')) : typeof body === 'string' ? body : JSON.stringify(body)
+            payloads.push(JSON.parse(raw) as { sessions: Array<Record<string, unknown>> })
+            return { ok: true }
+          }
+          if (method === 'GET' && path.startsWith('/__dsh_a2a/user/sessions/asked')) {
+            const kind = path.includes('&for=say') ? 'say' : path.includes('&for=does') ? 'does' : 'page'
+            const next = pending.get(kind)?.shift()
+            if (next) return { ok: true, ask: next }
+            return await new Promise(resolve => {
+              const list = waiters.get(kind) ?? []; list.push(resolve); waiters.set(kind, list)
+              const abort = () => { const i = list.indexOf(resolve); if (i >= 0) list.splice(i, 1); resolve({}) }
+              signal?.addEventListener('abort', abort, { once: true })
+              stopCtl.signal.addEventListener('abort', abort, { once: true })
+            })
+          }
+          if (method === 'POST' && path === '/__dsh_a2a/user/sessions/asked') {
+            const raw = Buffer.isBuffer(body) ? (headers['Content-Encoding'] === 'gzip' ? gunzipSync(body).toString('utf8') : body.toString('utf8')) : typeof body === 'string' ? body : JSON.stringify(body)
+            const data = JSON.parse(raw) as Record<string, unknown>
+            replies.get(String(data.ask))?.(data)
+            return { ok: true, taken: true }
+          }
+          return { ok: true }
+        },
+        fails: (m: string) => { throw new Error(m) },
+        homeName: 'test-home',
+        machine: { id: '0123456789ab', name: 'win-box' },
+        home: 'ba9876543210',
+        files: home,
+        folder,
+        says: false,
+        sources: ['claude-code'],
+        sendTo: ['claude-code'],
+        detectOs: async () => ({ os: 'win32', arch: 'x64' }),
+        makeSampler: () => ({ triggerIfDue: () => {}, latest: () => undefined, sampleIfDue: async () => undefined, dispose: () => {} }),
+      })
+
+      const loop = rep.on(60)
+      await vi.waitFor(() => { expect(payloads.length).toBeGreaterThanOrEqual(1); expect(waiters.get('does')?.length ?? 0).toBeGreaterThanOrEqual(1) }, { timeout: 5_000 })
+
+      // Check reported rows through readMachineReport + turnWays:
+      // - sessStandalone & sessInbox (real inbox route, say:true!) MUST advertise recall:true
+      // - sessNoHeld (no held messages under no-typing) MUST stay mute:'window' without recall:true!
+      const parsed = readMachineReport(payloads[0]!)
+      expect(typeof parsed).toBe('object')
+      if (typeof parsed !== 'string') {
+        const byId = new Map(parsed.report.sessions.map(s => [s.id, { ...s, machine: { ...parsed.report.machine, seenAt: now }, reporter: 'r' }]))
+        expect(byId.get(sessStandalone)?.mute).toBe('off')
+        expect(turnWays(byId.get(sessStandalone)!, false, true).recall).toBe(true)
+        // Real inbox route is active on sessInbox: say:true and delivery:'native' prove inbox() matched!
+        expect(byId.get(sessInbox)?.say).toBe(true)
+        expect(byId.get(sessInbox)?.delivery).toBe('native')
+        expect(turnWays(byId.get(sessInbox)!, true, true).recall).toBe(true)
+        // Session with 0 held messages stays mute:'window' without recall:true
+        expect(byId.get(sessNoHeld)?.mute).toBe('window')
+        expect(byId.get(sessNoHeld)?.ways?.recall).toBeUndefined()
+      }
+
+      // Unapproved browser and wrong-destination browser MUST be rejected on does recall!
+      const recUnapproved = await sendAsk('does', { id: 'ask-rec-unapp', browser: UNAPPROVED_BROWSER, request: 'rc-unapp', does: { do: 'recall', session: sessInbox, said: 'r-inbox-1', speaker: OWNER, by: 'del-A' } })
+      expect(recUnapproved.did).toMatchObject({ ok: false })
+      const recWrongDest = await sendAsk('does', { id: 'ask-rec-wdest', browser: WRONG_DEST_BROWSER, request: 'rc-wdest', does: { do: 'recall', session: sessInbox, said: 'r-inbox-1', speaker: OWNER, by: 'del-A' } })
+      expect(recWrongDest.did).toMatchObject({ ok: false })
+
+      // Recall BOTH already-held messages AND the expired `lost` item on the real inbox route (where hasHeld becomes false once r-inbox-1 is gone!)
+      const rec1 = await sendAsk('does', { id: 'ask-rec-1', browser: BROWSER, request: 'rc-1', does: { do: 'recall', session: sessStandalone, said: 'r-stand-1', speaker: OWNER, by: 'del-A' } })
+      expect(rec1.did).toEqual({ ok: true, recalled: true })
+      const rec1Again = await sendAsk('does', { id: 'ask-rec-1b', browser: BROWSER, request: 'rc-1b', does: { do: 'recall', session: sessStandalone, said: 'r-stand-1', speaker: OWNER, by: 'del-A' } })
+      expect(rec1Again.did).toEqual({ ok: true, recalled: true, replayed: true })
+
+      const rec2 = await sendAsk('does', { id: 'ask-rec-2', browser: BROWSER, request: 'rc-2', does: { do: 'recall', session: sessInbox, said: 'r-inbox-1', speaker: OWNER, by: 'del-A' } })
+      expect(rec2.did).toEqual({ ok: true, recalled: true })
+      const rec2Again = await sendAsk('does', { id: 'ask-rec-2b', browser: BROWSER, request: 'rc-2b', does: { do: 'recall', session: sessInbox, said: 'r-inbox-1', speaker: OWNER, by: 'del-A' } })
+      expect(rec2Again.did).toEqual({ ok: true, recalled: true, replayed: true })
+
+      // Now only the EXPIRED `lost` item remains on sessInbox (hasHeld === false, heldQueued.length === 1) -> recall MUST succeed (not no-recall/no-entry)!
+      const recLost = await sendAsk('does', { id: 'ask-rec-lost', browser: BROWSER, request: 'rc-lost', does: { do: 'recall', session: sessInbox, said: 'r-inbox-lost', speaker: OWNER, by: 'del-A' } })
+      expect(recLost.did).toEqual({ ok: true, recalled: true })
+      const recLostAgain = await sendAsk('does', { id: 'ask-rec-lost-b', browser: BROWSER, request: 'rc-lost-b', does: { do: 'recall', session: sessInbox, said: 'r-inbox-lost', speaker: OWNER, by: 'del-A' } })
+      expect(recLostAgain.did).toEqual({ ok: true, recalled: true, replayed: true })
+
+      stopCtl.abort()
+      void loop
+    } finally {
+      stopCtl.abort()
+      Object.defineProperty(process, 'platform', origDesc)
+      vi.unstubAllEnvs()
+      vi.restoreAllMocks()
+    }
+  }, 15_000)
+
+  it('Pi Web server temporarily offline still advertises ways.recall:true on rows with held messages (and omits it on rows without)', async () => {
+    const root = tmp('pi-offline-recall-')
+    const home = join(root, 'home'), folder = join(root, 'cli')
+    const piRoot = join(home, '.pi', 'agent'), piSessDir = join(piRoot, 'sessions', 'proj-1')
+    mkdirSync(piSessDir, { recursive: true }); mkdirSync(folder, { recursive: true })
+    const now = Date.now()
+    const idHeld = '33333333-3333-4333-8333-333333333333'
+    const idEmpty = '44444444-4444-4444-8444-444444444444'
+    const fileHeld = join(piSessDir, `2026-12-30_${idHeld}.jsonl`)
+    const fileEmpty = join(piSessDir, `2026-12-30_${idEmpty}.jsonl`)
+    const piSessionFile = (id: string) => [
+      JSON.stringify({ type: 'session', version: 3, id, timestamp: new Date(now).toISOString(), cwd: '/work/pi-demo' }),
+      JSON.stringify({ type: 'message', id: 'm1', parentId: null, timestamp: new Date(now).toISOString(), message: { role: 'assistant', content: [{ type: 'text', text: 'ok' }], stopReason: 'stop' } }),
+    ].join('\n') + '\n'
+    writeFileSync(fileHeld, piSessionFile(idHeld))
+    writeFileSync(fileEmpty, piSessionFile(idEmpty))
+    writeFileSync(join(piRoot, 'pi-web-session-index.json'), JSON.stringify({
+      version: 1,
+      entries: {
+        [fileHeld]: { info: { id: idHeld, path: fileHeld, name: 'Pi With Held' } },
+        [fileEmpty]: { info: { id: idEmpty, path: fileEmpty, name: 'Pi Without Held' } },
+      },
+    }))
+    // No pi-web-run/*.json -> Pi Web server is temporarily offline!
+    writeFileSync(join(folder, 'browsers.json'), JSON.stringify({ [MARK]: { name: 'Chrome', allowed: true, destinations: ['pi-web'], at: now } }), { mode: 0o600 })
+    writeFileSync(join(folder, 'held-queue.json'), JSON.stringify([
+      { session: `pi-web:${idHeld}`, text: 'pi offline held secret', at: now, request_id: 'r-pi-off-1', said: 'r-pi-off-1', browser: BROWSER, speaker: OWNER, by: 'del-A' },
+    ]), { mode: 0o600 })
+
+    const payloads: Array<{ sessions: Array<Record<string, unknown>> }> = []
+    const waiters = new Map<string, Array<(v: unknown) => void>>()
+    const pending = new Map<string, Array<Record<string, unknown>>>()
+    const replies = new Map<string, (v: Record<string, unknown>) => void>()
+    const sendAsk = (kind: string, ask: Record<string, unknown>): Promise<Record<string, unknown>> => new Promise(resolve => {
+      replies.set(String(ask.id), resolve)
+      const w = waiters.get(kind)?.shift()
+      if (w) w({ ok: true, ask })
+      else { const q = pending.get(kind) ?? []; q.push(ask); pending.set(kind, q) }
+    })
+    const stopCtl = new AbortController()
+    try {
+      vi.resetModules()
+      const { reporter } = await import('../../cli/reporter.mjs')
+      const rep = reporter({
+        call: async (method: string, path: string, body: unknown, _ms?: number, headers: Record<string, string> = {}, signal?: AbortSignal) => {
+          if (method === 'POST' && path === '/__dsh_a2a/user/sessions') {
+            const raw = Buffer.isBuffer(body) ? (headers['Content-Encoding'] === 'gzip' ? gunzipSync(body).toString('utf8') : body.toString('utf8')) : typeof body === 'string' ? body : JSON.stringify(body)
+            payloads.push(JSON.parse(raw) as { sessions: Array<Record<string, unknown>> })
+            return { ok: true }
+          }
+          if (method === 'GET' && path.startsWith('/__dsh_a2a/user/sessions/asked')) {
+            const kind = path.includes('&for=say') ? 'say' : path.includes('&for=does') ? 'does' : 'page'
+            const next = pending.get(kind)?.shift()
+            if (next) return { ok: true, ask: next }
+            return await new Promise(resolve => {
+              const list = waiters.get(kind) ?? []; list.push(resolve); waiters.set(kind, list)
+              const abort = () => { const i = list.indexOf(resolve); if (i >= 0) list.splice(i, 1); resolve({}) }
+              signal?.addEventListener('abort', abort, { once: true })
+              stopCtl.signal.addEventListener('abort', abort, { once: true })
+            })
+          }
+          if (method === 'POST' && path === '/__dsh_a2a/user/sessions/asked') {
+            const raw = Buffer.isBuffer(body) ? (headers['Content-Encoding'] === 'gzip' ? gunzipSync(body).toString('utf8') : body.toString('utf8')) : typeof body === 'string' ? body : JSON.stringify(body)
+            const data = JSON.parse(raw) as Record<string, unknown>
+            replies.get(String(data.ask))?.(data)
+            return { ok: true, taken: true }
+          }
+          return { ok: true }
+        },
+        fails: (m: string) => { throw new Error(m) },
+        homeName: 'test-home',
+        machine: { id: '0123456789ab', name: 'mac-box' },
+        home: 'ba9876543210',
+        files: home,
+        folder,
+        says: false,
+        sources: ['pi-web'],
+        sendTo: ['pi-web'],
+        detectOs: async () => ({ os: process.platform, arch: process.arch }),
+        makeSampler: () => ({ triggerIfDue: () => {}, latest: () => undefined, sampleIfDue: async () => undefined, dispose: () => {} }),
+      })
+
+      const loop = rep.on(60)
+      await vi.waitFor(() => { expect(payloads.length).toBeGreaterThanOrEqual(1); expect(waiters.get('does')?.length ?? 0).toBeGreaterThanOrEqual(1) }, { timeout: 5_000 })
+      const parsed = readMachineReport(payloads[0]!)
+      expect(typeof parsed).toBe('object')
+      if (typeof parsed !== 'string') {
+        const byId = new Map(parsed.report.sessions.map(s => [s.id, { ...s, machine: { ...parsed.report.machine, seenAt: now }, reporter: 'r' }]))
+        expect(byId.get(`pi-web:${idHeld}`)).toBeDefined()
+        expect(byId.get(`pi-web:${idEmpty}`)).toBeDefined()
+        expect(byId.get(`pi-web:${idHeld}`)?.ways?.recall).toBe(true)
+        expect(turnWays(byId.get(`pi-web:${idHeld}`)!, false, true).recall).toBe(true)
+        expect(byId.get(`pi-web:${idEmpty}`)?.ways?.recall).toBeUndefined()
+        expect(turnWays(byId.get(`pi-web:${idEmpty}`)!, false, true).recall).toBe('off')
+      }
+
+      // Exercise real `does` recall while Pi Web server is offline!
+      const recPi = await sendAsk('does', { id: 'ask-pi-1', browser: BROWSER, request: 'rc-pi-1', does: { do: 'recall', session: `pi-web:${idHeld}`, said: 'r-pi-off-1', speaker: OWNER, by: 'del-A' } })
+      expect(recPi.did).toEqual({ ok: true, recalled: true })
+      const recPiAgain = await sendAsk('does', { id: 'ask-pi-2', browser: BROWSER, request: 'rc-pi-2', does: { do: 'recall', session: `pi-web:${idHeld}`, said: 'r-pi-off-1', speaker: OWNER, by: 'del-A' } })
+      expect(recPiAgain.did).toEqual({ ok: true, recalled: true, replayed: true })
+
+      stopCtl.abort()
+      void loop
+    } finally {
+      stopCtl.abort()
+    }
+  }, 15_000)
 })

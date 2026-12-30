@@ -439,16 +439,18 @@ if (delay > 0) setTimeout(finish, delay); else finish();
     // Give the async helper 100ms to spawn and be mid-flight
     await new Promise(r => setTimeout(r, 100))
 
-    // While the 3s PowerShell helper is still running, both Claude Code say AND page flip must finish in < 1000ms!
+    // While the 3s PowerShell helper is still running, Claude Code say, stop, AND page flip must ALL finish in < 1000ms!
     const t0 = performance.now()
-    const [pageRes, sayRes] = await Promise.all([
+    const [pageRes, sayRes, stopRes] = await Promise.all([
       sendAsk('page', { id: 'ask-p1', session: `antigravity:${agyId}`, limit: 10, chars: 200 }),
       sendAsk('say', { id: 'ask-s1', session: `claude-code:${ccId}`, text: 'hello while agy probes', request_id: 'req-fast-1', browser, speaker: { kind: 'owner', id: 'o-1', name: 'Owner' } }),
+      sendAsk('does', { id: 'ask-stop-1', does: { do: 'stop', session: `claude-code:${ccId}` } }),
     ])
     const elapsedMs = performance.now() - t0
     expect(elapsedMs).toBeLessThan(1_000)
     expect((pageRes.page as { events?: unknown[] })?.events).toHaveLength(2)
     expect(sayRes.said).toMatchObject({ delivered: 'steered' })
+    expect(stopRes.did).toEqual({ ok: true, stopped: false })
     expect(existsSync(typedFile)).toBe(true)
 
     // 20 consecutive page flips MUST NOT spawn another PowerShell helper!
@@ -713,6 +715,18 @@ if (mode === 'hang') {
       liveDb.close()
     }
 
+    // Case C: only -wal present WITHOUT -shm: opens via ?immutable=1 so -shm is NOT created and directory stays untouched
+    writeFileSync(`${dbPath}-wal`, '')
+    expect(existsSync(`${dbPath}-wal`)).toBe(true)
+    expect(existsSync(`${dbPath}-shm`)).toBe(false)
+    const beforeWalOnly = snapshotDir(env.agy())
+    const walOnlyRows = report.antigravitySessions(env.home, [], id1)
+    expect(walOnlyRows).toHaveLength(1)
+    expect(walOnlyRows[0]!.name).toBe('WAL 标题')
+    expect(existsSync(`${dbPath}-shm`)).toBe(false)
+    expect(snapshotDir(env.agy())).toEqual(beforeWalOnly)
+    rmSync(`${dbPath}-wal`)
+
     // Standard 2: dangling -wal symlink causes DB to be skipped cleanly (falls back to id instead of DB title)
     env.setShm(true)
     symlinkSync(join(env.root, 'does-not-exist-wal'), `${dbPath}-wal`)
@@ -766,4 +780,216 @@ if (mode === 'hang') {
     expect(failLogs[0]).not.toContain('powershell.exe')
     expect(failLogs[0]).not.toContain(failHome)
   })
+
+  it('killClean lets taskkill /T run against the live child tree before falling back to SIGKILL', async () => {
+    const agyId = '71717171-7171-4717-8717-717171717171'
+    const env = setupWinEnv({ [agyId]: 9201 })
+    env.addConv(agyId, [{ type: 'PLANNER_RESPONSE', content: 'kill order test' }])
+
+    const tkLog = join(env.root, 'taskkill.jsonl')
+    const tkHelper = join(env.root, 'fake-taskkill.cjs')
+    // Fake taskkill.exe: waits 80ms (long enough for a synchronous SIGKILL race to kill the parent first!),
+    // then checks whether target PID is STILL alive when taskkill executes, records it, and kills it.
+    writeFileSync(tkHelper, `const fs = require('node:fs');
+const args = process.argv.slice(2);
+const pidIdx = args.indexOf('/PID');
+const pid = pidIdx >= 0 ? Number(args[pidIdx + 1]) : 0;
+setTimeout(() => {
+  let alive = false;
+  if (pid > 0) { try { process.kill(pid, 0); alive = true; } catch {} }
+  fs.appendFileSync(${JSON.stringify(tkLog)}, JSON.stringify({ args, pid, alive }) + '\\n');
+  if (alive) { try { process.kill(pid, 'SIGKILL'); } catch {} }
+  process.exit(0);
+}, 80);
+`)
+    const sys32 = join(env.winSys, 'System32')
+    writeFileSync(join(sys32, 'taskkill.exe'), `#!/bin/sh\nNODE_OPTIONS= exec ${JSON.stringify(process.execPath)} ${JSON.stringify(tkHelper)} "$@"\n`, { mode: 0o755 })
+    chmodSync(join(sys32, 'taskkill.exe'), 0o755)
+
+    // Make fake powershell.exe hang on windows-locks.ps1 so timeout triggers killClean()
+    const psHelper = join(env.root, 'fake-ps.cjs')
+    writeFileSync(psHelper, `setInterval(() => {}, 60_000);`)
+
+    setWin32(true)
+    vi.stubEnv('SystemRoot', env.winSys)
+    vi.stubEnv('PATH', join(env.root, 'empty-path'))
+    vi.resetModules()
+    const report = await import('../../cli/report.mjs')
+
+    expect(await report.antigravitySessions(env.home, [], undefined, { timeoutMs: 150, log: () => {} })).toEqual([])
+    await vi.waitFor(() => { expect(existsSync(tkLog)).toBe(true) }, { timeout: 2_000 })
+    const rec = JSON.parse(readFileSync(tkLog, 'utf8').trim()) as { args: string[]; pid: number; alive: boolean }
+    expect(rec.args).toEqual(['/PID', String(rec.pid), '/T', '/F'])
+    expect(rec.alive).toBe(true)
+    await vi.waitFor(() => { expect(() => process.kill(rec.pid, 0)).toThrow() }, { timeout: 2_000 })
+  }, 15_000)
+
+  it('waits for an in-flight Windows lock query to finish before starting a new one after locks drop to 0 and return', async () => {
+    const idA = '81818181-8181-4818-8818-818181818181'
+    const idB = '82828282-8282-4828-8828-828282828282'
+    const env = setupWinEnv({ [idA]: 9301, [idB]: 9302 })
+    env.addConv(idA, [{ type: 'PLANNER_RESPONSE', content: 'conv A' }], { title: 'Conv A' })
+    env.addConv(idB, [{ type: 'PLANNER_RESPONSE', content: 'conv B' }], { title: 'Conv B', lock: false })
+
+    const eventsLog = join(env.root, 'concurrency.jsonl')
+    const psHelper = join(env.root, 'fake-ps.cjs')
+    writeFileSync(psHelper, `const fs = require('node:fs'), path = require('node:path'), args = process.argv.slice(2);
+if (!args.some(a => a.endsWith('windows-locks.ps1'))) { console.log('4C4C4544'); process.exit(0); }
+const stdin = fs.readFileSync(0, 'utf8');
+const req = JSON.parse(stdin || '{}');
+const locks = (req.locks || []).map(p => path.basename(p, '.lock')).sort();
+fs.appendFileSync(${JSON.stringify(eventsLog)}, JSON.stringify({ ev: 'start', locks, at: Date.now() }) + '\\n');
+const delay = locks.includes(${JSON.stringify(idA)}) ? 350 : 50;
+setTimeout(() => {
+  const held = JSON.parse(fs.readFileSync(${JSON.stringify(env.statePath)}, 'utf8'));
+  const out = {};
+  for (const b of locks) { if (Object.prototype.hasOwnProperty.call(held, b)) out[b] = held[b]; }
+  fs.appendFileSync(${JSON.stringify(eventsLog)}, JSON.stringify({ ev: 'end', locks, at: Date.now() }) + '\\n');
+  console.log(JSON.stringify(out));
+}, delay);
+`)
+
+    setWin32(true)
+    vi.stubEnv('SystemRoot', env.winSys)
+    vi.stubEnv('PATH', join(env.root, 'empty-path'))
+    vi.resetModules()
+    const report = await import('../../cli/report.mjs')
+
+    // 1. Start probe #1 for idA (takes 350ms)
+    const p1 = report.antigravitySessions(env.home)
+    await vi.waitFor(() => { expect(existsSync(eventsLog)).toBe(true) }, { timeout: 2_000 })
+
+    // 2. While probe #1 is STILL in-flight: drop locks to 0 (bumps gen), then immediately create idB.lock and probe again!
+    rmSync(env.agy('presence', `${idA}.lock`))
+    expect(await report.antigravitySessions(env.home)).toEqual([])
+    writeFileSync(env.agy('presence', `${idB}.lock`), '')
+    const p2 = report.antigravitySessions(env.home)
+
+    const [r1, r2] = await Promise.all([p1, p2])
+    expect(r1).toEqual([]) // idA lock was removed
+    expect(r2.map((r: { id: string }) => r.id)).toEqual([`antigravity:${idB}`])
+
+    // Strict serialization: probe #2 MUST NOT start before probe #1 ends!
+    const trace = readFileSync(eventsLog, 'utf8').trim().split('\n').map(l => JSON.parse(l) as { ev: string; locks: string[] })
+    expect(trace.map(t => `${t.ev}:${t.locks.join(',')}`)).toEqual([
+      `start:${idA}`,
+      `end:${idA}`,
+      `start:${idB}`,
+      `end:${idB}`,
+    ])
+  }, 15_000)
+
+  it('killClean falls back cleanly when taskkill is missing, kills hung taskkill + child after 2s, and never double-spawns on stdout-limit', async () => {
+    const agyId = '72727272-7272-4727-8727-727272727272'
+    const env = setupWinEnv({ [agyId]: 9401 })
+    env.addConv(agyId, [{ type: 'PLANNER_RESPONSE', content: 'killClean edges' }])
+    const sys32 = join(env.winSys, 'System32')
+    const psPidFile = join(env.root, 'ps.pid')
+    const tkPidFile = join(env.root, 'tk.pid')
+    const tkCallsFile = join(env.root, 'tk.calls')
+
+    // Case A: taskkill.exe missing -> SIGKILL still terminates hung PowerShell child
+    const psHelper = join(env.root, 'fake-ps.cjs')
+    writeFileSync(psHelper, `require('node:fs').writeFileSync(${JSON.stringify(psPidFile)}, String(process.pid)); setInterval(() => {}, 60_000);`)
+    rmSync(join(sys32, 'taskkill.exe'), { force: true })
+
+    setWin32(true)
+    vi.stubEnv('SystemRoot', env.winSys)
+    vi.stubEnv('PATH', join(env.root, 'empty-path'))
+    vi.resetModules()
+    const report = await import('../../cli/report.mjs')
+
+    expect(await report.antigravitySessions(env.home, [], undefined, { timeoutMs: 250, log: () => {} })).toEqual([])
+    const pidMissing = Number(readFileSync(psPidFile, 'utf8').trim())
+    expect(pidMissing).toBeGreaterThan(0)
+    await vi.waitFor(() => { expect(() => process.kill(pidMissing, 0)).toThrow() }, { timeout: 2_000 })
+
+    // Case B: taskkill.exe hangs > 2s -> BOTH hung taskkill AND PowerShell child are killed after 2s!
+    const tkHangHelper = join(env.root, 'fake-tk-hang.cjs')
+    writeFileSync(tkHangHelper, `const fs = require('node:fs'); fs.writeFileSync(${JSON.stringify(tkPidFile)}, String(process.pid)); fs.appendFileSync(${JSON.stringify(tkCallsFile)}, 'call\\n'); setInterval(() => {}, 60_000);`)
+    writeFileSync(join(sys32, 'taskkill.exe'), `#!/bin/sh\nNODE_OPTIONS= exec ${JSON.stringify(process.execPath)} ${JSON.stringify(tkHangHelper)} "$@"\n`, { mode: 0o755 })
+    chmodSync(join(sys32, 'taskkill.exe'), 0o755)
+    // Bump fingerprint via a second lock so TTL doesn't skip probe
+    const agyId2 = '73737373-7373-4737-8737-737373737373'
+    env.addConv(agyId2, [{ type: 'PLANNER_RESPONSE', content: 'killClean hang' }])
+
+    expect(await report.antigravitySessions(env.home, [], undefined, { timeoutMs: 250, log: () => {} })).toEqual([])
+    await vi.waitFor(() => { expect(existsSync(tkPidFile)).toBe(true) }, { timeout: 2_000 })
+    const psPidHang = Number(readFileSync(psPidFile, 'utf8').trim())
+    const tkPidHang = Number(readFileSync(tkPidFile, 'utf8').trim())
+    await vi.waitFor(() => {
+      expect(() => process.kill(psPidHang, 0)).toThrow()
+      expect(() => process.kill(tkPidHang, 0)).toThrow()
+    }, { timeout: 5_000 })
+
+    // Case C: stdout-limit flood -> taskkill spawned at most ONCE (no duplicate spawn on subsequent chunks)
+    rmSync(tkCallsFile, { force: true })
+    writeFileSync(psHelper, `const chunk = 'A'.repeat(2 * 1024 * 1024); process.stdout.write(chunk); process.stdout.write(chunk); process.stdout.write(chunk); setTimeout(() => {}, 5000);`)
+    const tkQuickHelper = join(env.root, 'fake-tk-quick.cjs')
+    writeFileSync(tkQuickHelper, `const fs = require('node:fs'); fs.appendFileSync(${JSON.stringify(tkCallsFile)}, 'call\\n'); const args = process.argv.slice(2); const i = args.indexOf('/PID'); if (i >= 0) { try { process.kill(Number(args[i+1]), 'SIGKILL'); } catch {} } process.exit(0);`)
+    writeFileSync(join(sys32, 'taskkill.exe'), `#!/bin/sh\nNODE_OPTIONS= exec ${JSON.stringify(process.execPath)} ${JSON.stringify(tkQuickHelper)} "$@"\n`, { mode: 0o755 })
+    chmodSync(join(sys32, 'taskkill.exe'), 0o755)
+    rmSync(env.agy('presence', `${agyId2}.lock`))
+
+    expect(await report.antigravitySessions(env.home, [], undefined, { timeoutMs: 5_000, log: () => {} })).toEqual([])
+    await vi.waitFor(() => { expect(existsSync(tkCallsFile)).toBe(true) }, { timeout: 2_000 })
+    await new Promise(r => setTimeout(r, 100))
+    expect(readFileSync(tkCallsFile, 'utf8').trim().split('\n')).toHaveLength(1)
+  }, 20_000)
+
+  it('re-checks entry.gen after waiting for a superseded in-flight lock probe so stale valid locks are never probed', async () => {
+    const idA = '83838383-8383-4838-8838-838383838383'
+    const idB = '84848484-8484-4848-8848-848484848484'
+    const idC = '85858585-8585-4858-8858-858585858585'
+    const env = setupWinEnv({ [idA]: 9501, [idB]: 9502, [idC]: 9503 })
+    env.addConv(idA, [{ type: 'PLANNER_RESPONSE', content: 'A' }], { title: 'A' })
+    env.addConv(idB, [{ type: 'PLANNER_RESPONSE', content: 'B' }], { title: 'B', lock: false })
+    env.addConv(idC, [{ type: 'PLANNER_RESPONSE', content: 'C' }], { title: 'C', lock: false })
+
+    const eventsLog = join(env.root, 'gen-recheck.jsonl')
+    const psHelper = join(env.root, 'fake-ps.cjs')
+    writeFileSync(psHelper, `const fs = require('node:fs'), path = require('node:path'), args = process.argv.slice(2);
+if (!args.some(a => a.endsWith('windows-locks.ps1'))) { console.log('4C4C4544'); process.exit(0); }
+const req = JSON.parse(fs.readFileSync(0, 'utf8') || '{}');
+const locks = (req.locks || []).map(p => path.basename(p, '.lock')).sort();
+fs.appendFileSync(${JSON.stringify(eventsLog)}, JSON.stringify({ ev: 'start', locks }) + '\\n');
+const delay = locks.includes(${JSON.stringify(idA)}) ? 300 : 40;
+setTimeout(() => {
+  const held = JSON.parse(fs.readFileSync(${JSON.stringify(env.statePath)}, 'utf8'));
+  const out = {};
+  for (const b of locks) { if (Object.prototype.hasOwnProperty.call(held, b)) out[b] = held[b]; }
+  console.log(JSON.stringify(out));
+}, delay);
+`)
+
+    setWin32(true)
+    vi.stubEnv('SystemRoot', env.winSys)
+    vi.stubEnv('PATH', join(env.root, 'empty-path'))
+    vi.resetModules()
+    const report = await import('../../cli/report.mjs')
+
+    // 1. Probe #1 starts for idA (300ms)
+    const pA = report.antigravitySessions(env.home)
+    await vi.waitFor(() => { expect(existsSync(eventsLog)).toBe(true) }, { timeout: 2_000 })
+
+    // 2. Drop to 0 (gen 0->1), create idB -> pB starts waiting on pA with snapshot valid={idB}
+    rmSync(env.agy('presence', `${idA}.lock`))
+    expect(await report.antigravitySessions(env.home)).toEqual([])
+    writeFileSync(env.agy('presence', `${idB}.lock`), '')
+    const pB = report.antigravitySessions(env.home)
+
+    // 3. Before pA finishes: drop idB to 0 (gen 1->2!), then create idC -> pC waits with snapshot valid={idC}
+    rmSync(env.agy('presence', `${idB}.lock`))
+    expect(await report.antigravitySessions(env.home)).toEqual([])
+    writeFileSync(env.agy('presence', `${idC}.lock`), '')
+    const pC = report.antigravitySessions(env.home)
+
+    const [, rB, rC] = await Promise.all([pA, pB, pC])
+    expect(rB).toEqual([])
+    expect(rC.map((r: { id: string }) => r.id)).toEqual([`antigravity:${idC}`])
+
+    // pB's stale snapshot `{idB}` MUST NEVER have been probed!
+    const started = readFileSync(eventsLog, 'utf8').trim().split('\n').map(l => (JSON.parse(l) as { locks: string[] }).locks.join(','))
+    expect(started).toEqual([idA, idC])
+  }, 15_000)
 })

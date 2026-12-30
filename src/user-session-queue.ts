@@ -81,6 +81,10 @@ export interface QueueDeps {
   kept(id: string): readonly KeptWord[]
   /** Take one of these back. @returns false when it does not wait any more. */
   takeBack(id: string, words: QueuedWords): Promise<boolean>
+  /** Record that an owner saying kept for a sleeping session was recalled (never stores text or hash). */
+  noteRecalled?(id: string, said: string, delegateId: string | null): void
+  /** Whether an owner saying kept for a sleeping session was already recalled by this delegate. */
+  wasRecalled?(id: string, said: string, delegateId: string | null): boolean
 }
 
 /** What waits for a session of this host, in the order it will have it. Undefined when the host does not show it. */
@@ -140,7 +144,7 @@ export async function takeOwnerWordsBack(deps: QueueDeps, idem: PromptIdempotenc
 }
 
 /** One raw unread message of a DSH session in exact read order, with its queue key and source metadata. */
-interface RawWaiting { readonly words: QueuedWords; readonly said?: string; readonly delegateId: string | null; readonly ownerOnly: boolean; readonly from?: QueuedFrom; readonly at: number }
+interface RawWaiting { readonly words: QueuedWords; readonly said?: string; readonly delegateId: string | null; readonly ownerOnly: boolean; readonly from?: QueuedFrom; readonly at: number; readonly fromKept?: true }
 
 const cleanFromName = (...candidates: readonly unknown[]): string | undefined => {
   for (const raw of candidates) {
@@ -207,7 +211,7 @@ function rawWaitingFor(deps: Pick<QueueDeps, 'agent' | 'stored' | 'kept'>, id: s
   const stored = fromInbox({ inbox: { nextTurn: list(nextTurn), nextStep: list(nextStep) } }) ?? []
   const keptRows: RawWaiting[] = deps.kept(id).map(word => {
     const message = typeof word === 'string' ? { content: [{ text: word }] } : object(word)
-    return buildOne(keptKey(word), 'next', message)
+    return { ...buildOne(keptKey(word), 'next', message), fromKept: true as const }
   })
   return [...stored, ...keptRows]
 }
@@ -243,9 +247,9 @@ export function ownerQueued(deps: Pick<QueueDeps, 'agent' | 'stored' | 'kept'>, 
 const RECALL_LOG_TAIL_BYTES = 2 * 1024 * 1024
 
 /** Reads raw JSONL event rows from the tail of a DSH session log (plain `.jsonl` or `.jsonl.zstd`), preserving full `source.delegateId` and `agent/inbox/spliced` records. */
-function readTailEvents(logPath: string): readonly Record<string, unknown>[] {
+function readTailEvents(logPath: string): { readonly events: readonly Record<string, unknown>[]; readonly truncated: boolean } {
   const size = statSync(logPath).size
-  if (size <= 0) return []
+  if (size <= 0) return { events: [], truncated: false }
   const parseLines = (lines: string[]): Record<string, unknown>[] => {
     const out: Record<string, unknown>[] = []
     for (const line of lines) {
@@ -261,10 +265,11 @@ function readTailEvents(logPath: string): readonly Record<string, unknown>[] {
   const fd = openSync(logPath, 'r')
   try {
     if (logPath.endsWith('.zstd')) {
-      const { frames } = scanZstdFramesFromFd(fd, size)
+      const { frames, droppedFrames, hitScanLimit } = scanZstdFramesFromFd(fd, size)
       const chunks: string[] = []
       let budget = RECALL_LOG_TAIL_BYTES
-      for (let i = frames.length - 1; i >= 0 && budget > 0; i--) {
+      let i = frames.length - 1
+      for (; i >= 0 && budget > 0; i--) {
         const { start: frameStart, end: frameEnd } = frames[i]!
         const frameLen = frameEnd - frameStart
         if (frameLen <= 0) continue
@@ -280,7 +285,7 @@ function readTailEvents(logPath: string): readonly Record<string, unknown>[] {
         budget -= decoded.length
       }
       chunks.reverse()
-      return parseLines(chunks.join('\n').split('\n'))
+      return { events: parseLines(chunks.join('\n').split('\n')), truncated: i >= 0 || droppedFrames > 0 || hitScanLimit }
     }
     const start = Math.max(0, size - RECALL_LOG_TAIL_BYTES)
     const len = size - start
@@ -293,7 +298,7 @@ function readTailEvents(logPath: string): readonly Record<string, unknown>[] {
     }
     const lines = buf.toString('utf8', 0, pos).split('\n')
     if (start > 0 && lines.length > 0) lines.shift()
-    return parseLines(lines)
+    return { events: parseLines(lines), truncated: start > 0 }
   } finally {
     closeSync(fd)
   }
@@ -311,20 +316,24 @@ function recallHistoryHere(agent: unknown, logPath: string | undefined, said: st
     const srcDelegate = typeof src.delegateId === 'string' && src.delegateId !== '' ? src.delegateId : null
     return srcDelegate === delegateId
   }
-  const inspect = (list: { readonly length: number; at(i: number): unknown }): 'canceled' | 'read' | 'none' => {
+  const createFold = () => {
     const queues: Record<'next-turn' | 'next-step', unknown[]> = { 'next-turn': [], 'next-step': [] }
     let canceled = false
     let read = false
-    for (let i = 0; i < list.length; i++) {
-      const ev = object(list.at(i))
+    let sawSeed = false
+    let spliceBeforeSeed = false
+    const step = (raw: unknown): void => {
+      const ev = object(raw)
       if (ev.type === 'session/end-seed') {
+        sawSeed = true
         const inbox = object(object(object(ev.data).projections).inbox)
         const seeded = object(inbox.queues)
         queues['next-turn'] = Array.isArray(seeded['next-turn']) ? [...seeded['next-turn']] : []
         queues['next-step'] = Array.isArray(seeded['next-step']) ? [...seeded['next-step']] : []
-        continue
+        return
       }
       if (ev.type === 'agent/inbox/spliced') {
+        if (!sawSeed) spliceBeforeSeed = true
         const data = object(ev.data)
         const target = data.target === 'next-step' ? 'next-step' : 'next-turn'
         const q = queues[target]
@@ -337,17 +346,33 @@ function recallHistoryHere(agent: unknown, logPath: string | undefined, said: st
             if (matchesSource(object(object(msg).source))) canceled = true
           }
         }
-        continue
+        return
       }
       if (ev.type === 'user/message' && matchesSource(object(object(ev.data).source))) {
         read = true
       }
     }
-    return read ? 'read' : canceled ? 'canceled' : 'none'
+    return {
+      step,
+      get spliceBeforeSeed() { return spliceBeforeSeed },
+      result: (): 'canceled' | 'read' | 'none' => read ? 'read' : canceled ? 'canceled' : 'none',
+    }
   }
-  if (agent !== undefined) return inspect(eventsOf(agent))
+  if (agent !== undefined) {
+    const fold = createFold(), view = eventsOf(agent)
+    for (let i = 0; i < view.length; i++) fold.step(view.at(i))
+    return fold.result()
+  }
   if (logPath !== undefined) {
-    try { return inspect(readTailEvents(logPath)) } catch { /* unreadable log falls back to none */ }
+    try {
+      const { events, truncated } = readTailEvents(logPath)
+      const fold = createFold()
+      for (const ev of events) fold.step(ev)
+      const outcome = fold.result()
+      // When the 2 MiB tail is truncated and saw a splice before the first session/end-seed, queue offsets are uncertain:
+      // trust only a matching `user/message` (`read`) and never guess `canceled` (falls back to `none` -> `why: 'gone'`).
+      return truncated && fold.spliceBeforeSeed && outcome === 'canceled' ? 'none' : outcome
+    } catch { /* unreadable log falls back to none */ }
   }
   return 'none'
 }
@@ -409,17 +434,23 @@ export async function recallOwnerWords(
     }
     return { status: 200, response: { ok: true, id, recalled: false, why, ...(requestId !== undefined ? { request_id: requestId } : {}) } }
   }
+  const pastOf = (): 'canceled' | 'read' | 'none' => {
+    const hist = recallHistoryHere(deps.agent(id), asked.logPath?.(id), said, asked.delegate.id)
+    if (hist !== 'none') return hist
+    return deps.wasRecalled?.(id, said, asked.delegate.id) === true ? 'canceled' : 'none'
+  }
   if (match === undefined) {
-    return answerPast(recallHistoryHere(deps.agent(id), asked.logPath?.(id), said, asked.delegate.id), 'accepted')
+    return answerPast(pastOf(), 'accepted')
   }
   if (!commit({ ...auditBase, phase: 'accepted', outcome: 'recalled' })) return refuse(503, 'audit', 'nothing was recalled: the audit line could not be written')
   try {
     if (!await deps.takeBack(id, match.words)) {
-      return answerPast(recallHistoryHere(deps.agent(id), asked.logPath?.(id), said, asked.delegate.id), 'refused')
+      return answerPast(pastOf(), 'refused')
     }
   } catch {
     commit({ ...auditBase, phase: 'failed', outcome: 'recall-unconfirmed', code: 'recall-unconfirmed' })
     return refuse(503, 'recall-unconfirmed', 'could not confirm whether the queued message was recalled')
   }
+  if (match.fromKept === true) deps.noteRecalled?.(id, said, asked.delegate.id)
   return { status: 200, response: { ok: true, id, recalled: true, ...(requestId !== undefined ? { request_id: requestId } : {}) } }
 }
