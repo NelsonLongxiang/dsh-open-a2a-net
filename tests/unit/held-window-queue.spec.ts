@@ -313,6 +313,37 @@ describe('reporter-held window queue (TASK-172 Step 2)', () => {
     expect(s.heldQueued(CC)).toEqual([])
   })
 
+  it('waits for the moment the account has its quota back, as the row tells it; what would have run out by then is typed at once', async () => {
+    const { home, folder, logPath } = setupFolder()
+    const start = 1_700_000_000_000, HOUR = 3600_000, typed: string[] = []
+    let now = start
+    const s = sayer(home, folder, () => undefined, {
+      now: () => now,
+      logOf: () => logPath,
+      typeHeldOverride: async entry => { typed.push(entry.text); return { delivered: 'steered' } },
+    })
+    const say = (session: string, text: string) => s({ session, text, mode: 'queue', request_id: `r-${text}`, browser: BROWSER, speaker: OWNER, by: 'del-A' })
+    const look = (id: string, until: number, ...others: object[]) => Promise.all(s.flushHeld([{ id, state: 'stopped', why: 'limit', until }, ...others]))
+    await say(CC, 'go on then'); await say(AGY, 'for another one')
+    await look(CC, start + 5 * HOUR, { id: AGY, state: 'idle' })
+    expect(typed.splice(0)).toEqual(['for another one'])
+    now += 4 * HOUR
+    await look(CC, start + 5 * HOUR)
+    expect(typed).toEqual([])
+    expect(s.heldQueued(CC)).toMatchObject([{ text: 'go on then', at: start }])
+    now += HOUR
+    await look(CC, start + 5 * HOUR)
+    expect(typed).toEqual(['go on then'])
+    // Their 24 hours end first, or before anybody may look again: held on, the words would be gone.
+    for (const left of [-2 * HOUR, 15 * 60_000]) {
+      const at = now
+      await say(AGY, `said ${left} before`)
+      now += 20 * HOUR
+      await look(AGY, at + 24 * HOUR - left)
+      expect(typed.at(-1)).toBe(`said ${left} before`)
+    }
+  })
+
   it('exercises real typeHeldIntoWindow: blocks on unsent draft, persists cleared typing after 2x same-reason untouched failure across restart, and keeps recall open under mute:off', async () => {
     const { home, folder, logPath } = setupFolder()
     const CC_DRAFT = '────────\n❯ user typing draft\n────────\n'

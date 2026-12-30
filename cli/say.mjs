@@ -450,7 +450,7 @@ export function browserGate(folder, log, opens = false, destinations = [], says 
  * @param log - says a line to whoever looks after this program.
  * @param opts - optional `{ letIn, says, acp, fetchImage, retryMs, native, consoles, logOf, terminals }` wiring shared with `reporter.mjs`; `consoles` gives the process `{ pid, start }` of a session whose console on Windows is typed into.
  */
-export function sayer(home, folder, log, { letIn = browserGate(folder, log), says = true, typing: canType = () => !existsSync(join(folder, 'no-typing')), acp, fetchImage = async () => undefined, retryMs = 300, native, consoles, logOf: customLogOf, terminals = terminalAsker(log), onChanged, now, holdMs, lostKeepMs, typeHeldOverride, inWindowOverride } = {}) {
+export function sayer(home, folder, log, { letIn = browserGate(folder, log), says = true, typing: canType = () => !existsSync(join(folder, 'no-typing')), acp, fetchImage = async () => undefined, retryMs = 300, native, consoles, logOf: customLogOf, terminals = terminalAsker(log), onChanged, goesOn, now, holdMs, lostKeepMs, typeHeldOverride, inWindowOverride } = {}) {
   const SAID = join(folder, 'said.jsonl')
   const write = row => noteSaid(folder, row)
   /** What came of the sayings so far, or will have come of one that is under way: its note, and the answer to whoever asks again. One that has no outcome was cut off while it was delivered. */
@@ -796,7 +796,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     })
   }
   const heldQueue = heldWindowQueue(folder, log, {
-    letIn, types, canDeliver: canDeliverHeld, logOf, since, note: write, changed: () => onChanged?.(), dropFiles: drop, now, holdMs, lostKeepMs,
+    letIn, types, canDeliver: canDeliverHeld, logOf, since, goesOn, note: write, changed: () => onChanged?.(), dropFiles: drop, now, holdMs, lostKeepMs,
     typeHeld: typeHeldOverride ?? typeHeldIntoWindow,
   })
   /** Ends the turn of a session in a window. */

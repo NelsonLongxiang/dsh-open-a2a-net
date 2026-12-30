@@ -329,7 +329,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
   const fileOf = shows ? filesHere({ home: files, folder, of: placesOf }) : undefined
   const fetchImage = (image, from) => bytes(`${HERE}/asked?machine=${machine.id}&home=${home}&image=${image}&from=${String(from)}`, IMAGE_PIECE_BYTES, shutdown.signal)
   const terminals = terminalAsker(log, shutdown.signal)
-  const say = speaking || hasHeldFile ? sayer(files, folder, log, { letIn, says, typing, terminals, acp: () => acp, fetchImage, native: id => routes.get(id)?.console === undefined ? routes.get(id) : undefined, consoles: id => typing() ? routes.get(id)?.console : undefined, logOf: logFor, onChanged: () => triggerChanged?.() }) : undefined
+  const say = speaking || hasHeldFile ? sayer(files, folder, log, { letIn, says, typing, terminals, acp: () => acp, fetchImage, native: id => routes.get(id)?.console === undefined ? routes.get(id) : undefined, consoles: id => typing() ? routes.get(id)?.console : undefined, logOf: logFor, onChanged: () => triggerChanged?.(), goesOn: id => goals?.goesOn(id) }) : undefined
   /** What stands in the log of a session behind a byte offset: last visible assistant answer, whether a real person spoke since, whether it was stopped by Esc, and whether an error row was recorded. */
   const after = (session, place) => {
     const { log, read } = placesOf(session), events = (log === undefined || typeof read !== 'function' ? [] : read(log, { limit: 40, chars: Infinity, said: true }).events).filter(one => one.seq > place)
