@@ -519,9 +519,9 @@ export class DeskService {
           }
           // Mount compaction in the desk agent's isolated scope so long-day conversations auto-compact without leaking tools or runtime context.
           if (compaction !== undefined && typeof agentCtx.isolate === 'function') {
-            // DSH 0.4.0 shortens nothing while a summary has less room than this; DSH 0.3 refuses a setting it does not know.
-            const least = 'minSummaryTokens' in ((compaction as { Config?: { dict?: object } }).Config?.dict ?? {}) ? { minSummaryTokens: 1_024 } : {}
             try {
+              // DSH 0.4.0 shortens nothing while a summary has less room than this; DSH 0.3 refuses a setting it does not know.
+              const least = 'minSummaryTokens' in ((compaction as { Config?: { dict?: object } }).Config?.dict ?? {}) ? { minSummaryTokens: 1_024 } : {}
               agentCtx.isolate('compaction').plugin?.(compaction, { headroomTokens: 4_096, maxTokens: 4_096, ...least })
             } catch (error) {
               this.d.warn(`a2a: desk "${desk.name}" (${sessionId}) compaction mount failed: ${thrown(error)}`)

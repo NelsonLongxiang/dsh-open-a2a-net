@@ -7,7 +7,9 @@ beforeEach(() => { vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'se
 afterEach(() => { vi.useRealTimers() })
 
 it('calls once after its time, and the context holds nothing of it any more', () => {
-  const ctx = new Context(), called = vi.fn(), held = ctx.fiber.getEffects().length
+  const ctx = new Context(), held = ctx.fiber.getEffects().length
+  // Let go of before it calls: what it calls may end the plugin, or throw.
+  const called = vi.fn(() => { expect(ctx.fiber.getEffects()).toHaveLength(held) })
   onceAfter(ctx, called, 1_000)
   expect(ctx.fiber.getEffects()).toHaveLength(held + 1)
   vi.advanceTimersByTime(999)

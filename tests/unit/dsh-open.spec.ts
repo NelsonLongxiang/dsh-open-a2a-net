@@ -14,6 +14,7 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { dshOpenInfo } from '../../src/dsh-open.ts'
 import { registerUserSessionFaces, userSessionRefusalNext } from '../../src/faces/user-sessions.ts'
 import { OWNER_DELEGATE_HEADER, OwnerDelegates, issueOwnerDelegate } from '../../src/superagent/host/owner-delegate.ts'
 import type { OwnerAction } from '../../src/superagent/host/owner-delegate-scope.ts'
@@ -316,5 +317,23 @@ describe('a session of this host opened from a web page', () => {
       status: 501,
       json: { code: 'no-open-api', next: userSessionRefusalNext('no-open-api') },
     })
+  })
+
+  it('names the folder of each workspace also where DSH keeps it in an environment, and leaves out one whose folder is not known', async () => {
+    const folders: Record<string, { readonly kind: string; readonly path?: string }[]> = {
+      'env-a': [{ kind: 'dir', path: '/w/a' }, { kind: 'dir', path: '/w/a-too' }], 'env-other': [{ kind: 'other' }, { kind: 'dir', path: '/w/other' }], 'env-none': [{ kind: 'other' }],
+    }
+    const workspace = (id: string, more: object) => ({ id, title: id, sessionIds: [], ...more })
+    const services: Record<string, unknown> = {
+      sessionController: { create: async () => ({}) },
+      workspaceRegistry: {
+        list: () => [workspace('a', { defaultEnvironmentId: 'env-a' }), workspace('gone', { defaultEnvironmentId: 'env-gone' }), workspace('none', { defaultEnvironmentId: 'env-none' }),
+          workspace('other', { defaultEnvironmentId: 'env-other' }), workspace('before', { path: '/w/before' })],
+        archivedSessionIds: [],
+        environments: { get: (id: string) => folders[id] === undefined ? undefined : { resources: folders[id] } },
+      },
+    }
+    const info = await dshOpenInfo({ service: (name: string) => services[name], mtimes: () => new Map(), presetOf: () => undefined } as never)
+    expect(info?.workspaces).toStrictEqual([{ id: 'a', title: 'a', path: '/w/a' }, { id: 'other', title: 'other', path: '/w/other' }, { id: 'before', title: 'before', path: '/w/before' }])
   })
 })

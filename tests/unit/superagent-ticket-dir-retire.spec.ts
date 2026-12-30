@@ -498,6 +498,14 @@ describe('retiring a ticket\'s work directory', () => {
     expect(scheduleTicketIds(items)).toEqual(new Set([prompt, title, target]))
   })
 
+  it('finds the ticket whose folder a schedule names through a workspace', () => {
+    const [named, second, unnamed] = [newId(), newId(), newId()], at = (id: string): string => `/w/a2a-tickets/2026-12/${id}`
+    const items = [{ id: 's1', status: 'active', title: 'nightly', prompt: 'look', target: { kind: 'new', create: { workspaceId: 'ws-1' } } }]
+    const workspaces = new Map([['ws-1', [at(named), at(second)]], ['ws-2', [at(unnamed)]]])
+    expect(scheduleTicketIds(items, workspaces)).toEqual(new Set([named, second]))
+    expect(scheduleTicketIds(items)).toEqual(new Set())
+  })
+
   it('reads ticket ids from text and from a process table, and says when there is no process table', async () => {
     const id = newId()
     expect([...ticketIdsIn(`cd /w/${id.toUpperCase()} && run ${id}0 x${newId()}`)]).toHaveLength(2)

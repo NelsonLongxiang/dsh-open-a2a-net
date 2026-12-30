@@ -537,23 +537,24 @@ export class MockGuiConnection extends Service {
  * Host Connection as DSH 0.3.0 has it (#1450): `admit` reaches the sign-in service through whoever calls it, and throws
  * for a caller that did not ask for that service; each browser login has a Peer of its own, which the device directory
  * knows; `browserPeer` is nobody's login. A sign-in plugin may also let in somebody who is not the owner.
+ * @param name - what the sign-in service is called: from DSH 0.4.0 on with a colon.
  * @returns what opens the device directory, which may come up after the plugin.
  */
-export async function mockSignInOf030(ctx: Context): Promise<() => void> {
+export async function mockSignInOf030(ctx: Context, name = 'connection.authentication'): Promise<() => void> {
   const owner = { kind: 'owner' }, api = { id: 'fixture-api-client', principal: owner }
   const logins = new Map([['dsh-auth-test=1', { id: 'fixture-login', principal: owner }], ['fixture-guest=1', { id: 'fixture-guest', principal: { kind: 'guest' } }], ['fixture-api-operator=1', api]])
   class SignIn extends Service {
-    constructor(owner: Context) { super(owner, 'connection.authentication' as never) }
+    constructor(owner: Context) { super(owner, name as never) }
     authenticate(request: Pick<IncomingMessage, 'headers'>): { peer: { id: string } } | { rejection: 401 } {
       const peer = logins.get(request.headers.cookie ?? '')
       return peer === undefined ? { rejection: 401 } : { peer }
     }
   }
   class Connection extends Service {
-    static override inject = ['connection.authentication']
+    static override inject = [name]
     readonly browserPeer = { id: 'fixture-in-process' }
     readonly authentication: SignIn
-    constructor(owner: Context) { super(owner, 'connection'); this.authentication = owner['connection.authentication' as never] }
+    constructor(owner: Context) { super(owner, 'connection'); this.authentication = owner[name as never] }
     admit(request: Pick<IncomingMessage, 'headers'>): ReturnType<SignIn['authenticate']> { return this.authentication.authenticate(request) }
   }
   await ctx.plugin(SignIn)

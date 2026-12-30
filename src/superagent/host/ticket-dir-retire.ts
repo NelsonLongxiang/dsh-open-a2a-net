@@ -290,14 +290,16 @@ async function entryOf(wt: string, root: string, gitDir: string): Promise<'ok' |
  * The ticket ids a DSH schedule names in what defines it: its title, prompt and target, whatever its status. What it
  * delivered already (lastDelivery, deliveryHistory) is history, not a use.
  * @param items - the schedule catalog's items.
+ * @param workspaces - the folders of each workspace: from DSH 0.4.0 on a schedule may name a workspace instead of a folder.
  * @returns the ids.
  */
-export function scheduleTicketIds(items: readonly unknown[]): Set<string> {
+export function scheduleTicketIds(items: readonly unknown[], workspaces: ReadonlyMap<string, readonly string[]> = new Map()): Set<string> {
   const ids = new Set<string>()
   for (const item of items) {
     if (typeof item !== 'object' || item === null) continue
     const { title, prompt, target, pendingDelivery } = item as Record<string, unknown>
-    for (const id of ticketIdsIn(JSON.stringify([title, prompt, target, pendingDelivery]) ?? '')) ids.add(id)
+    const text = JSON.stringify([title, prompt, target, pendingDelivery]), folders = [...workspaces].flatMap(([id, at]) => text.includes(id) ? at : [])
+    for (const id of ticketIdsIn([text, ...folders].join('\n'))) ids.add(id)
   }
   return ids
 }

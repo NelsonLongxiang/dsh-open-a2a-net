@@ -32,7 +32,7 @@ afterEach(async () => {
 const OPEN = 'a'.repeat(32), ENDED = 'b'.repeat(32), ARCHIVED = 'c'.repeat(32), STRAY = 'd'.repeat(32), WORKTREE = 'e'.repeat(32)
 
 async function fixture(extra: Partial<SuperagentFaceDeps> = {}) {
-  const ws = mkdtempSync(join(tmpdir(), 'a2a-ticket-dirs-route-'))
+  const ws = realpathSync(mkdtempSync(join(tmpdir(), 'a2a-ticket-dirs-route-')))
   dirs.push(ws)
   for (const name of [OPEN, ENDED, ARCHIVED, STRAY, 'project']) mkdirSync(join(ws, name))
   mkdirSync(join(ws, 'project', '.worktrees', WORKTREE), { recursive: true })
