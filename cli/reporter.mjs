@@ -154,13 +154,13 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
         )
         return rows.map(row => {
           const way = next.get(row.id)
-          const renameWindow = way?.console !== undefined && row.why !== 'dialog' && row.why !== 'exited'
+          const renameWindow = way?.console !== undefined && row.why !== 'dialog' && row.why !== 'exited' && !row.boxed
           const renamed = canRenameIndexed || renameWindow ? { rename: true } : {}
           const built = way === undefined
             ? { ...row, ...given, waiting: row.waiting?.map(({ key, questions, ...matter }) => matter), ...renamed }
-            : way.console !== undefined && row.why === 'dialog'
+            : way.console !== undefined && row.why === 'dialog' && !row.boxed
               ? { ...row, ...given, mute: 'dialog', ...renamed }
-              : { ...row, ...given, say: true, ways: way.ways, ...(way.console === undefined ? { delivery: 'native', ...(way.images === true ? { images: true } : {}) } : {}), ...renamed }
+              : { ...row, ...given, say: true, ways: way.console !== undefined && row.boxed ? { ...way.ways, stop: 'dialog' } : way.ways, ...(way.console === undefined ? { delivery: 'native', ...(way.images === true ? { images: true } : {}) } : {}), ...renamed }
           return row.harness === 'codex' ? goalOn(built, way !== undefined && way.console === undefined) : built
         })
       } catch (error) {
@@ -228,21 +228,22 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
       : row
     const extraWithMem = extra.map(list => withSharedMemory(list).map(withHeldRecall))
     /** Whether the owner can speak in its window, or why not. */
-    const voice = ({ harness, why, pid }) => {
+    const voice = ({ harness, why, pid, boxed }) => {
       if (why === 'exited' || !says || !typing() || process.platform === 'win32') return { mute: why === 'exited' ? why : 'off' }
       const by = shownBy(pid, all ??= windowProcesses())
       if (by === undefined) return { mute: 'window' }
       if (by.name === 'Terminal' && !terminals.answers()) return { mute: 'access' }
-      if (why === 'dialog') return { mute: 'dialog' }
-      return { say: true, ways: HARNESSES[harness].ways, rename: true, ...(process.platform !== 'win32' && (harness === 'claude-code' || harness === 'antigravity') ? { goals: true } : {}) }
+      if (why === 'dialog' && !boxed) return { mute: 'dialog' }
+      // At a box that asks for leave words wait until it is gone. Escape, or a name, would answer it.
+      return { say: true, ...(boxed ? { ways: { ...HARNESSES[harness].ways, stop: 'dialog' } } : { ways: HARNESSES[harness].ways, rename: true }), ...(process.platform !== 'win32' && (harness === 'claude-code' || harness === 'antigravity') ? { goals: true } : {}) }
     }
     works = new Map(rows.map(row => [row.id, once(row.works)]))
     agy.told(rows)
-    const sessions = [...heldRowsWithMem, ...rows.map(({ pid, ...row }) => {
+    const sessions = [...heldRowsWithMem, ...rows.map(({ pid, boxed, ...row }) => {
       const mem = row.why === 'exited' ? undefined : measuredMemory(pid)
       const withMem = mem === undefined ? row : { ...row, memory: mem }
       if (withMem.say === true) return withHeldRecall(withMem)
-      const heard = sendTo.includes(withMem.harness) ? { mute: withMem.why === 'dialog' || withMem.why === 'exited' ? withMem.why : withMem.harness === 'claude-code' ? 'window' : 'off' } : voice({ ...withMem, pid })
+      const heard = sendTo.includes(withMem.harness) ? { mute: withMem.why === 'dialog' || withMem.why === 'exited' ? withMem.why : withMem.harness === 'claude-code' ? 'window' : 'off' } : voice({ ...withMem, pid, boxed })
       // Antigravity's windows are answered with keys: only where words can be typed as well.
       const asked = [...(questions?.of(withMem.id) ?? []), ...askedOf(withMem.asks?.(), heard.mute === 'dialog')]
       const built = { ...withMem, ...(asked.length > 0 ? { waiting: [...asked, ...(withMem.waiting ?? [])].slice(0, 16) } : {}), ...heard }
@@ -487,6 +488,8 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
       // What Codex and Antigravity ask stands in their logs: a question that has come or gone is told at once.
       if (sources.includes('codex')) setInterval(() => { if (resolvedReaders.get('codex')?.news()) changed() }, 1_000)
       if (sources.includes('antigravity')) setInterval(() => { if (agy.news()) changed() }, 1_000)
+      // What the owner said while a box stood in a window goes in as soon as that is gone.
+      if (sources.includes('claude-code')) setInterval(() => { if (say?.boxGone()) changed() }, 1_000)
       if (speaking || hasHeldFile) {
         const [{ AcpSessions }, harnessMod] = await Promise.all([openOn ? import('../lib/acp-sessions.js') : {}, import('../lib/harness-sessions.js')])
         heldRowFn = harnessMod.heldRow

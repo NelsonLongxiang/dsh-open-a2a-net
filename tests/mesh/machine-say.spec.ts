@@ -167,6 +167,21 @@ describe('the program itself', () => {
     const last = asks(desk); onTestFinished(last.end); await vi.waitFor(async () => { expect((await b.of(one)).waiting).toHaveLength(2) }, { timeout: 15_000, interval: 100 }); program.kill(); await vi.waitFor(() => { expect(program.exitCode).toBe(0) }, { timeout: 5_000 }); expect(readdirSync(join(desk.home, '.a2a', 'asking')).filter(name => name.startsWith('on.'))).toEqual([])
   }, 60_000)
 
+  it('goes on telling a session as at work while its window asks for leave to do something; what the owner says then waits, and is typed as soon as nothing stands there', async () => {
+    // It does not wait for its next report with it.
+    const { b, desk, cli, row, printed } = await runs('--say', '--interval', '60'), one = 'claude-code:one', since = Date.now() - 11 * 60_000, OPEN = ['read', 'say', 'image', 'goal', 'steer', 'queue', 'recall'], rights = b.token('session.stop'); expect((await row('stop')).can).toContain('rename')
+    const say = (request_id: string, text: string): Promise<Record<string, any>> => b.say({ id: one, request_id, text }), queued = async (): Promise<unknown> => (await b.call('GET', `user/session?id=${one}&format=events&limit=10`)).queued
+    // A helper of it asks, and it works on beside that.
+    desk.log({ type: 'assistant', timestamp: new Date().toISOString(), message: { id: 'm-1', content: [{ type: 'tool_use', id: 'c-1', name: 'Bash', input: {} }] } }); desk.log({ type: 'call-started', toolUseId: 'c-1' }); desk.session({ status: 'waiting', waitingFor: 'permission prompt', statusUpdatedAt: since })
+    expect(await say('r-1', 'take the red one')).toEqual({ status: 200, ok: true, id: one, delivered: 'queued', until: 'step', request_id: 'r-1' }); await vi.waitFor(async () => { expect(await b.of(one), printed()).toMatchObject({ state: 'working', since, dialogSince: since, can: OPEN, cannot: { stop: 'dialog' } }) }, { timeout: 15_000, interval: 100 }); expect(await b.of(one)).not.toHaveProperty('mute')
+    // Now it asks itself, and has for long.
+    desk.log({ type: 'assistant', timestamp: new Date(since).toISOString(), message: { id: 'm-2', content: [{ type: 'tool_use', id: 'c-2', name: 'Bash', input: {} }] } }); expect(await say('r-2', 'and wrap it')).toMatchObject({ status: 200, delivered: 'queued', until: 'step' }); await vi.waitFor(async () => { expect(await b.of(one), printed()).toMatchObject({ state: 'stopped', why: 'dialog', dialogSince: since, can: OPEN, cannot: { stop: 'dialog' } }) }, { timeout: 15_000, interval: 100 })
+    expect(await queued()).toEqual(['take the red one', 'and wrap it'].map((text, n) => ({ text, at: expect.any(Number), request_id: `r-${String(n + 1)}`, said: `r-${String(n + 1)}` })))
+    for (const [what, more, by] of [['stop', { request_id: 's-1' }, rights], ['rename', { name: 'the lamp', speaker: OWNER, request_id: 'n-1', browser: BROWSER }, b.voice]] as const) expect(await b.call('POST', `user/session/${what}`, { id: one, ...more }, by), what).toMatchObject({ status: 409, code: 'window', why: 'dialog' })
+    expect(desk.typed()).toEqual([]); desk.session({ status: 'busy' }); await vi.waitFor(() => { expect(desk.typed(), printed()).toEqual(['take the red one', 'and wrap it'].map(text => `\u001b[200~${text}\u001b[201~\r`)) }, { timeout: 15_000, interval: 100 })
+    await vi.waitFor(async () => { const now = await b.of(one); expect(now.can, printed()).toEqual(['read', 'say', 'image', 'rename', 'goal', 'steer', 'queue', 'stop', 'recall']); expect(now).not.toHaveProperty('dialogSince') }, { timeout: 15_000, interval: 100 }); expect(printed() + readFileSync(join(cli, 'said.jsonl'), 'utf8')).not.toMatch(/red one|wrap it/)
+  }, 60_000)
+
   it('tells what Antigravity asks in its window, and presses the owner\'s answer there; the session can be spoken to at once after it', async () => {
     const { b, desk, cli, printed } = await runsAt(deskWith({ harness: 'antigravity' }), '--say', '--interval', '60'), one = 'antigravity:one', soon = (is: () => Promise<void>): Promise<void> => vi.waitFor(is, { timeout: 15_000, interval: 100 })
     await soon(async () => { expect((await b.of(one))?.can, printed()).toContain('say') }); const { can } = await b.of(one)
@@ -227,8 +242,13 @@ describe('the program itself', () => {
     desk.set({ screen: SCREENS['claude-code']('', { foot: AT_WORK['claude-code'] }) }); expect(await b.call('POST', 'user/session/stop', { id: one, request_id: 's-1' }, stops)).toEqual({ status: 200, ok: true, id: one, stopped: true, command: 'ended', request_id: 's-1' }); expect(desk.typed()).toHaveLength(2)
     // Somebody has to press something there first: its row says so, and nothing is typed.
     desk.session({ status: 'waiting' }); expect(await b.say({ id: one, request_id: 'r-2' })).toMatchObject({ status: 409, code: 'window', why: 'dialog' }); expect(desk.typed()).toHaveLength(2)
+    // Where it asks for leave to do something the words wait until nothing stands there.
+    desk.session({ status: 'waiting', waitingFor: 'permission prompt', statusUpdatedAt: Date.now() }); expect(await b.say({ id: one, request_id: 'r-5', text: 'and on' })).toMatchObject({ status: 200, delivered: 'queued', until: 'step' }); await soon(async () => { expect(await b.of(one), printed()).toMatchObject({ state: 'working', can: ['read', 'say', 'image', 'steer', 'queue', 'recall'], cannot: { stop: 'dialog' } }) }); expect(desk.typed()).toHaveLength(2)
+    // Also once the session itself counts as stopped there, at a call of its own.
+    desk.log({ type: 'assistant', timestamp: new Date(Date.now() - 5 * 60_000).toISOString(), message: { id: 'm-1', content: [{ type: 'tool_use', id: 'c-1', name: 'Bash', input: {} }] } }); desk.session({ status: 'waiting', waitingFor: 'permission prompt', statusUpdatedAt: Date.now() - 5 * 60_000 }); await soon(async () => { expect(await b.of(one), printed()).toMatchObject({ state: 'stopped', why: 'dialog', can: ['read', 'say', 'image', 'steer', 'queue', 'recall'], cannot: { stop: 'dialog' } }) }); expect(await b.of(one)).not.toHaveProperty('mute')
+    desk.session(); await soon(() => { expect(desk.typed().slice(2), printed()).toEqual(['\u001b[200~and on\u001b[201~\n\u001b[200~（本人从网页发来）\u001b[201~\r']) })
     // One file ends it at once, and with it gone it goes on.
-    desk.session(); writeFileSync(join(cli, 'no-typing'), ''); expect(await b.say({ id: one, request_id: 'r-3' })).toMatchObject({ status: 409, code: 'window', why: 'off' }); expect(desk.typed()).toHaveLength(2)
+    desk.session(); writeFileSync(join(cli, 'no-typing'), ''); expect(await b.say({ id: one, request_id: 'r-3' })).toMatchObject({ status: 409, code: 'window', why: 'off' }); expect(desk.typed()).toHaveLength(3)
     await soon(async () => { expect(await b.of(one), printed()).toMatchObject({ can: ['read'], mute: 'window' }) }); rmSync(join(cli, 'no-typing')); await soon(async () => { expect((await b.of(one))?.can, printed()).toContain('say') }); expect(await b.say({ id: one, request_id: 'r-4' })).toMatchObject({ status: 200, delivered: 'steered' })
     expect(printed() + readFileSync(join(cli, 'said.jsonl'), 'utf8')).not.toMatch(/secret|kkkk/)
   }, 60_000)

@@ -27,7 +27,7 @@ import { formatWindowWithPictures, savePicture, splitImageExtensions } from '../
 import { readSpeaker } from '../lib/superagent/host/owner-delegate-scope.js'
 import { waitsOf } from '../lib/session-events-page.js'
 import { heldWindowQueue } from './held-queue.mjs'
-import { antigravityTitle, claudeCodeTitle, HARNESSES, turnIsOver } from './report.mjs'
+import { antigravityTitle, claudeCodeState, claudeCodeTitle, HARNESSES, turnIsOver } from './report.mjs'
 import { consoleOf } from './windows-console.mjs'
 
 const pause = ms => new Promise(go => { setTimeout(go, ms) })
@@ -79,7 +79,7 @@ const ESCAPE = '\u001b[27u'
 const SENDS = '\u001bm', SENDS_NAMED = /\(alt\+m to send immediately\)$/, ON_ITS_WAY = /^  ⎿  Sending to agent/
 
 // ── What a window shows ──
-// The next two, and `pressIn` below, run within `osascript` too, by their text: nothing from outside of them is there.
+// The next three, and `pressIn` below, run within `osascript` too, by their text: nothing from outside of them is there.
 
 /**
  * The input box at the end of what a window shows: what stands in it, whether Claude Code has put something aside, and what Antigravity's CLI lists over it as
@@ -161,6 +161,12 @@ export function typeIn(boxOf, window, harness, words, aside) {
   if (!window.isIts()) return 'closed'
   window.type((box.text === '' ? '' : aside) + words)
   return 'typed'
+}
+/** One more Enter, where what was typed still stands in the box: anything else that is shown there would take it for an answer. @returns whether it was pressed. */
+export function enterIn(boxOf, window, harness, end) {
+  const box = boxOf(harness, window.screen()), stands = box !== undefined && box.text.replace(/\s+/g, '').includes(end)
+  if (stands) window.type('')
+  return stands
 }
 
 /**
@@ -251,10 +257,9 @@ function run([what, tty, pid, asked, words, aside]) {
       // What is seen may be further up: the end of the whole is what the window shows now, unless a program has the screen to itself.
       const screen = () => { const seen = tab.contents().trimEnd(), all = tab.history().trimEnd(); return all.includes(seen) ? all.split('\\n').slice(-tab.numberOfRows()).join('\\n') : seen }
       if (what === 'screen') return screen()
-      if (what === 'enter') { app.doScript('', { in: tab }); return 'typed' }
       const isIts = () => (${String(inFront)})(me.doShellScript('/bin/ps -o pgid=,tpgid=,tty= -p ' + pid + ' || :'), tty)
       const window = { screen, isIts, type: text => app.doScript(text, { in: tab }) }
-      return what === 'press' ? (${String(pressIn)})(window, JSON.parse(asked)) : (${String(typeIn)})(${String(boxOf)}, window, asked, words, aside)
+      return what === 'press' ? (${String(pressIn)})(window, JSON.parse(asked)) : what === 'enter' ? (${String(enterIn)})(${String(boxOf)}, window, asked, words) : (${String(typeIn)})(${String(boxOf)}, window, asked, words, aside)
     }
   }
   return 'closed'
@@ -294,7 +299,7 @@ export function terminalAsker(log, signal) {
 
 function terminalWindow({ tty, pid }) {
   return {
-    name: `Terminal ${tty}`, screen: () => terminal('screen', tty, pid), enter: () => terminal('enter', tty, pid),
+    name: `Terminal ${tty}`, screen: () => terminal('screen', tty, pid), enter: (harness, end) => terminal('enter', tty, pid, harness, end).then(out => out.trim() === 'true'),
     type: (harness, words, aside) => terminal('type', tty, pid, harness, words, aside).then(out => out.trim()), press: asked => terminal('press', tty, pid, JSON.stringify(asked)).then(out => out.trim()),
   }
 }
@@ -311,7 +316,7 @@ function tmuxWindow({ tty, pid }, server) {
   const screen = () => mux(['capture-pane', '-p', '-e', '-t', pane]), isIts = () => inFront(spawnSync('ps', ['-o', 'pgid=,tpgid=,tty=', '-p', String(pid)], { encoding: 'utf8', env: ENV }).stdout, tty)
   const window = { screen, isIts, type: text => { write(`${text}\r`) } }
   return {
-    name: `tmux ${tty}`, screen: async () => screen(), enter: async () => { write('\r') },
+    name: `tmux ${tty}`, screen: async () => screen(), enter: async (harness, end) => enterIn(boxOf, window, harness, end),
     type: async (harness, words, aside) => typeIn(boxOf, window, harness, words, aside), press: async asked => pressIn(window, asked),
   }
 }
@@ -320,7 +325,8 @@ function tmuxWindow({ tty, pid }, server) {
 function consoleWindow({ pid }, at, not) {
   const type = async keys => not() ?? await at.type(keys)
   return {
-    name: `console ${String(pid)}`, screen: async () => (await at.look()).got ?? '', enter: () => type('\r'),
+    name: `console ${String(pid)}`, screen: async () => (await at.look()).got ?? '',
+    enter: async (harness, end) => { const { got = '' } = await at.look(); return enterIn(boxOf, { screen: () => got, type: () => {} }, harness, end) && await type('\r') === 'typed' },
     type: async (harness, words, aside) => {
       const { got: seen, no } = await at.look()
       if (no !== undefined) return no
@@ -547,7 +553,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     const stands = was => {
       const row = program === undefined ? undefined : rows()
       if (row === undefined) return { why: 'closed' }
-      if (row.why === 'exited' || (row.why === 'dialog' && !asked)) return { why: row.why }
+      if (row.why === 'exited' || ((row.why === 'dialog' || row.boxed) && !asked)) return { why: row.boxed ? 'dialog' : row.why, boxed: row.boxed }
       const opened = consoles?.(session)
       if (opened !== undefined) return opened.pid === row.pid && (was === undefined || (opened.pid === was.pid && opened.start === was.start)) ? { row, its: opened } : { why: 'closed' }
       // It had a console, and has none that may be typed into any more.
@@ -555,11 +561,11 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
       const all = processes(), its = all.get(row.pid), by = shownBy(row.pid, all)
       return its === undefined || by === undefined ? { why: 'window' } : { row, its, by }
     }
-    let { why, row, its, by } = stands(), at
+    let { why, row, its, by, boxed } = stands(), at
     // Found out before anything is typed: what is begun while it gives no answer would be gone. An answer may take seconds, and much can change in them.
-    if (by?.name === 'Terminal') ({ why, row, its, by } = await terminals.ask() ? stands() : { why: 'access' })
-    else if (why === undefined && by === undefined) { at = open(its); const { no } = await at.look(); ({ why, row, its, by } = no === undefined ? stands(its) : { why: no }) }
-    if (why !== undefined) return { why }
+    if (by?.name === 'Terminal') ({ why, row, its, by, boxed } = await terminals.ask() ? stands() : { why: 'access' })
+    else if (why === undefined && by === undefined) { at = open(its); const { no } = await at.look(); ({ why, row, its, by, boxed } = no === undefined ? stands(its) : { why: no }) }
+    if (why !== undefined) return { why, boxed }
     const window = at !== undefined ? consoleWindow(its, at, () => stands(its).why) : by.name === 'Terminal' ? terminalWindow(its) : tmuxWindow(its, by)
     if (window === undefined) return { why: 'window' }
     const log = () => HARNESSES[harness].log(home, own)
@@ -570,8 +576,8 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
   const inWindow = inWindowOverride ?? (async (session, does, asked = false) => { let at; try { return await does(await windowOf(session, its => at = consoleOf(its), asked)) } finally { at?.close() } })
 
   /** Types words into the window of a session, and sees whether it took them. */
-  const typeInto = (session, text, mode, begun, noDraft = false) => inWindow(session, async ({ why, harness, program, rows, row, window, works, look, length, written }) => {
-    if (why !== undefined) return { code: 'window', why }
+  const typeInto = (session, text, mode, begun, noDraft = false) => inWindow(session, async ({ why, boxed, harness, program, rows, row, window, works, look, length, written }) => {
+    if (why !== undefined) return { code: 'window', why, ...(boxed ? { boxed } : {}) }
     // What waits there before ours does. At rest nothing waits.
     const before = works && harness === 'antigravity' ? (await look())?.waits ?? [] : undefined
     const size = length(), from = Date.now()
@@ -600,8 +606,8 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
       for (const began = Date.now(); Date.now() < began + ms; await pause(200)) {
         const now = rows(), more = written(size)
         if (more.some(row => bare(row.message?.content ?? row.content ?? '').includes(mark))) return true
-        // Where the typing itself went wrong the words may not have arrived, and something else have set it to work or be waiting.
-        if (!broke && !works && now?.state === 'working' && now.since >= from) return true
+        // Where the typing itself went wrong the words may not have arrived, and something else have set it to work or be waiting. Nor does a box of one of its helpers say that they have.
+        if (!broke && !works && now?.state === 'working' && !now.boxed && now.since >= from) return true
         const noted = !broke && Date.now() > began + 800 && more.some(row => row.operation === 'enqueue' && row.content === undefined)
         if (before === undefined && !noted) continue
         const box = await look()
@@ -618,7 +624,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     }
     if (await took(3_000)) return await has()
     // A list that had opened over the box may have taken the Enter. Otherwise it may only be slow to begin.
-    if (bare((await look())?.text ?? '').includes(bare(text).slice(-20))) await window.enter().catch(() => undefined)
+    await window.enter(harness, bare(text).slice(-20)).catch(() => undefined)
     return await took(5_000) ? await has() : { code: 'window', why: 'unsent' }
   })
 
@@ -732,12 +738,14 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     const all = formatWindowWithPictures(entry.text, (entry.files ?? []).map(({ path }) => path), entry.atConsole)
     return await inWindow(entry.session, async ({ why, harness, program, rows, row, window, works, look, length, written }) => {
       if (why !== undefined) return { hold: why, untouched: true }
-      if (works) return { hold: 'busy', untouched: true }
+      if (works && !entry.soon) return { hold: 'busy', untouched: true }
       const screen = await window.screen()
       const box = boxOf(harness, screen)
       if (box === undefined) return { hold: 'dialog', untouched: true }
-      if (box.text !== '' || box.aside) return { hold: 'draft', untouched: true }
-      if (turnOf(harness, screen) === 'works') return { hold: 'busy', untouched: true }
+      // Words for the turn at hand put aside what is half typed, like those that go in at once; the others wait until nothing stands there.
+      const aside = entry.soon ? program.aside(home) : ''
+      if (entry.soon ? stuck(harness, screen, aside) : box.text !== '' || box.aside) return { hold: 'draft', untouched: true }
+      if (!entry.soon && turnOf(harness, screen) === 'works') return { hold: 'busy', untouched: true }
       if (!stillActive()) return { hold: 'busy', untouched: true }
       if (!stillAllowed()) return { hold: types(entry.session) ? 'access' : 'off', untouched: true }
       const way = wayTo(entry.session), size = length(), from = Date.now()
@@ -751,7 +759,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
           browser: { name: entry.browser.name, mark: entry.browser.mark.slice(0, 8) },
           characters: [...entry.text].length, typed: true,
         })
-        const typed = await window.type(harness, program.typed(all) + (all.endsWith('\\') ? ' ' : ''), '').catch(error => {
+        const typed = await window.type(harness, program.typed(all) + (all.endsWith('\\') ? ' ' : ''), aside).catch(error => {
           log(`typing held message for ${entry.session} went wrong: ${error.message.split('\n')[0]}`)
           broke = true
           return /-1743/.test(error.message) ? 'access' : 'typed'
@@ -766,7 +774,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
           for (const began = Date.now(); Date.now() < began + ms; await pause(200)) {
             const nowRow = rows(), more = written(size)
             if (more.some(r => bare(r.message?.content ?? r.content ?? '').includes(mark))) return true
-            if (!broke && nowRow?.state === 'working' && nowRow.since >= from) return true
+            if (!broke && !works && nowRow?.state === 'working' && !nowRow.boxed && nowRow.since >= from) return true
             const noted = !broke && Date.now() > began + 800 && more.some(r => r.operation === 'enqueue' && r.content === undefined)
             if (!noted) continue
             const b = await look()
@@ -775,17 +783,15 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
           return false
         }
         let ok = await took(3_000)
-        if (!ok && bare((await look())?.text ?? '').includes(bare(all).slice(-20))) {
-          await window.enter().catch(() => undefined)
-          ok = await took(5_000)
-        }
+        if (!ok && await window.enter(harness, bare(all).slice(-20)).catch(() => true)) ok = await took(5_000)
         follow(entry.session)
         way.typed(mine, ok)
         if (ok) {
           const prev = outcomes.get(entry.said)
           if (prev !== undefined) prev.window = window.name
-          write({ do: 'held-sent', request_id: entry.said, session: entry.session, window: window.name, delivered: 'steered' })
-          return { delivered: 'steered' }
+          const delivered = works ? 'queued' : 'steered'
+          write({ do: 'held-sent', request_id: entry.said, session: entry.session, window: window.name, delivered })
+          return { delivered }
         }
         write({ do: 'held-unsent', request_id: entry.said, session: entry.session, window: window.name })
         return { hold: 'unsure', touched: true }
@@ -795,10 +801,24 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     })
     })
   }
+  /** Whether something stands half typed at this screen that cannot be put aside. */
+  const stuck = (harness, screen, aside) => typeIn(boxOf, { screen: () => screen, isIts: () => true, type: () => {} }, harness, '', aside) === 'draft'
   const heldQueue = heldWindowQueue(folder, log, {
     letIn, types, canDeliver: canDeliverHeld, logOf, since, goesOn, note: write, changed: () => onChanged?.(), dropFiles: drop, now, holdMs, lostKeepMs,
     typeHeld: typeHeldOverride ?? typeHeldIntoWindow,
   })
+  /** The sessions at whose window a box stood when it was last looked for the words that wait behind one. */
+  const boxes = new Set()
+  /** Whether such a box has gone since then. */
+  const boxGone = () => {
+    let gone = false
+    for (const session of heldQueue.awaitBox()) {
+      let stands = false
+      try { stands = claudeCodeState(home, session.split(':')[1])?.status === 'waiting' } catch { /* nothing is written down of any session now */ }
+      if (stands) boxes.add(session); else if (boxes.delete(session)) gone = true
+    }
+    return gone
+  }
   /** Ends the turn of a session in a window. */
   const stop = session => types(session) ? alone(() => stopIn(session)) : Promise.resolve({ ok: false, code: 'window', why: 'off' })
 
@@ -910,9 +930,10 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
         return over(line, answered.delivered !== undefined, answered, files)
       }
       const sendNative = nativeRoute()
-      if (mode === 'queue' && theirs && (session.startsWith('pi-web:') ? sendNative !== undefined : sendNative === undefined && (session.startsWith('claude-code:') || session.startsWith('antigravity:')))) {
+      /** The words wait here until the session comes to rest, or (`soon`) until the box in its window is gone. */
+      const keep = soon => {
         const queued = heldQueue.hold({
-          session, said: id, text, words, files, browser, speaker: who, by: delegateBy, atConsole: atConsole(),
+          session, said: id, text, words, files, browser, speaker: who, by: delegateBy, atConsole: atConsole(), soon,
         })
         if (queued.code !== undefined) return over(line, false, queued, files)
         const note = { ...line, held: true, typed: false, ...queued }
@@ -921,6 +942,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
         onChanged?.()
         return queued
       }
+      if (mode === 'queue' && theirs && (session.startsWith('pi-web:') ? sendNative !== undefined : sendNative === undefined && (session.startsWith('claude-code:') || session.startsWith('antigravity:')))) return keep(false)
       if (sendNative !== undefined) {
         const loaded = readInlineImages(files)
         if (loaded.lost) return over(line, false, { code: 'image-lost' }, files)
@@ -937,14 +959,23 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
         if (mine !== undefined) { if (typed) way.typed(mine, told.delivered !== undefined); else way.withdraw(mine) }
         return over({ ...line, native: true, ...(logFrom !== undefined ? { log_from: logFrom } : {}), ...(queueId !== undefined ? { queue_id: queueId } : {}) }, typed, told, files)
       }
+      // A goal's first words come without a `mode`: they are said now or not at all.
+      const waits = theirs && mode !== undefined
+      // Behind those that wait for a box. Where that has gone and a draft that cannot be put aside keeps them out, it is told at once, as without them.
+      if (waits && heldQueue.awaitBox().has(session)) {
+        const draft = await alone(() => inWindow(session, async ({ why, harness, program, window }) => why === undefined && stuck(harness, await window.screen(), program.aside(home))))
+        return draft ? over(line, false, { code: 'window', why: 'draft' }, files) : keep(true)
+      }
       const all = formatWindowWithPictures(text, files.map(({ path }) => path), atConsole())
       let window, mine, way
-      const { untouched, ...told } = await alone(() => {
+      const { untouched, boxed, ...told } = await alone(() => {
         way = wayTo(session)
         typing.add(session)
         return typeInto(session, all, mode, (name, size, { alone, ...how }) => { window = name; mine = way.expect(alone ? id : undefined, all, size, how); begin({ ...line, window }) }, noDraft)
           .catch(error => { if (mine !== undefined) way.typed(mine, false); throw error }).finally(() => { typing.delete(session) })
       })
+      // Any key would have answered the box, so none was pressed.
+      if (boxed && waits) { boxes.add(session); return keep(true) }
       const typed = window !== undefined && !untouched
       follow(session)
       if (mine !== undefined) { if (typed) way.typed(mine, told.delivered !== undefined); else way.withdraw(mine) }
@@ -1033,7 +1064,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     if (out?.recalled === true) markRecalled(said, session, by)
     return out
   }
-  return Object.assign(say, { whose, numbered, settle, handed, stop, rename, answer, placeOf, queuedIds, lookupQueued, markRecalled, wasRecalled, wasReadAfter, heldQueued, hasHeld, flushHeld, recallHeld })
+  return Object.assign(say, { whose, numbered, settle, handed, stop, rename, answer, placeOf, queuedIds, lookupQueued, markRecalled, wasRecalled, wasReadAfter, heldQueued, hasHeld, flushHeld, recallHeld, boxGone })
 }
 
 /** The box on this machine's screen that lets a browser in: true, false, or undefined when nobody pressed anything. Enter presses none of its buttons: somebody may be typing when it comes up. */

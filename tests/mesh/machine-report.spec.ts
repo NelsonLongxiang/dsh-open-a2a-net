@@ -110,6 +110,32 @@ it('a session is told of as it stands: at work, idle, or stopped and why', () =>
   for (const id of ['gone', 'its number went to another']) expect(of(id), id).toMatchObject({ state: 'stopped', why: 'exited' })
 })
 
+it('a window that asks for leave is a stop only once its session has done nothing for two minutes, and is told of after ten; a plan that waits for approval is one at once', () => {
+  const m = machine(), now = Date.now(), asks = (ago: number, more: Line = {}): Line => ({ status: 'waiting', waitingFor: 'permission prompt', statusUpdatedAt: now - ago * MINUTE, ...more })
+  const own = (type: string, ago: number, message: Line, more: Line = {}): Line => ({ type, timestamp: new Date(now - ago * MINUTE).toISOString(), message, ...more })
+  const calls = (ago: number, id: string, name = 'Bash', of = 'm-2'): Line => own('assistant', ago, { id: of, content: [{ type: 'tool_use', id, name }] }), begins = (id: string): Line => ({ type: 'call-started', toolUseId: id, name: 'Bash' })
+  const ends = (ago: number, id: string): Line => own('user', ago, { content: [{ type: 'tool_result', tool_use_id: id }] }), says = (ago: number): Line => own('assistant', ago, { id: 'm-3', content: [{ type: 'text', text: 'all packed' }] })
+  const letter = { type: 'queue-operation', operation: 'enqueue', content: 'a letter', timestamp: new Date(now).toISOString() }, before = [calls(30, 'c-1', 'Bash', 'm-1'), begins('c-1'), ends(29, 'c-1')]
+  for (const [name, file, lines] of [
+    // Its own box: the call it asks for has not begun.
+    ['one minute', asks(1), [calls(1, 'c-2')]], ['three minutes', asks(3), [calls(3, 'c-2'), letter]], ['eleven minutes', asks(11, { statusUpdatedAt: now - 11 * MINUTE + 0.5 }), [calls(11, 'c-2')]], ['beside another call', asks(5), [calls(5, 'c-2'), calls(5, 'c-3'), begins('c-2'), ends(4, 'c-2')]],
+    // One of a helper's, which works beside it. That a call has begun may be written down before the call itself.
+    ['a helper asks, a command runs', asks(11), [begins('c-2'), calls(11, 'c-2')]], ['a helper asks, an answer is being written', asks(5), [calls(9, 'c-2'), ends(5, 'c-2')]], ['a helper asks, its user has said something', asks(9), [says(12), own('user', 9, { content: 'go on' })]], ['a helper asks, the turn is just over', asks(5), [says(1)]], ['a helper asks, the turn is over', asks(5), [says(3), { ...ends(0, 'c-9'), isSidechain: true }]],
+    // Behind a turn that its user stopped, or a command of the program's own, nothing is being answered.
+    ['a helper asks, the turn was stopped', asks(5), [says(12), own('user', 9, { content: [{ type: 'text', text: '[Request interrupted by user]' }] })]], ['a helper asks, a command was stopped', asks(11), [calls(12, 'c-2'), ends(11, 'c-2'), own('user', 11, { content: [{ type: 'text', text: '[Request interrupted by user for tool use]' }] })]],
+    ['a helper asks, the model was changed', asks(5), [says(12), own('user', 9, { content: '<command-name>/model</command-name>' }), own('user', 9, { content: '<local-command-stdout>Set model</local-command-stdout>' })]], ['a helper asks, a turn was stopped just now', asks(5), [says(12), own('user', 1, { content: [{ type: 'text', text: '[Request interrupted by user]' }] })]],
+    ['a helper asks, its user went on behind a stop', asks(5), [own('user', 9, { content: [{ type: 'text', text: '[Request interrupted by user]' }] }), own('user', 8, { content: 'go on' })]],
+    ['a helper asks, a plan was approved', asks(5), [calls(9, 'c-2', 'ExitPlanMode'), begins('c-2'), ends(5, 'c-2')]], ['a plan', asks(0), [calls(0, 'c-2', 'ExitPlanMode')]], ['a plan for long', asks(11), [calls(11, 'c-2', 'ExitPlanMode')]], ['a question', asks(0, { waitingFor: 'input needed' }), [calls(0, 'c-2', 'AskUserQuestion')]], ['no time', asks(0, { statusUpdatedAt: undefined }), [calls(0, 'c-2')]], ['no time either', asks(0, { statusUpdatedAt: null }), [calls(5, 'c-2')]],
+  ] as ReadonlyArray<readonly [string, Line, Line[]]>) m.session(name, file, [...before, ...lines])
+  m.session('no log', asks(11), []); rmSync(join(m.home, '.claude', 'projects', '-work', 'no log.jsonl'))
+  const works = { state: 'working', boxed: true }, stands = { state: 'stopped', why: 'dialog', boxed: true }, asked = { state: 'stopped', why: 'dialog' }, long = { dialogSince: now - 11 * MINUTE }
+  expect(Object.fromEntries(claudeCodeSessions(m.home).map(({ name, state, why, boxed, dialogSince }) => [name, { state, why, boxed, dialogSince }]))).toEqual({
+    'one minute': works, 'three minutes': stands, 'eleven minutes': { ...stands, ...long }, 'beside another call': stands,
+    'a helper asks, a command runs': { ...works, ...long }, 'a helper asks, an answer is being written': works, 'a helper asks, its user has said something': works, 'a helper asks, the turn is just over': works, 'a helper asks, the turn is over': stands, 'a helper asks, the turn was stopped': stands, 'a helper asks, a command was stopped': { ...stands, ...long }, 'a helper asks, the model was changed': stands, 'a helper asks, a turn was stopped just now': works, 'a helper asks, its user went on behind a stop': works, 'a helper asks, a plan was approved': works,
+    'a plan': asked, 'a plan for long': asked, 'a question': asked, 'no time': stands, 'no time either': stands, 'no log': { ...stands, ...long },
+  })
+})
+
 it('where the start of a process cannot be compared, only a process that is not there has ended its session', () => {
   const m = machine(), states = (): unknown => Object.fromEntries(claudeCodeSessions(m.home).map(r => [r.name, r.state]))
   m.session('counts in ticks', { procStart: '4711' }, []); m.session('ticks and gone', { procStart: '4711', pid: 99_999_999 }, [])
@@ -329,15 +355,15 @@ it('a session that is not as it should be is left out and named, and the others 
 
 it('a machine that says nothing for fifteen minutes is cut off, also over a restart of the host, and comes back with its next word', async () => {
   const home = tmpHome(), n = await host(home), of = async (at: MeshNode, id = 'a'): Promise<any> => (await list(at, token(at))).sessions.find((s: { id: string }) => s.id === `claude-code:${id}`)
-  await send(n, token(n), [row('a', { state: 'stopped', why: 'dialog', waiting: [{ what: 'the order', since: T0 }], mtimeMs: T0 }), row('b', { state: 'working', since: T0 }), row('c', { state: 'stopped', why: 'limit', until: T0 })])
+  await send(n, token(n), [row('a', { state: 'stopped', why: 'dialog', waiting: [{ what: 'the order', since: T0 }], mtimeMs: T0 }), row('b', { state: 'working', since: T0, dialogSince: T0 }), row('c', { state: 'stopped', why: 'limit', until: T0 })])
   const seenAt = (await of(n)).machine.seenAt as number
   await n.dispose(); open.splice(0)
   const again = await host(home)
   expect(await of(again)).toMatchObject({ state: 'stopped', why: 'dialog', live: true }); expect(await of(again, 'c')).toMatchObject({ state: 'stopped', why: 'limit', until: T0 })
-  vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(seenAt + MACHINE_LOST_MS); expect(await of(again)).toMatchObject({ state: 'stopped' }); expect(await of(again, 'b')).toMatchObject({ state: 'working', since: T0 })
+  vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(seenAt + MACHINE_LOST_MS); expect(await of(again)).toMatchObject({ state: 'stopped' }); expect(await of(again, 'b')).toMatchObject({ state: 'working', since: T0, dialogSince: T0 })
   vi.setSystemTime(seenAt + MACHINE_LOST_MS + 1)
   const lost = await of(again); expect(lost).toMatchObject({ state: 'lost', live: false, waiting: [{ what: 'the order' }], mtimeMs: T0, machine: { seenAt } }); expect(lost.why).toBeUndefined()
-  const other = await of(again, 'b'); expect(other.state).toBe('lost'); expect(other.since).toBeUndefined(); expect(await of(again, 'c')).not.toHaveProperty('until')
+  const other = await of(again, 'b'); expect(other.state).toBe('lost'); expect(other.since).toBeUndefined(); expect(other).not.toHaveProperty('dialogSince'); expect(await of(again, 'c')).not.toHaveProperty('until')
   await send(again, token(again), [row('a')]); expect(await of(again)).toMatchObject({ state: 'idle', live: true })
   vi.setSystemTime(seenAt + MACHINE_LOST_MS + 2 + MACHINE_FORGOTTEN_MS); expect(await of(again)).toBeUndefined()
 })
