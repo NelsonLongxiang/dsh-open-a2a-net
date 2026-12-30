@@ -169,19 +169,25 @@ it('the end of a Codex log tells the turn it is in, and whether a command runs i
   expect([of(starts('b'), long, request), of(starts('b'), long, request, late), of(starts('b'), long, late)]).toEqual([{ id: 'b', runs: false }, { id: 'b', runs: false }, undefined])
 })
 
-it('Pi Web follows the current branch across pages, through non-message entries, and shows only text', () => {
+it('Pi Web follows the current branch across pages, through non-message entries, includes steps by default, and strips them with said=true', () => {
   const log = file(piPath(home()), lines(piHeader, pi(1, null, 'user', '保留'),
-    pi(2, '1', 'assistant', 'private abandoned branch'), pi(3, '1', 'user', [{ type: 'text', text: '重试' }]),
-    pi(4, '3', 'toolResult', 'private tool result'), { type: 'model_change', id: '5', parentId: '4' },
-    pi(6, '5', 'assistant', [{ type: 'thinking', thinking: 'private reasoning' }, { type: 'toolCall', name: 'private' }, { type: 'text', text: '收到' }], 'stop')))
+    pi(2, '1', 'assistant', 'abandoned branch'), pi(3, '1', 'user', [{ type: 'text', text: '重试' }]),
+    { type: 'message', id: '4', parentId: '3', timestamp: time(4), message: { role: 'toolResult', toolCallId: 'c1', content: [{ type: 'text', text: 'tool output' }], timestamp: AT + 4 } },
+    { type: 'model_change', id: '5', parentId: '4' },
+    pi(6, '5', 'assistant', [{ type: 'thinking', thinking: 'plan next' }, { type: 'toolCall', id: 'c2', name: 'bash', arguments: { command: 'ls' } }, { type: 'text', text: '收到' }], 'stop')))
   const read = eventsPageOf['pi-web']!, all = read(log, options)
-  expect(words(all)).toEqual([['user/message', '保留'], ['user/message', '重试'], ['assistant/message', '收到']])
-  expect(JSON.stringify(all)).not.toContain('private')
+  expect(all.events.map(e => e.type)).toEqual(['user/message', 'user/message', 'tool/result', 'assistant/message'])
+  expect(JSON.stringify(all)).not.toContain('abandoned branch')
+  const saidAll = read(log, { ...options, said: true })
+  expect(words(saidAll)).toEqual([['user/message', '保留'], ['user/message', '重试'], ['assistant/message', '收到']])
+  expect(JSON.stringify(saidAll)).not.toContain('plan next')
+  expect(JSON.stringify(saidAll)).not.toContain('tool output')
   const last = read(log, { ...options, limit: 2, said: true })
   expect(read(log, { ...options, before: last.next }).events).toEqual(all.events.slice(0, 1))
   appendFileSync(log, lines(pi(7, '1', 'assistant', '新分支', 'stop'),
-    { type: 'message', message: { role: 'assistant', content: 'private, no branch id' } }))
+    { type: 'message', message: { role: 'assistant', content: 'no branch id' } }))
   expect(words(read(log, options))).toEqual([['user/message', '保留'], ['assistant/message', '新分支']])
+  expect(JSON.stringify(read(log, options))).not.toContain('no branch id')
 })
 
 function indexPi(dir: string, path: string): void {

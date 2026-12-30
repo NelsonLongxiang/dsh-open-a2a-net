@@ -13,9 +13,10 @@ import { basename, dirname, join } from 'node:path'
 import { zstdDecompressSync } from 'node:zlib'
 import type { IndexedEvents } from './session-events.ts'
 import { questionLine } from './owner-asks.ts'
-import { chatReader, type ChatKind } from './session-chat-log.ts'
+import { chatReader } from './session-chat-log.ts'
 import { OWNER_REQUEST_ID, readSpeaker, type Speaker } from './superagent/host/owner-delegate-scope.ts'
 import { stripWindowPictures } from './session-pictures.ts'
+import { hideSecrets } from './session-templates.ts'
 import { scanZstdFramesFromFd, TRANSCRIPT_MAX_DECOMPRESSED_BYTES, TRANSCRIPT_MAX_STREAMING_TAIL_BYTES } from './session-transcript.ts'
 
 /** How much of a log one page may cost to read, up to its first event and from there on, and how much text it may hold. A page that ends for it says where to go on. */
@@ -824,11 +825,192 @@ export function wordSteps(harness: string, path: string, from: number): { readon
 const byPlace = (events: EventsOf, tells: (row: Record<string, unknown>) => Tells) => (path: string, asked: EventsAsked): EventsPage =>
   eventsPage(plainLinesBack(path, asked.before), (line, at) => { const row = rowOf(line); return { place: at, events: events(row, at).map(event => spoken(event, asked.whose)), tells: tells(row) } }, asked)
 
-/** Visible user/assistant chat page for Codex and Pi Web. Pi Web walks from the current leaf so cursors stay on the active branch. */
-const chatPage = (kind: ChatKind) => (path: string, asked: EventsAsked): EventsPage => {
-  const read = chatReader(kind)
-  return eventsPage(plainLinesBack(path, kind === 'codex' ? asked.before : undefined), (line, place) => {
-    const { at, role, text } = read(rowOf(line))
+/** Timestamp from ISO string or positive safe integer ms. */
+const chatInstant = (value: unknown): number | undefined => {
+  const n = typeof value === 'string' ? Date.parse(value) : value
+  return typeof n === 'number' && Number.isSafeInteger(n) && n > 0 ? n : undefined
+}
+
+/** Join shell argv arrays into a single readable command string. */
+const joinShellCmd = (parts: readonly unknown[]): string => parts
+  .filter((p): p is string => typeof p === 'string')
+  .map(p => (/[\s"'$`\\]/.test(p) ? JSON.stringify(p) : p))
+  .join(' ')
+
+/** Extract the first file path mentioned in a Codex `apply_patch` body. */
+const patchFilePath = (patch: string): string | undefined =>
+  /^\*\*\* (?:Update|Add|Delete) File:\s*(.+?)\s*$/m.exec(patch)?.[1]
+
+/** Redact secrets in every JSON string leaf before serializing and on the serialized JSON so both inner quoted secrets and JSON key-value secrets are masked. */
+const hideJson = (value: unknown): unknown =>
+  typeof value === 'string' ? hideSecrets(value)
+  : Array.isArray(value) ? value.map(hideJson)
+  : value !== null && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([k, v]) => [k, hideJson(v)]))
+  : value
+
+const hideJsonStringify = (value: unknown): string => hideSecrets(JSON.stringify(hideJson(value)))
+
+const hideJsonText = (raw: string): string => {
+  try { return hideJsonStringify(JSON.parse(raw)) } catch { return hideSecrets(raw) }
+}
+
+/** Normalize built-in Codex tool calls to standard names/arguments understood by the session UI; preserve unknown/MCP names. */
+function codexToolCall(rawName: string, namespace: unknown, rawArgs: string, isCustom: boolean): { readonly name: string; readonly arguments: string } {
+  const ns = typeof namespace === 'string' && namespace.trim() !== '' ? `${namespace.trim()}:` : ''
+  const fullName = ns + rawName
+  const parseObj = (): Record<string, unknown> | undefined => {
+    try { const v = JSON.parse(rawArgs); return v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : undefined } catch { return undefined }
+  }
+  if (ns === '') {
+    if (rawName === 'exec_command' || rawName === 'shell_command' || rawName === 'shell') {
+      const obj = parseObj()
+      if (obj !== undefined) {
+        const cmd = typeof obj.command === 'string' ? obj.command
+          : Array.isArray(obj.command) ? joinShellCmd(obj.command)
+          : typeof obj.cmd === 'string' ? obj.cmd : undefined
+        const { cmd: _c, ...rest } = obj
+        const normalized = cmd !== undefined ? { ...rest, command: cmd } : obj
+        return { name: 'bash', arguments: hideJsonStringify(normalized) }
+      }
+      return { name: 'bash', arguments: hideJsonText(rawArgs) }
+    }
+    if (rawName === 'apply_patch') {
+      const obj = isCustom ? undefined : parseObj()
+      const patch = typeof obj?.patch === 'string' ? obj.patch : typeof obj?.input === 'string' ? obj.input : rawArgs
+      const filePath = typeof obj?.file_path === 'string' ? obj.file_path : patchFilePath(patch)
+      return { name: 'edit', arguments: hideJsonStringify({ ...(filePath ? { file_path: filePath } : {}), patch }) }
+    }
+    if (rawName === 'read_file' || rawName === 'write_file') {
+      const target = rawName === 'read_file' ? 'read' : 'write'
+      const obj = parseObj()
+      if (obj !== undefined && typeof obj.path === 'string' && obj.file_path === undefined) {
+        const { path: filePath, ...rest } = obj
+        return { name: target, arguments: hideJsonStringify({ file_path: filePath, ...rest }) }
+      }
+      return { name: target, arguments: hideJsonText(rawArgs) }
+    }
+    if (rawName === 'grep_files') return { name: 'grep', arguments: hideJsonText(rawArgs) }
+    if (rawName === 'list_dir' || rawName === 'glob_files') return { name: 'glob', arguments: hideJsonText(rawArgs) }
+    if (rawName === 'update_plan') {
+      const obj = parseObj()
+      if (obj !== undefined && Array.isArray(obj.plan)) {
+        const todos = obj.plan.map(object).flatMap(({ step, status }) => typeof step === 'string' ? [{ content: step, status: typeof status === 'string' ? status : 'pending' }] : [])
+        return { name: 'todo_write', arguments: hideJsonStringify({ todos }) }
+      }
+    }
+    if (isCustom && rawName === 'exec') {
+      return { name: 'exec', arguments: hideJsonStringify({ code: rawArgs }) }
+    }
+  }
+  return { name: fullName, arguments: hideJsonText(rawArgs) }
+}
+
+/** Parse Codex `function_call_output` / `custom_tool_call_output` body into standard blocks + error flag. */
+function codexToolOutput(raw: unknown, explicitError: boolean): { readonly content: Block[]; readonly isError: boolean } {
+  let isError = explicitError
+  if (typeof raw === 'string') {
+    let text = raw
+    if (raw.startsWith('{')) {
+      try {
+        const parsed = object(JSON.parse(raw))
+        const meta = object(parsed.metadata)
+        if (typeof parsed.output === 'string') text = parsed.output
+        if (typeof meta.exit_code === 'number' && meta.exit_code !== 0) isError = true
+      } catch { /* plain text output */ }
+    }
+    if (!isError && /^(?:Process exited with code [1-9]\d*|Exit code:\s*[1-9]\d*)/m.test(text)) isError = true
+    const clean = hideSecrets(text)
+    return { content: clean.trim() !== '' ? [{ type: 'text', text: clean }] : [], isError }
+  }
+  if (Array.isArray(raw)) {
+    const out: Block[] = []
+    for (const item of raw.map(object)) {
+      if ((item.type === 'input_text' || item.type === 'output_text' || item.type === 'text') && typeof item.text === 'string') {
+        const clean = hideSecrets(item.text)
+        if (clean.trim() !== '') out.push({ type: 'text', text: clean })
+      } else if (item.type === 'input_image' || item.type === 'image') {
+        out.push({ type: 'image' })
+      }
+    }
+    return { content: out, isError }
+  }
+  return { content: [], isError }
+}
+
+/** Extract Codex step events (`reasoning`, tool calls, tool outputs) from a `response_item` payload. Never emits `message` or `encrypted_content`. */
+function codexStepEvents(payload: Record<string, unknown>, place: number, at: number | undefined, saidOnly: boolean): readonly PageEvent[] {
+  const pt = payload.type
+  const time = at !== undefined ? { time: at } : {}
+  if (pt === 'function_call' || pt === 'custom_tool_call') {
+    const isCustom = pt === 'custom_tool_call'
+    const id = typeof payload.call_id === 'string' && payload.call_id !== '' ? payload.call_id : typeof payload.id === 'string' && payload.id !== '' ? payload.id : undefined
+    const rawName = typeof payload.name === 'string' && payload.name !== '' ? payload.name : undefined
+    if (id === undefined || rawName === undefined) return []
+    if (saidOnly) return [{ type: 'assistant/message', seq: place, ...time, data: { message: { role: 'assistant', content: [{ type: 'tool-call', id, name: rawName, arguments: '' }] } } }]
+    const rawArgs = isCustom
+      ? (typeof payload.input === 'string' ? payload.input : payload.input === undefined || payload.input === null ? '' : JSON.stringify(payload.input))
+      : typeof payload.arguments === 'string' ? payload.arguments : JSON.stringify(payload.arguments ?? {})
+    const call = codexToolCall(rawName, payload.namespace, rawArgs, isCustom)
+    return [{ type: 'assistant/message', seq: place, ...time, data: { message: { role: 'assistant', content: [{ type: 'tool-call', id, name: call.name, arguments: call.arguments }] } } }]
+  }
+  if (pt === 'local_shell_call') {
+    const id = typeof payload.call_id === 'string' && payload.call_id !== '' ? payload.call_id : typeof payload.id === 'string' && payload.id !== '' ? payload.id : `shell-${place}`
+    if (saidOnly) return [{ type: 'assistant/message', seq: place, ...time, data: { message: { role: 'assistant', content: [{ type: 'tool-call', id, name: 'bash', arguments: '' }] } } }]
+    const action = object(payload.action)
+    const cmd = Array.isArray(action.command) ? joinShellCmd(action.command) : typeof action.command === 'string' ? action.command : ''
+    const args = hideJsonStringify({ command: cmd, ...(typeof action.working_directory === 'string' && action.working_directory !== '' ? { workdir: action.working_directory } : {}) })
+    return [{ type: 'assistant/message', seq: place, ...time, data: { message: { role: 'assistant', content: [{ type: 'tool-call', id, name: 'bash', arguments: args }] } } }]
+  }
+  if (pt === 'web_search_call') {
+    const id = typeof payload.id === 'string' && payload.id !== '' ? payload.id : `ws-${place}`
+    if (saidOnly) return [{ type: 'assistant/message', seq: place, ...time, data: { message: { role: 'assistant', content: [{ type: 'tool-call', id, name: 'web_search', arguments: '' }] } } }]
+    const action = object(payload.action)
+    const isFetch = action.type === 'open_page' || action.type === 'find_in_page'
+    const name = isFetch ? 'web_fetch' : 'web_search'
+    const args = isFetch
+      ? hideJsonStringify({ ...(typeof action.url === 'string' ? { url: action.url } : {}), ...(typeof action.pattern === 'string' ? { pattern: action.pattern } : {}) })
+      : hideJsonStringify({ query: typeof action.query === 'string' ? action.query : Array.isArray(action.queries) ? action.queries.filter((q): q is string => typeof q === 'string').join(' ') : '' })
+    return [{ type: 'assistant/message', seq: place, ...time, data: { message: { role: 'assistant', content: [{ type: 'tool-call', id, name, arguments: args }] } } }]
+  }
+  if (saidOnly) return []
+  if (pt === 'reasoning') {
+    const texts: string[] = []
+    for (const part of (Array.isArray(payload.summary) ? payload.summary : []).map(object)) {
+      if (typeof part.text === 'string' && part.text.trim() !== '') texts.push(part.text.trim())
+    }
+    if (texts.length === 0) {
+      for (const part of (Array.isArray(payload.content) ? payload.content : []).map(object)) {
+        if (typeof part.text === 'string' && part.text.trim() !== '') texts.push(part.text.trim())
+      }
+    }
+    if (texts.length === 0) return []
+    return [{ type: 'assistant/message', seq: place, ...time, data: { message: { role: 'assistant', content: [{ type: 'reasoning', text: hideSecrets(texts.join('\n\n')) }] } } }]
+  }
+  if (pt === 'function_call_output' || pt === 'custom_tool_call_output') {
+    const id = typeof payload.call_id === 'string' && payload.call_id !== '' ? payload.call_id : undefined
+    if (id === undefined) return []
+    const { content, isError } = codexToolOutput(payload.output, payload.is_error === true)
+    return [{ type: 'tool/result', seq: place, ...time, data: { message: { role: 'tool', toolCallId: id, ...(isError ? { isError: true } : {}), content } } }]
+  }
+  return []
+}
+
+/** Codex session page with both visible messages and tool/reasoning steps; skips non-event/non-step lines before JSON.parse. */
+const codexPage = (path: string, asked: EventsAsked): EventsPage => {
+  const read = chatReader('codex')
+  const saidOnly = asked.said === true
+  return eventsPage(plainLinesBack(path, asked.before), (line, place) => {
+    const isEvent = line.includes('"event_msg"')
+    const isResp = !isEvent && line.includes('"response_item"')
+    if (!isEvent && !isResp) return { place, events: [] }
+    if (isResp && saidOnly && !line.includes('_call"')) return { place, events: [] }
+    const row = rowOf(line)
+    if (row.type === 'response_item') {
+      const payload = object(row.payload)
+      const at = chatInstant(row.timestamp) ?? chatInstant(payload.completed_at_ms)
+      return { place, events: codexStepEvents(payload, place, at, saidOnly) }
+    }
+    const { at, role, text } = read(row)
     if (text === undefined || role === undefined) return { place, events: [] }
     const content = [{ type: 'text', text }], event = { seq: place, ...(at !== undefined ? { time: at } : {}) }
     return { place, events: [role === 'user'
@@ -837,8 +1019,55 @@ const chatPage = (kind: ChatKind) => (path: string, asked: EventsAsked): EventsP
   }, asked)
 }
 
+/** Pi Web session page along the active parentId branch, including thinking, toolCall, and toolResult steps. */
+const piWebPage = (path: string, asked: EventsAsked): EventsPage => {
+  let parent: string | null | undefined
+  const saidOnly = asked.said === true
+  return eventsPage(plainLinesBack(path), (line, place) => {
+    if (parent === null) return { place, events: [] }
+    const row = rowOf(line)
+    if (row.type === 'session' || typeof row.id !== 'string' || row.id === '') return { place, events: [] }
+    if (parent !== undefined && row.id !== parent) return { place, events: [] }
+    parent = typeof row.parentId === 'string' ? row.parentId : null
+    if (row.type !== 'message') return { place, events: [] }
+    const msg = object(row.message), at = chatInstant(msg.timestamp) ?? chatInstant(row.timestamp)
+    const time = at !== undefined ? { time: at } : {}
+    const rawParts = typeof msg.content === 'string' ? [{ type: 'text', text: msg.content }] : Array.isArray(msg.content) ? msg.content.map(object) : []
+    if (msg.role === 'user') {
+      const content = blocks(rawParts)
+      return { place, events: content.length === 0 ? [] : [spoken({ type: 'user/message', seq: place, ...time, data: { content, source: { kind: 'user' } } }, asked.whose)] }
+    }
+    if (msg.role === 'assistant') {
+      const mapped = rawParts.flatMap((part): Block[] => {
+        if (part.type === 'thinking') {
+          if (saidOnly) return []
+          const txt = typeof part.thinking === 'string' ? part.thinking : typeof part.text === 'string' ? part.text : ''
+          return txt.trim() !== '' ? [{ type: 'reasoning', text: hideSecrets(txt) }] : []
+        }
+        if (part.type === 'toolCall') {
+          const id = typeof part.id === 'string' && part.id !== '' ? part.id : `pi-${place}`
+          const name = typeof part.name === 'string' && part.name !== '' ? part.name : 'tool'
+          const args = saidOnly ? '' : (typeof part.arguments === 'string' ? hideJsonText(part.arguments) : hideJsonStringify(part.arguments ?? {}))
+          return [{ type: 'tool-call', id, name, arguments: args }]
+        }
+        return [part]
+      })
+      const content = blocks(mapped)
+      return { place, events: content.length === 0 ? [] : [{ type: 'assistant/message', seq: place, ...time, data: { message: { role: 'assistant', content } } }] }
+    }
+    if (msg.role === 'toolResult') {
+      if (saidOnly) return { place, events: [] }
+      const toolCallId = typeof msg.toolCallId === 'string' && msg.toolCallId !== '' ? msg.toolCallId : undefined
+      if (toolCallId === undefined) return { place, events: [] }
+      const content = blocks(rawParts.map(part => part.type === 'text' && typeof part.text === 'string' ? { type: 'text', text: hideSecrets(part.text) } : part))
+      return { place, events: [{ type: 'tool/result', seq: place, ...time, data: { message: { role: 'tool', toolCallId, ...(msg.isError === true ? { isError: true } : {}), content } } }] }
+    }
+    return { place, events: [] }
+  }, asked)
+}
+
 /** A page of the log of another harness's session, by the harness. */
 export const eventsPageOf: Readonly<Record<string, (path: string, asked: EventsAsked) => EventsPage>> = {
   'claude-code': byPlace(claudeCodeEvents, claudeCodeTells), antigravity: byPlace(antigravityEvents, antigravityTells),
-  codex: chatPage('codex'), 'pi-web': chatPage('pi-web'),
+  codex: codexPage, 'pi-web': piWebPage,
 }
