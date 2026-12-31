@@ -293,6 +293,11 @@ describe('Pi Web', () => {
     expect(await busy.way!('go on', 'steer')).toEqual({ delivered: 'queued', until: 'step' }); expect(busy.posted.map(one => (one as { streamingBehavior: string }).streamingBehavior)).toEqual(['followUp', 'followUp', 'steer'])
   })
 
+  it('may take longer over words that were kept back, as nobody waits for the answer: it loads a session first that is not loaded', async () => {
+    const limits = vi.spyOn(AbortSignal, 'timeout'), { way } = await session(), over = (): number[] => limits.mock.calls.splice(0).map(([ms]) => ms).filter(ms => ms !== 1450)
+    await way!('go on'); expect(over()).toEqual([7600]); await way!('go on', 'queue', true); expect(over()).toEqual([20_000])
+  })
+
   const tells = (path: string, message: object): void => { appendFileSync(path, `${JSON.stringify({ type: 'message', message })}\n`) }, over = { role: 'assistant', stopReason: 'aborted' }
   it('has its turn ended, with the command that ran in it, and is told again what waited: it gives that back and keeps none of it', async () => {
     const runs = await session({ state: works, taken: path => { tells(path, { role: 'toolResult', isError: true, content: [{ type: 'text', text: 'Command aborted' }] }); tells(path, over); return { success: true, data: { steering: [], followUp: [] } } } })

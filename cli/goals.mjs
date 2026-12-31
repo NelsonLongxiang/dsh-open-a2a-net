@@ -64,7 +64,7 @@ export function endOf(answer) {
   return undefined
 }
 
-/** Whether a reported session row is currently at rest (turn finished, not working, not blocked by a dialog, exit, pending question, or window queue). Shared by standing goals and held owner messages. */
+/** Whether a reported session row is currently at rest (turn finished, not working, not blocked by a dialog, exit, pending question, or window queue): then its goal may go on. */
 export function turnAtRest(row) {
   return row !== undefined && row.state !== 'working' && row.why !== 'dialog' && row.why !== 'exited' && !(row.waiting?.length > 0) && !(row.queued > 0)
 }
@@ -129,8 +129,10 @@ export function standingGoals(folder, log, { say, letIn, placeOf, saidAt = () =>
     }
     const edit = /^edit\s+(\S.*)$/s.exec(asked)?.[1], unfinished = goal !== undefined && goal.why !== 'complete'
     if (asked === 'edit') return told(w.empty, 'error')
-    if (edit === undefined ? unfinished : !unfinished) return told(edit === undefined ? w.stands : w.none, 'error')
-    const maxRounds = edit === undefined ? ROUNDS : goal.rounds + ROUNDS, again = doubts(goal).includes(id), line = flying.get(session) ?? new Set()
+    const line = flying.get(session) ?? new Set()
+    // One that is on its way itself stands behind the goal that stands now.
+    if (edit === undefined ? unfinished && !line.has(id) : !unfinished) return told(edit === undefined ? w.stands : w.none, 'error')
+    const maxRounds = edit === undefined ? ROUNDS : goal.rounds + ROUNDS, again = doubts(goal).includes(id)
     flying.set(session, line.add(id))
     // Written down first: cut off after this, or without a word of what came of it, nobody can tell what the goal is until it is set or changed anew.
     if (goal !== undefined && !again) set(session, doubting(goal, [...doubts(goal), id]))
@@ -187,12 +189,12 @@ export function standingGoals(folder, log, { say, letIn, placeOf, saidAt = () =>
     const n = goal.rounds + 1, asked = randomUUID(), { next, ...rest } = goal
     // Written down first: cut off after this, the same round is not said twice.
     set(id, { ...rest, rounds: n, asked, at: clock(), quiet })
-    const said = await say({ session: id, text: WORDS[goal.zh ? 'zh' : 'en'].next(n, goal.maxRounds), browser, speaker: { ...speaker, via: { id: 'a2a-net-goal', name: 'A2A-NET' } }, request_id: asked, noDraft: true })
+    const said = await say({ session: id, text: WORDS[goal.zh ? 'zh' : 'en'].next(n, goal.maxRounds), browser, speaker: { ...speaker, via: { id: 'a2a-net-goal', name: 'A2A-NET' } }, request_id: asked, byItself: () => all.get(id)?.asked === asked && all.get(id).state === 'active' && !(flying.get(id)?.size > 0) })
     // Not a round when it did not get there: restore the earlier cursor when nothing was typed so the next check sees the same completed turn.
     const now = all.get(id)
     if (said.code !== undefined && now?.asked === asked) {
-      const retry = said.code === 'window' && said.why === 'draft'
-        ? { rounds: goal.rounds, asked: goal.asked, at: goal.at, quiet: goal.quiet, next: clock() + 10_000 }
+      const retry = said.code === 'window' && (said.why === 'draft' || said.why === 'busy')
+        ? { rounds: goal.rounds, asked: goal.asked, at: goal.at, quiet: goal.quiet, next: goal.next === 0 ? 0 : clock() + 10_000 }
         : { rounds: goal.rounds, ...(said.untouched === true || (said.code === 'window' && said.why !== 'unsent') ? { asked: goal.asked, at: goal.at } : {}), quiet: goal.quiet + 1, next: clock() + Math.min(AGAIN_MS * 2 ** goal.quiet, AGAIN_MOST_MS) }
       set(id, { ...now, ...retry })
       log(`the goal of ${id} waits: ${said.code}${said.why ? ` (${said.why})` : ''}`)
@@ -212,7 +214,7 @@ export function standingGoals(folder, log, { say, letIn, placeOf, saidAt = () =>
     /** Nobody can tell whether what was said to a session has been taken back: where that set or changed its goal, nobody can tell what the goal is, unless those words are found in its log. */
     doubted(id, said) { const goal = all.get(id); if (goal !== undefined) set(id, within(goal, said, one => (one.place ?? placeOf(id, said)) === undefined ? doubting(one, [said, ...doubts(one)]) : one)) },
     /** Whether the owner has just said that the goal of a session goes on, and it has not yet. */
-    goesOn: id => all.get(id)?.next === 0,
+    goesOn: id => all.get(id)?.state === 'active' && all.get(id).next === 0,
     /** How far the goal of a session is, for its row. */
     of: id => { const goal = all.get(id); return goal === undefined ? {} : { goal: { state: goal.state, ...(goal.why === undefined ? {} : { why: goal.why }), rounds: goal.rounds, maxRounds: goal.maxRounds } } },
     /** What the goal of a session is, for its page: in the words it was set or last changed with, which each have an id of their own. Nothing as long as nobody can tell. */

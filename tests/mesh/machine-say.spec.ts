@@ -130,6 +130,17 @@ describe('the program itself', () => {
     return { b, desk, cli, allow, row, program, printed: () => printed }
   }
 
+  it('tells of words that have waited for some minutes though their session is at rest: since when and what keeps them out, on its row and on its page, until they are in', async () => {
+    const desk = deskWith({ screen: SCREENS['claude-code']('/compact and') }), one = 'claude-code:one', since = Date.now() - 200_000, cli = join(desk.home, 'cli'); mkdirSync(cli)
+    // As the program left them when it was last ended.
+    writeFileSync(join(cli, 'held-queue.json'), JSON.stringify([{ said: 'r-1', session: one, at: since - 1_000, words: 'w', text: 'and the lids', browser: { name: BROWSER.name, mark: MARK }, speaker: OWNER, atConsole: false, lastWhy: 'draft', stuckAt: since }]))
+    const { b, printed } = await runsAt(desk, '--say'), soon = (is: (row: Record<string, any>) => void): Promise<void> => vi.waitFor(async () => { is(await b.of(one)) }, { timeout: 25_000, interval: 100 })
+    await soon(row => { expect(row, printed()).toMatchObject({ state: 'idle', stuck: { since, why: 'draft' } }); expect(row.can).toContain('read') }); expect((await b.call('GET', `user/session?id=${one}&format=events&limit=10`)).queued).toEqual([{ text: 'and the lids', at: since - 1_000, request_id: 'r-1', said: 'r-1', why: 'draft' }]); expect(desk.typed()).toEqual([])
+    // It works again: from the first report that says so they are not stuck.
+    desk.session({ status: 'busy' }); let first!: Record<string, any>; await soon(row => { first = row; expect(row.state).toBe('working') }); expect(first).not.toHaveProperty('stuck')
+    desk.session(); desk.set({ screen: SCREENS['claude-code']('') }); await vi.waitFor(() => { expect(desk.typed(), printed()).toEqual([expect.stringContaining('and the lids')]) }, { timeout: 25_000, interval: 100 }); await soon(row => { desk.session(); expect(row).toMatchObject({ state: 'idle' }) }); expect(await b.of(one)).not.toHaveProperty('stuck')
+  }, 60_000)
+
   it('types what the owner says into the window, once, and tells what became of it; whether it does is on the list', async () => {
     const { b, desk, cli, row, printed } = await runs('--say'); expect(await row('say')).toMatchObject({ can: ['read', 'say', 'image', 'rename', 'goal', 'steer', 'queue', 'stop', 'recall'] })
     const say = (more: object = {}): Promise<Record<string, any>> => b.say({ id: 'claude-code:one', ...more })
@@ -178,7 +189,7 @@ describe('the program itself', () => {
     expect(await say('r-1', 'take the red one')).toEqual({ status: 200, ok: true, id: one, delivered: 'queued', until: 'step', request_id: 'r-1' }); await vi.waitFor(async () => { expect(await b.of(one), printed()).toMatchObject({ state: 'working', since, dialogSince: since, can: OPEN, cannot: { stop: 'dialog' } }) }, { timeout: 15_000, interval: 100 }); expect(await b.of(one)).not.toHaveProperty('mute')
     // Now it asks itself, and has for long.
     desk.log({ type: 'assistant', timestamp: new Date(since).toISOString(), message: { id: 'm-2', content: [{ type: 'tool_use', id: 'c-2', name: 'Bash', input: {} }] } }); expect(await say('r-2', 'and wrap it')).toMatchObject({ status: 200, delivered: 'queued', until: 'step' }); await vi.waitFor(async () => { expect(await b.of(one), printed()).toMatchObject({ state: 'stopped', why: 'dialog', dialogSince: since, can: OPEN, cannot: { stop: 'dialog' } }) }, { timeout: 15_000, interval: 100 })
-    expect(await queued()).toEqual(['take the red one', 'and wrap it'].map((text, n) => ({ text, at: expect.any(Number), request_id: `r-${String(n + 1)}`, said: `r-${String(n + 1)}` })))
+    await vi.waitFor(async () => { expect(await queued()).toEqual(['take the red one', 'and wrap it'].map((text, n) => ({ text, at: expect.any(Number), request_id: `r-${String(n + 1)}`, said: `r-${String(n + 1)}`, why: 'dialog' }))) }, { timeout: 15_000, interval: 100 })
     for (const [what, more, by] of [['stop', { request_id: 's-1' }, rights], ['rename', { name: 'the lamp', speaker: OWNER, request_id: 'n-1', browser: BROWSER }, b.voice]] as const) expect(await b.call('POST', `user/session/${what}`, { id: one, ...more }, by), what).toMatchObject({ status: 409, code: 'window', why: 'dialog' })
     expect(desk.typed()).toEqual([]); desk.session({ status: 'busy' }); await vi.waitFor(() => { expect(desk.typed(), printed()).toEqual(['take the red one', 'and wrap it'].map(text => `\u001b[200~${text}\u001b[201~\r`)) }, { timeout: 15_000, interval: 100 })
     await vi.waitFor(async () => { const now = await b.of(one); expect(now.can, printed()).toEqual(['read', 'say', 'image', 'rename', 'goal', 'steer', 'queue', 'stop', 'recall']); expect(now).not.toHaveProperty('dialogSince') }, { timeout: 15_000, interval: 100 }); expect(printed() + readFileSync(join(cli, 'said.jsonl'), 'utf8')).not.toMatch(/red one|wrap it/)

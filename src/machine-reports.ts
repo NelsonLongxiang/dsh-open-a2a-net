@@ -62,6 +62,8 @@ export interface ReportedSession {
   readonly until?: number
   /** Since when its window has asked for leave to do something, once nobody has answered for ten minutes: the session itself may go on beside it. */
   readonly dialogSince?: number
+  /** Since when words of its owner's that wait for it could have gone in, and what keeps them out: the session itself is not at work. */
+  readonly stuck?: { readonly since: number; readonly why: string }
   /** When its window was closed, if the program there saw it open before; then `mute` is `exited`. */
   readonly closedAt?: number
   /** Since when it has been at work. */
@@ -186,6 +188,8 @@ function readSession(value: unknown): ReportedSession | string {
   if (s.why !== undefined && (typeof s.why !== 'string' || !WORD.test(s.why))) return 'why'
   if (s.until !== undefined && !time(s.until)) return 'until'
   if (s.dialogSince !== undefined && !time(s.dialogSince)) return 'dialogSince'
+  const stuck = s.stuck === undefined ? undefined : object(s.stuck)
+  if (stuck !== undefined && !(time(stuck.since) && typeof stuck.why === 'string' && WORD.test(stuck.why))) return 'stuck'
   if (s.closedAt !== undefined && !time(s.closedAt)) return 'closedAt'
   if (s.since !== undefined && !time(s.since)) return 'since'
   if (s.activeAt !== undefined && !time(s.activeAt)) return 'activeAt'
@@ -209,7 +213,7 @@ function readSession(value: unknown): ReportedSession | string {
   }
   const memory = readSessionMemory(s.memory)
   return {
-    id: s.id, name, harness: s.harness, state: s.state, ...(s.why !== undefined ? { why: s.why } : {}), ...(s.why === 'limit' && s.until !== undefined ? { until: s.until as number } : {}), ...(s.dialogSince !== undefined ? { dialogSince: s.dialogSince as number } : {}), ...(s.why === 'exited' && s.closedAt !== undefined ? { closedAt: s.closedAt as number } : {}), ...(s.since !== undefined ? { since: s.since as number } : {}),
+    id: s.id, name, harness: s.harness, state: s.state, ...(s.why !== undefined ? { why: s.why } : {}), ...(s.why === 'limit' && s.until !== undefined ? { until: s.until as number } : {}), ...(s.dialogSince !== undefined ? { dialogSince: s.dialogSince as number } : {}), ...(stuck !== undefined ? { stuck: { since: stuck.since as number, why: stuck.why as string } } : {}), ...(s.why === 'exited' && s.closedAt !== undefined ? { closedAt: s.closedAt as number } : {}), ...(s.since !== undefined ? { since: s.since as number } : {}),
     ...(s.activeAt !== undefined ? { activeAt: s.activeAt as number } : {}),
     ...(failed !== undefined ? { failed: { code: failed.code as string, at: failed.at as number, ...(failed.after !== undefined ? { after: failed.after as number } : {}) } } : {}),
     ...(waiting.length > 0 ? { waiting: waiting.map(m => ({ what: m.what as string, ...(m.by !== undefined ? { by: m.by as string } : {}), since: m.since as number, ...(m.seq !== undefined ? { seq: m.seq as number } : {}), ...(m.key !== undefined ? { key: m.key as string, ...asked(m.questions) } : {}) })) } : {}),
@@ -314,8 +318,8 @@ export class MachineReports {
   /** Every reported session with its machine and who told of it; those nobody has told of for too long are `lost`. */
   sessions(): readonly SessionElsewhere[] {
     const now = this.now()
-    const all: SessionElsewhere[] = [...this.last].filter(([, row]) => now - row.seenAt <= MACHINE_FORGOTTEN_MS).flatMap(([reporter, { machine, seenAt, sessions, images, renames }]) => sessions.map(({ why, until, dialogSince, since, activeAt, failed, asks, queued, ...session }) => ({
-      ...session, ...(now - seenAt > MACHINE_LOST_MS ? { state: 'lost' } : { ...(why === undefined ? {} : { why }), ...(until === undefined ? {} : { until }), ...(dialogSince === undefined ? {} : { dialogSince }), ...(since === undefined ? {} : { since }), ...(activeAt === undefined ? {} : { activeAt }), ...(failed === undefined ? {} : { failed }), ...(asks === undefined ? {} : { asks }), ...(queued === undefined ? {} : { queued }) }), machine: { ...machine, seenAt }, reporter, ...(images === true ? { images: true as const } : {}), ...(renames === true ? { renames: true as const } : {}),
+    const all: SessionElsewhere[] = [...this.last].filter(([, row]) => now - row.seenAt <= MACHINE_FORGOTTEN_MS).flatMap(([reporter, { machine, seenAt, sessions, images, renames }]) => sessions.map(({ why, until, dialogSince, stuck, since, activeAt, failed, asks, queued, ...session }) => ({
+      ...session, ...(now - seenAt > MACHINE_LOST_MS ? { state: 'lost' } : { ...(why === undefined ? {} : { why }), ...(until === undefined ? {} : { until }), ...(dialogSince === undefined ? {} : { dialogSince }), ...(stuck === undefined ? {} : { stuck }), ...(since === undefined ? {} : { since }), ...(activeAt === undefined ? {} : { activeAt }), ...(failed === undefined ? {} : { failed }), ...(asks === undefined ? {} : { asks }), ...(queued === undefined ? {} : { queued }) }), machine: { ...machine, seenAt }, reporter, ...(images === true ? { images: true as const } : {}), ...(renames === true ? { renames: true as const } : {}),
     })))
     // A session's log may lie on another machine too, from which its owner has moved: where its window is closed it gives way to one that is open, or to the one in which something happened last of those that can still be read.
     const first = new Map<string, SessionElsewhere>(), rank = (row: SessionElsewhere): number => row.mute === 'exited' ? (row.mtimeMs ?? 0) - (row.state === 'lost' ? Number.MAX_SAFE_INTEGER : 0) : Infinity

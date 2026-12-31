@@ -1,26 +1,27 @@
 // @vitest-environment node
 /**
  * Reporter-held window queue for Claude Code & Antigravity (`TASK-172` Step 2):
- * - Private 0600 storage (`held-queue.json`), zero plaintext/hash in `queued` and `said.jsonl`
- * - FIFO flush once session comes to rest (`turnAtRest` shared with `cli/goals.mjs`), strictly before standing goals
+ * - Private 0600 storage (`held-queue.json`), zero plaintext in `said.jsonl`
+ * - FIFO flush once the turn is over, strictly before standing goals
  * - Recall while held (2 queued recall first), recall vs flush race (never `recalled: true` if sent)
- * - Restart while held + crash-safe `typing` begin marker (log hit -> dropped; log miss -> `lost: 'unsure'`, never double-typed)
+ * - Restart while held + crash-safe `typing` begin marker (log hit -> dropped; log miss -> `lost: 'unsure'`, never double-typed); what stands in the log later on takes that back
  * - Window closed -> stays held -> reopened within 24h -> flushes
  * - Full re-checks at flush time: browser revoked (`access`), `no-typing` (`off`), draft (`draft`), dialog (`dialog`)
  * - Nonstop busy 24h expiry -> plaintext deleted, `{ said, at, lost: 'busy' }` kept 7 days or cleared on recall
  * - `lost: 'unsure'` cleared on recall returning `{ ok: true, recalled: false, why: 'gone' }`
  * - Adversarial wrong-delegate `by` cannot recall held or lost items
  */
-import { createHash } from 'node:crypto'
-import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import { appendFileSync, chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { standingGoals, turnAtRest } from '../../cli/goals.mjs'
-import { HOLD_MS, heldWindowQueue, LOST_KEEP_MS } from '../../cli/held-queue.mjs'
+import { HOLD_MS, LATE_LOOKS_MS, LOST_KEEP_MS, STUCK_MS } from '../../cli/held-queue.mjs'
 import { readMachineReport, turnWays } from '../../src/machine-reports.ts'
-import { browserGate, sayer, since } from '../../cli/say.mjs'
+import { formatWindowWithPictures } from '../../src/session-pictures.ts'
+import { browserGate, sayer } from '../../cli/say.mjs'
 
 const OWNER = { kind: 'owner', id: 'u-1', name: 'Owner' } as const
 const MARK = 'a'.repeat(64)
@@ -45,6 +46,14 @@ function setupFolder(allowed = true) {
     [MARK]: { name: 'Chrome', allowed, at: Date.now() },
   }), { mode: 0o600 })
   return { home, folder, logPath }
+}
+
+/** Writes into the log of a session of Pi Web as that does: a tree, in which each row names the one before it. */
+function piLog(path: string): (role: string, text: string, ...pictures: object[]) => void {
+  let last: string | null = null
+  return (role, text, ...pictures) => {
+    const id = randomUUID().slice(0, 8); appendFileSync(path, `${JSON.stringify({ type: 'message', id, parentId: last, timestamp: '2026-01-05T08:00:00.000Z', message: { role, content: [{ type: 'text', text }, ...pictures] } })}\n`); last = id
+  }
 }
 
 describe('reporter-held window queue (TASK-172 Step 2)', () => {
@@ -93,7 +102,7 @@ describe('reporter-held window queue (TASK-172 Step 2)', () => {
     // Working session does not flush
     await Promise.all(s.flushHeld([{ id: CC, state: 'working' }]))
     expect(typed).toEqual([])
-    expect(s.heldQueued(CC)).toEqual([{ text: secret2, at: now, request_id: 'r-2', said: 'r-2' }])
+    expect(s.heldQueued(CC)).toEqual([{ text: secret2, at: now, request_id: 'r-2', said: 'r-2', why: 'busy' }])
 
     // Session comes to rest -> r-2 flushes, plaintext deleted from held-queue.json
     await Promise.all(s.flushHeld([{ id: CC, state: 'idle' }]))
@@ -102,7 +111,7 @@ describe('reporter-held window queue (TASK-172 Step 2)', () => {
     expect(readFileSync(storePath, 'utf8')).not.toContain(secret2)
   })
 
-  it('flushes held owner words strictly before standing goals on the same shared turnAtRest check', async () => {
+  it('flushes held owner words strictly before standing goals', async () => {
     const { home, folder, logPath } = setupFolder()
     const order: string[] = []
     let now = 1_700_000_000_000
@@ -207,17 +216,14 @@ describe('reporter-held window queue (TASK-172 Step 2)', () => {
     writeFileSync(logPath, `${readFileSync(logPath, 'utf8')}{"type":"user","message":{"role":"user","content":"already landed in log"}}\n`)
 
     const typed: string[] = []
-    const q = heldWindowQueue(folder, () => undefined, {
-      letIn: browserGate(folder, () => undefined),
-      types: () => true,
+    const q = sayer(home, folder, () => undefined, {
       logOf: () => logPath,
-      since,
-      typeHeld: async entry => { typed.push(entry.text); return { delivered: 'steered' } },
+      typeHeldOverride: async entry => { typed.push(entry.text); return { delivered: 'steered' } },
       now: () => 2000,
     })
 
     // r-crash-found dropped cleanly; r-crash-miss turned into lost: 'unsure' with plaintext DELETED; r-wait stays active!
-    expect(q.list(CC)).toEqual([
+    expect(q.heldQueued(CC)).toEqual([
       { text: 'still waiting after restart', at: 1000, request_id: 'r-wait', said: 'r-wait' },
       { said: 'r-crash-miss', at: 1003, lost: 'unsure' },
     ])
@@ -226,13 +232,13 @@ describe('reporter-held window queue (TASK-172 Step 2)', () => {
     expect(diskAfterRestart).not.toContain('secret crashed unknown')
 
     // Flushing only sends r-wait, NEVER re-types r-crash-found or r-crash-miss
-    await Promise.all(q.look([{ id: CC, state: 'idle' }]))
+    await Promise.all(q.flushHeld([{ id: CC, state: 'idle' }]))
     expect(typed).toEqual(['still waiting after restart'])
-    expect(q.list(CC)).toEqual([{ said: 'r-crash-miss', at: 1003, lost: 'unsure' }])
+    expect(q.heldQueued(CC)).toEqual([{ said: 'r-crash-miss', at: 1003, lost: 'unsure' }])
 
     // Recalling lost:'unsure' clears it and returns recalled:false, why:'gone'
-    expect(await q.recall(CC, 'r-crash-miss', 'del-A')).toEqual({ ok: true, recalled: false, why: 'gone' })
-    expect(q.list(CC)).toEqual([])
+    expect(await q.recallHeld(CC, 'r-crash-miss', 'del-A')).toEqual({ ok: true, recalled: false, why: 'gone' })
+    expect(q.heldQueued(CC)).toEqual([])
   })
 
   it('re-checks window closed/reopen, browser revoked, no-typing, draft, dialog, and expires 24h busy -> lost kept 7d', async () => {
@@ -254,7 +260,7 @@ describe('reporter-held window queue (TASK-172 Step 2)', () => {
     await s({ session: AGY, text: 'wait for reopen', mode: 'queue', request_id: 'r-reopen', browser: BROWSER, speaker: OWNER, by: 'del-A' })
     await Promise.all(s.flushHeld([])) // window closed (not in rows)
     expect(typed).toEqual([])
-    expect(s.heldQueued(AGY)).toEqual([{ text: 'wait for reopen', at: now, request_id: 'r-reopen', said: 'r-reopen' }])
+    expect(s.heldQueued(AGY)).toEqual([{ text: 'wait for reopen', at: now, request_id: 'r-reopen', said: 'r-reopen', why: 'closed' }])
     now += 60_000
     await Promise.all(s.flushHeld([{ id: AGY, state: 'idle' }])) // reopened within 24h!
     expect(typed).toEqual(['wait for reopen'])
@@ -380,7 +386,7 @@ describe('reporter-held window queue (TASK-172 Step 2)', () => {
     // 1) Draft in box -> real typeHeldIntoWindow MUST NOT call window.type() (deleting `if (box.text !== '' || box.aside)` turns this RED!)
     await Promise.all(s1.flushHeld([{ id: CC, state: 'idle' }]))
     expect(typeCalls).toBe(0)
-    expect(s1.heldQueued(CC)).toEqual([{ text: 'real-window-held-msg', at: expect.any(Number), request_id: 'r-real-1', said: 'r-real-1' }])
+    expect(s1.heldQueued(CC)).toEqual([{ text: 'real-window-held-msg', at: expect.any(Number), request_id: 'r-real-1', said: 'r-real-1', why: 'draft' }])
 
     // 2) Clear draft, fail TWICE in a row with the SAME reason ('access') AFTER markTyping -> typing marker MUST be persisted as cleared so restart keeps message held (not lost:'unsure')
     screenText = CC_EMPTY
@@ -397,7 +403,7 @@ describe('reporter-held window queue (TASK-172 Step 2)', () => {
 
     // Restart reporter: message is STILL held with plaintext intact (NOT turned into lost:'unsure')
     const s2 = makeSayer()
-    expect(s2.heldQueued(CC)).toEqual([{ text: 'real-window-held-msg', at: expect.any(Number), request_id: 'r-real-1', said: 'r-real-1' }])
+    expect(s2.heldQueued(CC)).toEqual([{ text: 'real-window-held-msg', at: expect.any(Number), request_id: 'r-real-1', said: 'r-real-1', why: 'access' }])
 
     // 3) turnWays keeps recall:true even when mute:'off' (no-typing or --say off) if ways.recall === true
     expect(turnWays({
@@ -451,14 +457,14 @@ describe('reporter-held window queue (TASK-172 Step 2)', () => {
     piUp = false
     await Promise.all(s.flushHeld([{ id: PI, state: 'idle' }]))
     expect(calls).toEqual([])
-    expect(s.heldQueued(PI)).toEqual([{ text: 'pi secret 2', at: now, request_id: 'pi-q2', said: 'pi-q2' }])
+    expect(s.heldQueued(PI)).toEqual([{ text: 'pi secret 2', at: now, request_id: 'pi-q2', said: 'pi-q2', why: 'closed' }])
 
     // 5. Pi Web server back, row says idle, but live piStands reports busy -> untouched, stays held, passes mode:'queue'!
     piUp = true
     piBusy = true
     await Promise.all(s.flushHeld([{ id: PI, state: 'idle' }]))
     expect(calls).toEqual([{ text: 'pi secret 2', mode: 'queue', ifIdle: true }])
-    expect(s.heldQueued(PI)).toEqual([{ text: 'pi secret 2', at: now, request_id: 'pi-q2', said: 'pi-q2' }])
+    expect(s.heldQueued(PI)).toEqual([{ text: 'pi secret 2', at: now, request_id: 'pi-q2', said: 'pi-q2', why: 'busy' }])
 
     // 6. Pi Web truly at rest -> flushes #2 via nativeSend with mode:'queue', clears held-queue.json, and lookupQueued knows native=true even after restart!
     piBusy = false
@@ -475,9 +481,7 @@ describe('reporter-held window queue (TASK-172 Step 2)', () => {
       session: PI, text: 'pi crash array msg', at: now,
       request_id: 'pi-q3', said: 'pi-q3', by: 'del-A', typing: { logFrom: crashBefore, at: now },
     }]), { mode: 0o600 })
-    writeFileSync(logPath, readFileSync(logPath, 'utf8') + JSON.stringify({
-      type: 'message', message: { role: 'user', content: [{ type: 'text', text: 'pi crash array msg' }] },
-    }) + '\n')
+    piLog(logPath)('user', 'pi crash array msg')
     const sAfterCrash = makeSayer()
     expect(sAfterCrash.heldQueued(PI)).toEqual([])
 
@@ -501,6 +505,138 @@ describe('reporter-held window queue (TASK-172 Step 2)', () => {
     releaseSend()
     const [recallOut] = await Promise.all([recallPromise, flushPromise])
     expect(recallOut).toEqual({ ok: true, recalled: false, why: 'read' })
+  })
+
+  it('takes it back that words did not arrive once their log has them, for ten minutes and also after a restart, and keeps them out of its file meanwhile', async () => {
+    const { home, folder, logPath } = setupFolder(), PI = 'pi-web:11111111-2222-4333-8444-555555555555', rows = [{ id: PI, state: 'idle' }]
+    let now = 1_700_000_000_000, told = 0
+    const writes = piLog(logPath), arrives = (text: string): void => { writes('user', text) }
+    const make = (more: object = {}) => sayer(home, folder, () => undefined, {
+      says: false, now: () => now, logOf: () => logPath, onChanged: () => { told += 1 },
+      // It loads the session first, and nobody hears its answer.
+      native: () => async (_text: string, { begun }: { begun: (size: number, row: object) => void }) => { begun(statSync(logPath).size, rows[0]!); throw new Error('no answer in time') }, ...more,
+    })
+    const s = make(), file = (): string => readFileSync(join(folder, 'held-queue.json'), 'utf8')
+    const ends = (id: string): object[] => readFileSync(join(folder, 'said.jsonl'), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line) as { do?: string; request_id?: string; said?: string; lost?: string; recovered?: boolean })
+      .filter(one => (one.request_id ?? one.said) === id && ['held-lost', 'held-delivered', 'recall'].includes(one.do ?? '')).map(one => [one.do, one.lost ?? one.recovered])
+    const sends = async (id: string, text: string, s: ReturnType<typeof make>): Promise<void> => {
+      await s({ session: PI, text, mode: 'queue', request_id: id, browser: BROWSER, speaker: OWNER, by: 'del-A' }); await Promise.all(s.flushHeld(rows))
+      expect(s.heldQueued(PI)).toEqual([{ said: id, at: now, lost: 'unsure' }]); expect(file()).not.toContain(text)
+    }
+    // Not there yet, and a moment later it is: also when somebody else says something in between.
+    await sends('late-1', 'load yourself first', s); arrives('another thing'); told = 0
+    s.flushHeld(rows); expect(s.heldQueued(PI)).toHaveLength(1); expect(told).toBe(0)
+    arrives('load yourself first'); now += LATE_LOOKS_MS - 1; s.flushHeld([])
+    expect(s.heldQueued(PI)).toEqual([]); expect(file()).toBe('[]\n'); expect(told).toBe(1); expect(ends('late-1')).toEqual([['held-lost', 'unsure'], ['held-delivered', true]])
+    // Nobody looks for it for ever, and what was said before it was sent is not it.
+    arrives('never arrives'); await sends('late-2', 'never arrives', s); now += LATE_LOOKS_MS; s.flushHeld(rows); arrives('never arrives'); s.flushHeld(rows)
+    expect(s.heldQueued(PI)).toEqual([{ said: 'late-2', at: now - LATE_LOOKS_MS, lost: 'unsure' }]); expect(await s.recallHeld(PI, 'late-2', 'del-A')).toEqual({ ok: true, recalled: false, why: 'gone' })
+    // Nor does it take the row of one that is said so much later.
+    await sends('late-6', 'never arrives', s); arrives('never arrives'); s.flushHeld(rows); expect(s.heldQueued(PI)).toEqual([])
+    // One that was put away is over.
+    await sends('late-3', 'put away', s); await s.recallHeld(PI, 'late-3', 'del-A'); arrives('put away'); s.flushHeld(rows); expect(ends('late-3')).toEqual([['held-lost', 'unsure'], ['recall', undefined]])
+    // The program ended while it sent, and its words are written down after it is back.
+    writeFileSync(join(folder, 'held-queue.json'), JSON.stringify([{ session: PI, text: 'cut off', at: now, request_id: 'late-4', said: 'late-4', by: 'del-A', typing: { logFrom: statSync(logPath).size, at: now } }]), { mode: 0o600 })
+    const back = make(); expect(back.heldQueued(PI)).toEqual([{ said: 'late-4', at: now, lost: 'unsure' }]); expect(file()).not.toContain('cut off')
+    arrives('cut off'); back.flushHeld(rows); expect(back.heldQueued(PI)).toEqual([])
+    // Its sending went wrong once it had begun.
+    const wrong = make({ typeHeldOverride: async (_entry: object, { markTyping }: { markTyping: (from: number) => void }) => { markTyping(statSync(logPath).size); throw new Error('went wrong') } })
+    await sends('late-5', 'all the same', wrong); arrives('all the same'); wrong.flushHeld(rows); expect(wrong.heldQueued(PI)).toEqual([])
+  })
+  it('takes for what was not seen to arrive only the very words, said by a person, and a row for each where they were said more than once', async () => {
+    const { home, folder, logPath } = setupFolder(), PI = 'pi-web:11111111-2222-4333-8444-555555555555', rows = [{ id: PI, state: 'idle' }], now = 1_700_000_000_000
+    const red = Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), Buffer.alloc(8)]), picture = { image: 'red', type: 'image/png', bytes: red.length, sha256: createHash('sha256').update(red).digest('hex') }
+    const row = piLog(logPath); let hears = false, refuses = false, before = (): void => {}; const make = () => sayer(home, folder, () => undefined, {
+      says: false, now: () => now, logOf: () => logPath, fetchImage: async () => ({ data: red }),
+      native: () => Object.assign(async (text: string, { begun }: { begun: (size: number, row: object) => void }) => { before(); begun(statSync(logPath).size, rows[0]!); if (refuses) return { code: 'window', why: 'closed', untouched: true }; if (!hears) throw new Error('no answer in time'); row('user', text); return { delivered: 'steered' } }, { images: true }),
+    })
+    let s = make(); const lost = (...said: string[]): void => { expect(s.heldQueued(PI)).toEqual(said.map(one => ({ said: one, at: now, lost: 'unsure' }))) }
+    const waits = async (id: string, text: string, images: object[] = [], mode = 'queue'): Promise<unknown> => await s({ session: PI, text, mode, request_id: id, browser: BROWSER, speaker: OWNER, by: 'del-A', images })
+    const says = async (id: string, text: string, images: object[] = []): Promise<void> => { await waits(id, text, images); await Promise.all(s.flushHeld(rows)) }
+    // Its own words, what a tool prints, and others around them.
+    await says('r-1', 'go on'); for (const [role, text] of [['assistant', 'I go on'], ['assistant', 'go on'], ['toolResult', 'go on'], ['user', 'go on with the lids']] as const) row(role, text)
+    s.flushHeld(rows); lost('r-1')
+    // Said once more, and that arrives: it is not the first one.
+    hears = true; await says('r-2', 'go on'); s.flushHeld(rows); lost('r-1')
+    row('user', ' go on\n'); s.flushHeld(rows); lost()
+    // Said by hand before it went out, and once more behind its own row: the page tells of the first since then that it is the one.
+    hears = false; row('user', 'the old ones'); await says('o-1', 'the old ones'); s.flushHeld(rows); lost('o-1')
+    const own = statSync(logPath).size; row('user', 'the old ones'); const byHand = statSync(logPath).size; row('user', 'the old ones'); s.flushHeld(rows); lost()
+    expect(s.whose(PI, own)).toMatchObject({ request_id: 'o-1' }); expect(s.whose(PI, byHand)).toBeUndefined()
+    // Two of which nobody knows: one row is that of either, and two are both; also for a program that is started anew.
+    for (const [one, two, anew] of [['r-3', 'r-4', false], ['r-9', 'r-10', true]] as const) {
+      await says(one, 'and the lids'); await says(two, 'and the lids'); if (anew) s = make(); row('user', 'and the lids'); s.flushHeld(rows); lost(one, two)
+      row('user', 'and the lids'); s.flushHeld(rows); lost()
+    }
+    // The program was ended while it sent the first of two, and the other one has arrived: from its notes it knows after its start whose row that is.
+    hears = true; const from = statSync(logPath).size; await says('r-6', 'the last one'); const { words } = readFileSync(join(folder, 'said.jsonl'), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line) as { request_id?: string; words?: string }).find(one => one.request_id === 'r-6')!
+    writeFileSync(join(folder, 'held-queue.json'), JSON.stringify([{ said: 'r-5', session: PI, at: now, words, text: 'the last one', by: 'del-A', browser: BROWSER, speaker: OWNER, atConsole: false, typing: { at: now, logFrom: from } }]), { mode: 0o600 })
+    s = make(); lost('r-5'); s.flushHeld(rows); lost('r-5'); row('user', 'the last one'); s.flushHeld(rows); lost()
+    // The log has the words without the picture that they came with: the second one arrived, and not the first.
+    hears = false; await says('p-1', 'look at this', [picture]); hears = true; await says('p-2', 'look at this'); s.flushHeld(rows); lost('p-1'); row('user', 'look at this'); s.flushHeld(rows); lost()
+    // Said at once in between, it is known whose row that is, also after a restart.
+    hears = false; await says('d-1', 'the red ones'); hears = true; await waits('d-2', 'the red ones', [], 'steer'); for (let n = 0; n < 2; n++) { s.flushHeld(rows); lost('d-1'); s = make() }
+    row('user', 'the red ones'); s.flushHeld(rows); lost()
+    // Its row is known then, and it does not take that of one that goes out later.
+    hears = true; await waits('e-1', 'the next ones', [], 'steer'); s = make(); hears = false; await says('e-2', 'the next ones'); s.flushHeld(rows); lost('e-2'); row('user', 'the next ones'); s.flushHeld(rows); lost()
+    // Of a picture alone the log has no words to know it by.
+    await says('q-1', '', [picture]); row('user', '', { type: 'image', data: red.toString('base64'), mimeType: 'image/png' }); s.flushHeld(rows); lost('q-1'); await s.recallHeld(PI, 'q-1', 'del-A')
+    // What Pi Web would not have after all did not go out, also for a program that is started anew.
+    for (const [one, two, anew] of [['k-1', 'k-2', false], ['k-3', 'k-4', true]] as const) {
+      await says(one, 'the last ones'); refuses = true; await says(two, 'the last ones'); refuses = false; if (anew) s = make()
+      row('user', 'the last ones'); s.flushHeld([{ id: PI, state: 'working', mtimeMs: now }]); expect(s.heldQueued(PI)).toMatchObject([{ said: two, text: 'the last ones' }]); await s.recallHeld(PI, two, 'del-A')
+    }
+    // What did not go out takes nobody's row: still waiting, or taken back before.
+    hears = false; await says('n-1', 'the blue ones'); await waits('n-2', 'the blue ones'); row('user', 'the blue ones'); s.flushHeld([{ id: PI, state: 'working', mtimeMs: now }]); expect(s.heldQueued(PI)).toMatchObject([{ said: 'n-2', why: 'busy' }])
+    await s.recallHeld(PI, 'n-2', 'del-A'); await says('n-3', 'the blue ones'); row('user', 'the blue ones'); s.flushHeld(rows); lost()
+    // The first one's row stands there before the second goes out: that cannot be the second's.
+    await says('t-1', 'the green ones'); before = () => { row('user', 'the green ones') }; await says('t-2', 'the green ones'); before = () => {}; s.flushHeld(rows); lost('t-2'); row('user', 'the green ones'); s.flushHeld(rows); lost()
+    // A program that is started anew goes on looking, and has no words for that in its file.
+    await says('s-1', 'after the start'); s = make(); lost('s-1'); expect(readFileSync(join(folder, 'held-queue.json'), 'utf8')).not.toContain('after the start'); row('user', 'after the start'); s.flushHeld(rows); lost()
+    // Said again later on, only what has come since then counts: those of the same words that were found before do not take its row, also after a restart.
+    hears = false; for (const id of ['r-7', 'r-8']) { await says(id, 'and the lids'); s.flushHeld(rows); lost(id); row('user', 'and the lids'); s.flushHeld(rows); lost(); s = make() }
+  })
+  it('looks for each in the log of its own session: one whose log is gone keeps no other from being found, nor do the same words said to somebody else', async () => {
+    const { home, folder, logPath } = setupFolder(), [ONE, TWO] = ['1', '2'].map(n => `pi-web:${n.repeat(8)}-2222-4333-8444-555555555555`) as [string, string], rows = [ONE, TWO].map(id => ({ id, state: 'idle' })), now = 1_700_000_000_000
+    const s = sayer(home, folder, () => undefined, {
+      says: false, now: () => now, logOf: (id: string) => id === TWO ? logPath : undefined,
+      native: (id: string) => async (_text: string, { begun }: { begun: (size: number, row: object) => void }) => { begun(statSync(logPath).size, { id, state: 'idle' }); throw new Error('no answer in time') },
+    })
+    for (const [id, session] of [['n-1', ONE], ['n-2', TWO]] as const) await s({ session, text: 'go on', mode: 'queue', request_id: id, browser: BROWSER, speaker: OWNER, by: 'del-A' })
+    await Promise.all(s.flushHeld(rows)); piLog(logPath)('user', 'go on'); s.flushHeld(rows)
+    expect(s.heldQueued(ONE)).toEqual([{ said: 'n-1', at: now, lost: 'unsure' }]); expect(s.heldQueued(TWO)).toEqual([])
+  })
+  it.each([['by an earlier version, cut off meanwhile', true], ['now', false]])('knows what went into a window by all that was typed there, with the note of its picture, and by who said it: %s', async (_when, cutOff) => {
+    const { home, folder, logPath } = setupFolder(), at = 1_700_000_000_000, path = join(folder, 'pictures', 'red.png'), whole = formatWindowWithPictures('the\tred one', [path], true)
+    writeFileSync(join(folder, 'held-queue.json'), JSON.stringify([{ said: 'c-1', session: CC, at, words: 'w1', text: 'the\tred one', files: [{ path, type: 'image/png' }], browser: BROWSER, speaker: OWNER, atConsole: true, ...(cutOff ? { typing: { at, logFrom: statSync(logPath).size } } : {}) }]), { mode: 0o600 })
+    writeFileSync(join(folder, 'browsers.json'), JSON.stringify({ [MARK]: { name: 'Chrome', allowed: true, destinations: ['window'], at } }), { mode: 0o600 })
+    const s = sayer(home, folder, () => undefined, { says: true, now: () => at, logOf: () => logPath, typeHeldOverride: async (_entry: object, { markTyping }: { markTyping: (from: number) => void }) => { markTyping(statSync(logPath).size); return { touched: true } } }), row = (content: string, more: object = { promptSource: 'typed' }): void => { appendFileSync(logPath, `${JSON.stringify({ type: 'user', message: { role: 'user', content }, timestamp: '2026-01-05T08:00:00.000Z', ...more })}\n`) }
+    // Without its picture, without the line that a console of Windows gets, and all of it from another session. A tab is written down as four spaces.
+    await Promise.all(s.flushHeld([{ id: CC, state: 'idle' }])); const logged = whole.replaceAll('\t', '    '); row('the    red one'); row(formatWindowWithPictures('the    red one', [path], false)); row(logged, { origin: { kind: 'peer' } }); s.flushHeld([]); expect(s.heldQueued(CC)).toEqual([{ said: 'c-1', at, lost: 'unsure' }])
+    row(logged); s.flushHeld([]); expect(s.heldQueued(CC)).toEqual([])
+  })
+  it('does not say a round of a goal to Codex once that was paused while other words went in before it', async () => {
+    const { home, folder } = setupFolder(), CODEX = 'codex:11111111-2222-4333-8444-555555555555', sent: string[] = []; let on = true, goes = (): void => {}
+    const s = sayer(home, folder, () => undefined, { says: false, logOf: () => undefined, native: () => async (text: string, { begun }: { begun: (size: number, row: object) => void }) => { sent.push(text); begun(0, { id: CODEX, state: 'working' }); if (on) await new Promise<void>(done => { goes = done }); return { delivered: 'steered' } } })
+    const first = s({ session: CODEX, text: 'the lids', mode: 'steer', request_id: 'g-1', browser: BROWSER, speaker: OWNER }), round = s({ session: CODEX, text: 'go on', request_id: 'g-2', browser: BROWSER, speaker: { ...OWNER, via: { id: 'a2a-net-goal', name: 'A2A-NET' } }, byItself: () => on })
+    await vi.waitFor(() => { expect(sent).toHaveLength(1) }); on = false; goes(); expect(await first).toEqual({ delivered: 'steered' }); expect(await round).toEqual({ code: 'window', why: 'busy' }); expect(sent).toEqual(['the lids'])
+  })
+  it('goes on with all the others after a saying whose picture is gone, and says that Pi Web is closed where it gives no answer', async () => {
+    const { home, folder, logPath } = setupFolder(), [ONE, TWO] = ['1', '2'].map(n => `pi-web:${n.repeat(8)}-2222-4333-8444-555555555555`) as [string, string], rows = [ONE, TWO].map(id => ({ id, state: 'idle' }))
+    const at = 1_700_000_000_000, sent: string[] = []; let now = at, silent = true
+    // As it left them when it was last ended; somebody has deleted the picture since.
+    writeFileSync(join(folder, 'held-queue.json'), JSON.stringify([
+      { said: 'p-1', session: ONE, at, words: 'w1', text: 'the red one', files: [{ path: join(folder, 'gone.png'), type: 'image/png' }], browser: BROWSER, speaker: OWNER, atConsole: false },
+      { said: 'p-2', session: TWO, at, words: 'w2', text: 'and the lids', browser: BROWSER, speaker: OWNER, atConsole: false },
+    ]), { mode: 0o600 })
+    const s = sayer(home, folder, () => undefined, { says: false, now: () => now, logOf: () => logPath, native: (id: string) => async (text: string, { begun }: { begun: (size: number, row: object) => void }) => {
+      // It is asked first how the session stands.
+      if (silent) throw new Error('no answer in time')
+      begun(statSync(logPath).size, { id, state: 'idle' }); sent.push(text); return { delivered: 'steered' }
+    } }), reports = async (): Promise<void> => { await Promise.all(s.flushHeld(rows)) }
+    await reports(); expect(s.heldQueued(ONE)).toEqual([{ said: 'p-1', at, lost: 'unsure' }]); expect(s.heldQueued(TWO)).toEqual([{ text: 'and the lids', at, request_id: 'p-2', said: 'p-2', why: 'closed' }])
+    now += STUCK_MS; await reports(); expect(s.heldStuck(TWO)).toEqual({ since: at, why: 'closed' })
+    silent = false; await reports(); expect(sent).toEqual(['and the lids']); expect(s.heldQueued(TWO)).toEqual([])
   })
 
   it('requires explicit window grant in browsers.json when flushing Windows atConsole held-queue entries', async () => {

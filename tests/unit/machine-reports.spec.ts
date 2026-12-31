@@ -72,6 +72,11 @@ describe('a report', () => {
     expect(taken(session({ state: 'working', dialogSince: 'long' })).left).toEqual([{ at: 0, field: 'dialogSince' }])
   })
 
+  it('takes since when words wait for a session that is not at work, and what keeps them out', () => {
+    const stuck = { since: T0, why: 'draft' }; expect(taken(session({ stuck })).report.sessions).toEqual([session({ stuck })]); expect(taken(session({ stuck: { ...stuck, text: 'go' } })).report.sessions[0]!.stuck).toEqual(stuck)
+    for (const bad of [null, 'draft', { since: T0 }, { why: 'draft' }, { since: 'x', why: 'draft' }, { since: T0, why: 'No word' }]) expect(taken(session({ stuck: bad })).left, JSON.stringify(bad)).toEqual([{ at: 0, field: 'stuck' }])
+  })
+
   it('takes when the window of a session was closed, of no other that stopped; it is told also of a machine that is not heard of any more', () => {
     const shut = { state: 'stopped', why: 'exited', mute: 'exited', closedAt: T0 }
     expect(taken(session(shut)).report.sessions).toEqual([session(shut)]); expect(taken(session({ ...shut, why: 'dialog' })).report.sessions[0]).not.toHaveProperty('closedAt')
