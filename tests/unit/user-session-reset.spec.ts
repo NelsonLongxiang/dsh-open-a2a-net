@@ -1,4 +1,5 @@
 /** The owner empties a session in place: what hangs on it is there afterwards, or it is said what is not. */
+import { AsyncResource } from 'node:async_hooks'
 import { expect, it, vi } from 'vitest'
 import { keptKey } from '../../src/user-session-queue.ts'
 import { SessionResets, type ResetAgent, type ResetGoals, type ResetPlugin, type SessionReset, type SessionResetDeps } from '../../src/user-session-reset.ts'
@@ -34,7 +35,7 @@ function bench(more: { stopped?: boolean; goal?: Goal; armed?: boolean; permissi
     sessionResetExecute: async ({ sessionId, confirmShortId }) => { did.push(`emptied ${sessionId} ${confirmShortId}`); Object.assign(log, { model: OWN, permission: 'the default', plan: NO_PLAN, goal: undefined, armed: false, stopped: false, nextStep: [], nextTurn: [] }); loaded = false; return { forkId: 'session-backup' } }, ...more.plugin,
   }
   const deps: SessionResetDeps = {
-    plugin: () => plugin, agent: () => loaded ? agent as unknown as ResetAgent : undefined, moving: () => false, mayNotLoad: () => undefined, activity: async () => [{ kind: 'schedule', items: [{ label: 'every morning' }] }],
+    plugin: () => plugin, agent: () => loaded ? agent as unknown as ResetAgent : undefined, moving: () => false, mayNotLoad: () => undefined, activity: async () => [{ kind: 'schedule', items: [{ label: 'every morning' }] }], schedules: () => undefined,
     projections: async () => ({ goal: log.goal === undefined ? null : { goal: log.goal }, modelSelection: { next: log.model }, permissions: { currentValue: log.permission }, plan: log.plan, inbox: { 'next-turn': [...log.nextTurn], 'next-step': [...log.nextStep] }, stopped: log.stopped || resets.restsSince(ID) !== undefined }),
     goals: () => goals as unknown as ResetGoals, hasModel: async () => {}, may: name => ['read-only', 'the default'].includes(name), permit: (_, name) => { did.push(`may ${name}`); log.permission = name }, plan: async () => { did.push('plans'); log.plan = PLANS }, alone: async (_, work) => { did.push('alone'); try { await work() } finally { did.push(resets.shut(ID) ? 'left alone' : 'no longer alone') } },
     load: async () => { did.push('loaded'); return await load() }, letGo: async () => { did.push('let go of'); loaded = false; return true }, emptied: id => { did.push(`begins anew ${id}`) },
@@ -50,6 +51,60 @@ it('says beforehand what there is and whether it can be reset, and changes nothi
   expect(await b.resets.look(ID)).toEqual({ can: true, turns: 7, messages: 34, keeps: 12, queued: 3, schedules: ['every morning'], goal: { objective: 'count', phase: 'paused' }, model: MODEL, permission: 'read-only' })
   expect(await bench({ plan: PLANS, plugin: { sessionResetDryRun: async () => ({ canReset: true, totalTurns: null }) } }).resets.look(ID)).toMatchObject({ can: true, turns: null, plan: true })
   expect(b.did).toEqual([]); expect(b.last.size).toBe(0)
+})
+
+it('says when the plugin has deleted the backup again', async () => {
+  const b = bench(), empty = b.plugin.sessionResetExecute
+  expect(await b.run()).toHaveProperty('backupDeleted', undefined)
+  b.plugin.sessionResetExecute = async asked => ({ ...await empty(asked), backupDeleted: true })
+  expect(await b.run()).toMatchObject({ step: 'done', backup: 'session-backup', backupDeleted: true })
+})
+
+/** The host's list of schedules: one of each session, and one that begins a session of its own. The method is its class's, as the host has it. */
+class Schedules {
+  async edit(): Promise<void> { throw new Error('nothing is due') }
+  async catalog(..._: readonly unknown[]): Promise<Array<{ id: string; target: { kind: string; sessionId?: string } }>> { return [{ id: 'one', target: { kind: 'session', sessionId: ID } }, { id: 'other', target: { kind: 'session', sessionId: OTHER } }, { id: 'new', target: { kind: 'new' } }] }
+}
+
+it('has the plugin told of none of the schedules of the session it empties, and hides them from nobody else', async () => {
+  const list = new Schedules(), ids = async (): Promise<string[]> => (await list.catalog()).map(({ id }) => id), all = ['one', 'other', 'new'], elsewhere = AsyncResource.bind(ids)
+  const b = bench({ deps: { schedules: () => list } }), empty = b.plugin.sessionResetExecute, seen: Record<string, string[][]> = { [ID]: [], [OTHER]: [] }, go: Record<string, () => void> = {}, left: Record<string, () => Promise<string[]>> = {}
+  b.plugin.sessionResetExecute = async asked => {
+    const { sessionId } = asked, looks = async (): Promise<void> => { seen[sessionId]!.push(await ids()); expect(await elsewhere()).toEqual(all) }
+    left[sessionId] = AsyncResource.bind(ids); await looks(); await new Promise<void>(open => { go[sessionId] = open }); await looks()
+    return await empty(asked)
+  }
+  for (const id of [ID, OTHER]) b.resets.begin(id, undefined, () => true)
+  await vi.waitFor(() => { expect(Object.keys(go)).toHaveLength(2) }); expect(await ids()).toEqual(all)
+  // One is over: the other's are still passed over for it, and what the plugin began for the first and left behind sees all again.
+  go[ID]!(); await b.resets.over(ID); expect(b.last.get(ID)).toMatchObject({ step: 'done' }); expect(await left[ID]!()).toEqual(all); expect(await left[OTHER]!()).toEqual(['one', 'new'])
+  go[OTHER]!(); await b.resets.over(OTHER)
+  expect(seen).toEqual({ [ID]: [['other', 'new'], ['other', 'new']], [OTHER]: [['one', 'new'], ['one', 'new']] }); expect(Object.hasOwn(list, 'catalog')).toBe(false)
+})
+
+it('gives the host\'s list of schedules back as it was, also after a reset that did not go through; one that somebody has laid over it stays', async () => {
+  const list = new Schedules(), own = async (): ReturnType<Schedules['catalog']> => [], b = bench({ deps: { schedules: () => list } }), empty = b.plugin.sessionResetExecute
+  list.catalog = own; expect(await b.run()).toMatchObject({ step: 'done' }); expect(list.catalog).toBe(own)
+  delete (list as Partial<Schedules>).catalog
+  b.plugin.sessionResetExecute = async () => { throw new Error('no room for the backup') }
+  expect(await b.run()).toMatchObject({ step: 'failed' }); expect(Object.hasOwn(list, 'catalog')).toBe(false)
+  let over = list.catalog
+  b.plugin.sessionResetExecute = async asked => { const under = list.catalog; over = async () => await under.call(list); list.catalog = over; return await empty(asked) }
+  expect(await b.run()).toMatchObject({ step: 'done' }); expect(list.catalog).toBe(over); expect(await list.catalog()).toHaveLength(3)
+})
+
+it('has the host look at its schedules again for a reminder that came due meanwhile, once it is over, and for nothing else', async () => {
+  const at = (ms: number): string => new Date(Date.now() + ms).toISOString(), BEFORE = at(-9_000)
+  const row = (id: string, more: object = {}) => ({ id, title: `title of ${id}`, status: 'active', scheduledAt: at(-1_000), updatedAt: BEFORE as string | undefined, target: { kind: 'session', sessionId: ID }, ...more })
+  const rows = [row('later', { scheduledAt: at(3_600_000) }), row('paused', { status: 'paused' }), row('ended', { status: 'ended' }), row('other', { target: { kind: 'session', sessionId: OTHER } }), row('new', { target: { kind: 'new' } })]
+  const edit = vi.fn(async (_: object, __: string): Promise<void> => { expect(b.resets.over(ID)).toBeUndefined() }), b = bench({ deps: { schedules: () => ({ catalog: async () => rows, edit }) } }), empty = b.plugin.sessionResetExecute
+  const asked = async (step: string): Promise<unknown[][]> => { edit.mockClear(); expect(await b.run()).toMatchObject({ step }); await new Promise(done => { setTimeout(done, 20) }); return edit.mock.calls }
+  expect(await asked('done')).toEqual([]); rows.push(row('due'), row('due as well')); const again = (id: string, expectedUpdatedAt: string | null) => [[{ id, action: 'update', expectedUpdatedAt, patch: { title: `title of ${id}` } }, ID]]
+  expect(await asked('done')).toEqual(again('due', BEFORE)); expect(b.warned).toEqual([])
+  // Also after one that did not go through, for one that nobody has changed yet; and that the host cannot do it ends nothing.
+  rows.splice(5, 1, row('never changed', { updatedAt: undefined })); b.plugin.sessionResetExecute = async () => { throw new Error('no room for the backup') }
+  expect(await asked('failed')).toEqual(again('never changed', null)); b.warned.splice(0); b.plugin.sessionResetExecute = empty
+  edit.mockImplementationOnce(async () => { throw new Error('the host is stopping') }); expect(await asked('done')).toHaveLength(1); expect(b.warned).toEqual([expect.stringContaining('the host is stopping')])
 })
 
 it('has one that somebody stopped rest afterwards too, and says so', async () => {
