@@ -28,7 +28,9 @@ vi.mock('../../src/session-transcript.ts', async importOriginal => {
   return { ...actual, projectRecentTranscriptEvents: (...[events, limits]: Parameters<typeof actual.projectRecentTranscriptEvents>) => { kept.push(events); return actual.projectRecentTranscriptEvents(events, limits) } }
 })
 /** Once stopped, the next sweep never ends, and no other begins. One that fails does so once. */
-const sweeps = vi.hoisted(() => ({ stopped: false, fails: false }))
+const sweeps = vi.hoisted(() => ({
+  stopped: false, fails: false, beforeRelease: undefined as undefined | ((id: string) => Promise<void>),
+}))
 /** How long a sweep that unloaded somebody waits before it has their memory given back; the product's is a second. */
 const settle = vi.hoisted(() => ({ ms: 50 }))
 vi.mock('../../src/superagent/host/member-idle-unload.ts', async importOriginal => {
@@ -44,7 +46,14 @@ vi.mock('../../src/superagent/host/member-idle-unload.ts', async importOriginal 
     get IDLE_UNLOAD_SETTLE_MS() { return settle.ms },
     // A page's word that it holds a member open counts for three minutes; here for one second.
     OPEN_IN_PAGE_MS: 1_000,
-    runIdleUnloadSweep: (deps: Parameters<typeof actual.runIdleUnloadSweep>[0]) => sweeps.fails ? (sweeps.fails = false, Promise.reject(new Error('disk full'))) : sweeps.stopped ? new Promise(() => {}) : actual.runIdleUnloadSweep({ ...deps, release: async id => { const out = await deps.release(id); released.push(out); return out } }),
+    runIdleUnloadSweep: (deps: Parameters<typeof actual.runIdleUnloadSweep>[0]) => sweeps.fails ? (sweeps.fails = false, Promise.reject(new Error('disk full'))) : sweeps.stopped ? new Promise(() => {}) : actual.runIdleUnloadSweep({
+      ...deps, release: async id => {
+        if (sweeps.beforeRelease) await sweeps.beforeRelease(id)
+        const out = await deps.release(id)
+        released.push(out)
+        return out
+      },
+    }),
   }
 })
 // The owner's releases are looked at once a minute; here every 50 ms.
@@ -357,6 +366,33 @@ async function withTerminal() {
 }
 
 describe('shared terminal host', () => {
+  it('a terminal opens after the sweep picks the member but before the wake slot is held', async () => {
+    const m = await withTerminal()
+    const launched = Promise.withResolvers<string>()
+    sweeps.beforeRelease = async id => {
+      if (id !== M_ID) return
+      sweeps.beforeRelease = undefined
+      try {
+        const opened = await m.start()
+        if (!opened.ok) throw new Error('not opened')
+        launched.resolve(opened.address)
+      } catch (e) { launched.reject(e) }
+    }
+    try {
+      m.idle(m.M)
+      const address = await launched.promise
+      await vi.waitFor(async () => {
+        const rows = (await m.hostState()).sessions as Array<{ id: string; awake?: string[] }>
+        expect(rows.find(r => r.id === M_ID)?.awake).toEqual(expect.arrayContaining(['shared-terminal']))
+      }, { timeout: 2000 })
+      expect(m.agents.map.has(M_ID)).toBe(true)
+      expect(await m.watch('read', { address })).toMatchObject({ ok: true, running: true })
+      expect(await m.write('stop', { address })).toMatchObject({ ok: true })
+      await m.gone(m.M)
+      expect(shell.close).toHaveBeenCalledTimes(1)
+    } finally { sweeps.beforeRelease = undefined; await m.dispose() }
+  })
+
   it('keeps only the hosting member awake through idle sweeps, then sleeps after stop; start never wakes it', async () => {
     const m = await withTerminal()
     try {
