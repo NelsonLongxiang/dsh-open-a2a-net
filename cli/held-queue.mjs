@@ -2,16 +2,15 @@
  * Reporter-held queue for window-based harnesses (Claude Code, Antigravity) when the owner selects `mode: 'queue'`.
  *
  * - Plaintext is kept in `<folder>/held-queue.json` (0600, atomic rename), never in `said.jsonl` or logs; owner page `queued` carries `text`, `request_id`, `said` (cut to `chars`) while held and `{ said, at, lost }` once expired/lost.
- * - Flushes FIFO once the session comes to rest (`turnAtRest` shared with `cli/goals.mjs`) and its account has quota again (`until`), strictly before standing goals.
+ * - Flushes FIFO once the turn is over (`turnMayBeOver`, then what the window shows) and the account has quota again (`until`), strictly before standing goals.
  * - What was said into the turn at hand while a box stood in the window (`soon`) waits here too: it goes in first, once that box is gone, also while the session works.
- * - Re-checks browser allowlist, typing-enabled, window/process, empty draft box, and no open dialog right before typing.
+ * - Re-checks browser allowlist, typing-enabled, window/process, what stands in the input box, and no open dialog right before typing.
  * - Crash-safe: records `typing: { at, logFrom }` before sending keys; on restart checks the session log after `logFrom`
  *   and if not found deletes plaintext and marks `lost: 'unsure'` (never types a second time).
  * - Expires active entries after 24 h (deleting plaintext, keeping `{ said, at, lost }` for 7 days or until recalled).
  */
 import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { turnAtRest } from './goals.mjs'
 
 export const HOLD_MS = 24 * 60 * 60_000
 export const LOST_KEEP_MS = 7 * 24 * 60 * 60_000
@@ -28,6 +27,11 @@ function normalizeLost(why) {
   if (why === 'view') return 'dialog'
   return 'busy'
 }
+
+/** So long nothing comes of a session that is told as at work, before its window is looked at all the same: that shows whether its turn goes on. */
+export const SILENT_MS = 10 * 60_000
+/** Whether words for the end of a turn may be brought to its window now. What the session has asked its user is no reason against that: they may be the answer. */
+export const turnMayBeOver = (row, now) => row.why !== 'dialog' && !(row.queued > 0) && (row.state !== 'working' || now - row.mtimeMs >= SILENT_MS)
 
 /**
  * @param folder - reporter private directory (`held-queue.json`, mode 0600).
@@ -57,6 +61,7 @@ export function heldWindowQueue(folder, log, deps) {
   /** Sessions currently flushing their head item. */
   const flushing = new Set()
   /** In-flight flush promises keyed by `said`, resolving to `'sent' | 'held' | 'unsure'`. */
+  const wantedBack = new WeakSet()
   const inFlight = new Map()
   /** Sessions that just had a held owner message flushed in the current tick (keeps goals from racing ahead). */
   const justFlushed = new Set()
@@ -201,13 +206,15 @@ export function heldWindowQueue(folder, log, deps) {
     return flushing.has(session) || justFlushed.has(session) || items.some(e => e.session === session && e.lost === undefined)
   }
 
-  const setWhy = (entry, why) => {
+  /** Why these words still wait: noted each time that changes. @returns whether it did. */
+  const waitsFor = (entry, why) => {
     const norm = normalizeLost(why)
-    if (entry.lastWhy !== norm) {
-      entry.lastWhy = norm
-      persist()
-    }
+    if (entry.lastWhy === norm) return false
+    entry.lastWhy = norm
+    note({ do: 'held-why', request_id: entry.said, session: entry.session, why: norm })
+    return true
   }
+  const setWhy = (entry, why) => { if (waitsFor(entry, why)) persist() }
 
   const removeAt = idx => {
     const [removed] = items.splice(idx, 1)
@@ -234,6 +241,8 @@ export function heldWindowQueue(folder, log, deps) {
 
     const pending = inFlight.get(said)
     if (pending !== undefined) {
+      // As long as no key was pressed for it none is any more.
+      wantedBack.add(entry)
       const outcome = await pending
       if (outcome === 'sent') return { ok: true, recalled: false, why: 'read' }
       if (outcome === 'unsure') return { ok: true, recalled: false, why: 'gone' }
@@ -271,7 +280,7 @@ export function heldWindowQueue(folder, log, deps) {
         if (!browserOk(head)) { setWhy(head, 'access'); done('held'); return }
 
         const res = await typeHeld(head, {
-          stillActive: () => items.includes(head) && head.lost === undefined,
+          stillActive: () => items.includes(head) && head.lost === undefined && !wantedBack.has(head),
           stillAllowed: () => canDeliver(session) && browserOk(head),
           markTyping: logFrom => {
             head.typing = { at: clock(), logFrom }
@@ -298,11 +307,7 @@ export function heldWindowQueue(folder, log, deps) {
         if (idx >= 0 && items[idx] === head) {
           const hadTyping = head.typing !== undefined
           delete head.typing
-          const norm = normalizeLost(res?.hold ?? 'busy')
-          if (head.lastWhy !== norm || hadTyping) {
-            head.lastWhy = norm
-            persist()
-          }
+          if (waitsFor(head, res?.hold ?? 'busy') || hadTyping) persist()
         }
         done('held')
       } catch (error) {
@@ -343,7 +348,7 @@ export function heldWindowQueue(folder, log, deps) {
       const row = byId.get(session)
       if (row === undefined || row.why === 'exited') { setWhy(entry, 'closed'); continue }
       if (row.why === 'dialog') { setWhy(entry, 'dialog'); continue }
-      if (!entry.soon && !turnAtRest(row)) { setWhy(entry, 'busy'); continue }
+      if (!entry.soon && !turnMayBeOver(row, clock())) { setWhy(entry, 'busy'); continue }
       // Its account gives nothing before then: typed now, the words would only be refused. Typed all the same are those whose 24 h end first, and any once the owner has told the goal to go on: it waits behind them.
       if (row.until > clock() && row.until < entry.at + holdMs - LAST_LOOKS_MS && !goesOn(session)) { setWhy(entry, 'busy'); continue }
       if (!canDeliver(session) || row.mute === 'off') { setWhy(entry, row.mute === 'off' ? 'off' : session.startsWith('pi-web:') ? 'closed' : 'off'); continue }

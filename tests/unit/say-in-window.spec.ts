@@ -414,7 +414,7 @@ describe('while its window asks for leave to do something', () => {
     // Said before those are in, it goes behind them.
     expect(await d.say('and wrap it', NOW)).toEqual(WAITS); expect(d.typed()).toEqual([])
     for (const text of ['take the blue one', 'no, the red one', 'and wrap it']) { await d.reports('working'); expect(d.typed().at(-1)).toBe(`${pasted(text)}\r`) }
-    await d.reports('working'); expect(d.held()).toEqual(['and then the lids']); expect(d.notes().at(-1)).toMatchObject({ do: 'held-sent', delivered: 'queued' }); expect(d.waits()).toEqual(['r-2', 'r-3', 'r-5'])
+    await d.reports('working'); expect(d.held()).toEqual(['and then the lids']); expect(d.notes().findLast(note => note.do !== 'held-why')).toMatchObject({ do: 'held-sent', delivered: 'queued' }); expect(d.waits()).toEqual(['r-2', 'r-3', 'r-5'])
     d.session(); await d.reports('idle'); expect(d.typed()).toHaveLength(4); expect(d.held()).toEqual([])
     // Nothing waits any more: nobody is told of the next box.
     d.session(asks()); d.boxGone(); d.session(); expect(d.boxGone()).toBe(false)
@@ -425,7 +425,7 @@ describe('while its window asks for leave to do something', () => {
     d.session({ status: 'busy' }); expect(d.boxGone()).toBe(true); await d.reports('working'); expect(d.typed()).toEqual([`${pasted('take the red one')}\r`])
   }, 20_000)
   it('what is half typed there is put aside for them, as for words that go in at once; where that cannot be done they wait, and whoever says more is told so', async () => {
-    const d = await at({ takes: 'log', screen: SCREENS['claude-code']('half a sen', { foot: AT_WORK['claude-code'] }) }), draft = { code: 'window', why: 'draft' }; d.session(asks()); for (const text of ['take the blue one', 'no, the red one']) await d.say(text, NOW)
+    const d = await at({ takes: 'log', screen: SCREENS['claude-code']('half a sen', { foot: AT_WORK['claude-code'] }) }, { stillMs: 60_000 }), draft = { code: 'window', why: 'draft' }; d.session(asks()); for (const text of ['take the blue one', 'no, the red one']) await d.say(text, NOW)
     d.session({ status: 'busy' }); await d.reports('working'); expect(d.typed()).toEqual([`${ASIDE}${pasted('take the blue one')}\r`])
     d.set({ screen: SCREENS['claude-code']('/compact and') }); for (let n = 0; n < 2; n++) await d.reports('working')
     expect(await d.say('and wrap it', NOW)).toEqual(draft); expect(d.held()).toEqual(['no, the red one']); expect(d.typed()).toHaveLength(1)

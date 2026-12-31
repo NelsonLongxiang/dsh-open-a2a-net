@@ -30,22 +30,25 @@ public static class A2AConsole {
             try { return work(handle); } finally { CloseHandle(handle); }
         } finally { FreeConsole(); }
     }
-    // The end of what stands there, as many lines as the window has: also when somebody has scrolled up.
-    public static string Screen(uint pid) {
-        return With<string>(pid, "CONOUT$", delegate(IntPtr output) {
+    public class Shown { public string Text; public int Row; public int Column; }
+    // The end of what stands there, as many lines as the window has: also when somebody has scrolled up. And which of these lines the cursor stands in, and in which cell.
+    public static Shown Screen(uint pid) {
+        return With<Shown>(pid, "CONOUT$", delegate(IntPtr output) {
             Info info;
             if (!GetConsoleScreenBufferInfo(output, out info)) throw new Win32Exception();
-            int high = info.Bottom - info.Top + 1, to = Math.Min(info.Size.Y, info.Cursor.Y + high + 1);
+            int high = info.Bottom - info.Top + 1, from = Math.Max(0, info.Cursor.Y - 2 * high), to = Math.Min(info.Size.Y, info.Cursor.Y + high + 1);
             char[] row = new char[info.Size.X * 2];
             StringBuilder all = new StringBuilder();
-            for (int y = Math.Max(0, info.Cursor.Y - 2 * high); y < to; y++) {
+            for (int y = from; y < to; y++) {
                 uint read; Coord at = new Coord(); at.Y = (short)y;
                 // It may just have been made smaller.
                 if (!ReadConsoleOutputCharacter(output, row, (uint)info.Size.X, at, out read)) break;
                 all.Append(new string(row, 0, (int)read).TrimEnd()).Append('\n');
             }
             string[] rows = all.ToString().TrimEnd().Split('\n');
-            return string.Join("\n", rows, Math.Max(0, rows.Length - high), Math.Min(rows.Length, high));
+            int over = Math.Max(0, rows.Length - high);
+            Shown shown = new Shown(); shown.Text = string.Join("\n", rows, over, rows.Length - over); shown.Row = info.Cursor.Y - from - over; shown.Column = info.Cursor.X;
+            return shown;
         });
     }
     public static void Type(uint pid, string text) {
@@ -78,7 +81,7 @@ while ($null -ne ($line = $asks.ReadLine())) {
         $target = Get-Process -Id $ask.pid -ErrorAction SilentlyContinue
         # A number is given to another process once its own is gone; when that began tells them apart.
         if (!$target -or $target.StartTime.ToFileTimeUtc().ToString() -cne $ask.start) { $told = @{ no = 'closed' } }
-        elseif ($null -eq $ask.text) { $told = @{ got = [A2AConsole]::Screen($ask.pid) } }
+        elseif ($null -eq $ask.text) { $shown = [A2AConsole]::Screen($ask.pid); $told = @{ got = $shown.Text; at = @($shown.Row, $shown.Column) } }
         else { [A2AConsole]::Type($ask.pid, $ask.text); $told = @{ got = 'typed' } }
     } catch {
         # Only the kind of failure is told. 5 is what Windows refuses: the window of an administrator, to a program that is none.
