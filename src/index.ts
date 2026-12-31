@@ -222,6 +222,7 @@ import { projectRecentTranscriptEvents, projectTranscriptEvents } from './sessio
 import { scopeRefusal } from './superagent/host/owner-delegate-scope.ts'
 import { BODY_LEVELS_MAX, controlRefusalNext, hostControlRouteRefusalNext, type ControlRefusalCode } from './control-refusal.ts'
 import { registerFileFaces } from './faces/files.ts'
+import { registerTerminalFace } from './faces/terminal.ts'
 import { registerNetDoctorFaces } from './faces/net-doctor.ts'
 import { registerPairFaces } from './faces/pair.ts'
 import type { OwnerClicks } from './owner-clicks.ts'
@@ -6203,6 +6204,17 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       fetch: peerFetch, counts: relayForwardCounts, resultCounts: relayResultForwardCounts, logger,
     })
     registerFileFaces(webServer, { ctx, config, blobStore, ownOrigin: () => originOf(ownCardUrl), canvasStore, verifyOriginClaim, knownHost, peerKeyAdmits, controlRoute, recordActivity })
+    registerTerminalFace(webServer, {
+      ctx, home, verifyOriginClaim, canvas: parseCanvasTeamName, members: canvasStore, deposits: cliDeposits,
+      key: req => config.apiKey === '' || secretEqual(String(req.headers['x-api-key'] ?? ''), config.apiKey),
+      deposited: url => cliDepositCard(url)?.card !== undefined,
+      agent: (team, id) => {
+        const name = parseCanvasTeamName(team)
+        if (!name || away(id) || !joinedSessions.has(id) || !canvasLocalMembersOf(name).includes(id)) return
+        const agent = liveRoots.get(id)
+        return agent && ctx.get('agents')?.get(SessionId(id)) === agent ? agent : undefined
+      },
+    })
   })
 
   /**

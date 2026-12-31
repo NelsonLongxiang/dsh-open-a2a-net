@@ -183,6 +183,14 @@ a2a-net pi install                            # 把 a2a-seat 扩展复制到 ~/.
 
 `a2a-net serve --config node.json` 在一个独立的 Node 进程里运行网络层：名片与签名、对端目录、CLI 户口与信箱、一跳转发、canvas 归属、台账、状态面和工作台。它不承载 AI 会话，CLI 发往会话的消息按上述一跳转发规则交给已链接的 DSH 主机。「不依赖 DSH 实例」指不需要运行中的 DSH 主机；运行时仍需 `@deepseek-ai/*` 的 npm 包（缺失时 `serve` 会打印要安装的固定版本集合）。把它部署在一台稳定的机器上作为 CLI 的 home，DSH 重启就不会让 CLI 户口、信箱和 canvas 目录掉线（节点自身重启后也保留）。安装与配置见 [`src/skill/references/cli.md`](src/skill/references/cli.md) 的 `a2a-net serve` 一节。
 
+### 共享 Bash 终端（默认关闭）
+
+一个在线的 DSH 画布成员可以托管终端。主人在本机配置 `a2a/shared-terminals.json` 后，宿主启动时才会提供 `POST /a2a/terminal`。调用者各自向该宿主发布 CLI 身份并加入团队。单有控制密钥或属主委托不能操作终端。
+
+用 `a2a-net terminal start --team ZONE/canvas/NAME --folder .` 打开。拿到地址后可用 `read`、`type`、`take`、`stop` 和 `ledger`。`a2a-net terminal mcp` 通过标准输入输出提供同名的六个工具，其中 `read` 和 `ledger` 只读。宿主直接调用 DSH 工具，其他成员的操作不进入托管成员的对话。终端以宿主系统用户身份运行，没有沙箱。主人逐个指定可信写入者，请勿输入凭据。
+
+[配置、接手与限制](docs/design/shared-terminal.md)中给出了单机示例。当前先用本机团队文件夹，Windows 用 Git Bash，Linux 和 macOS 用 Bash。
+
 ## 画布队伍（任意组队，v0.5.25）
 
 主机/成员的 linked 徽章按主机事实显示：双向 URL 种子，或该主机卡唯一列出的精确非本机画布成员句柄。同名 zone（例如全为 `dsh`）不再推断已链接；最小卡缺少会话列表时，除非双向种子能证明该主机，否则保守显示 stranger。该显示规则不改变调用方准入或 CLI home 校验。

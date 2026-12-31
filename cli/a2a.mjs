@@ -60,6 +60,7 @@ CLI 专有: skills [name] [--json] [--root DIR] · tools (this alignment table) 
 等属主:   waiting "<what>" [--by YYYY-MM-DD] · waiting · waiting --done [N] [--harness ID]   (what this session waits for its owner to decide; user report tells the owner's list)
 独立节点: serve [--config node.json] [--host 127.0.0.1|0.0.0.0] [--port N] [--home DIR]   (the network layer without a DSH instance)
 文件通道: file send <path…> <team> [--note TEXT] · file fetch <ref> [--out DIR] · file grants · file revoke <sha256> <to>   (#91: bytes never ride a message)
+共享终端: terminal start --team TEAM --folder DIR · read ADDRESS · type ADDRESS --epoch N --seq N --stdin · take ADDRESS --epoch N · stop ADDRESS · ledger ADDRESS · terminal mcp
 superagent: superagent request <text…> [--thread ID] · superagent reevaluate <trigger id> · superagent state   (owner credential: the team's workbench Source)
 user:     user issue [--name N] [--days D] [--dsh-home DIR] · user import --token-file F · user pair [--name N] [--days D] [--scope A,B] · user list · user delegates audit [--delegate ID] [--limit N] · user revoke <id> · user nodes
           · user score <number> <1-5|skip> "<reason>" [--feedback TEXT] [--team ID]
@@ -189,14 +190,14 @@ function parseArgs(argv) {
     if (arg === '--') { rest = true; continue }
     const eq = arg.indexOf('=')
     const name = arg.startsWith('--') && eq > 0 ? arg.slice(0, eq) : arg
-    if (VALUE_FLAGS.has(name)) {
+    if (VALUE_FLAGS.has(name) || (argv[0] === 'terminal' && ['--folder', '--epoch', '--seq', '--next', '--offset', '--count'].includes(name))) {
       if (eq > 0 && name !== arg) { pushFlag(name, arg.slice(eq + 1)); continue }
       if (i + 1 >= argv.length) usage(`${name} needs a value`)
       pushFlag(name, String(argv[i + 1]))
       i += 1
       continue
     }
-    if (SWITCHES.has(arg)) { flags.set(arg, true); continue }
+    if (SWITCHES.has(arg) || (argv[0] === 'terminal' && ['--stdin', '--no-enter', '--interrupt'].includes(arg))) { flags.set(arg, true); continue }
     if (name === '--standby' && eq > 0 && name !== arg) { pushFlag(name, arg.slice(eq + 1)); continue }
     if (arg.startsWith('-') && arg.length > 1) usage(`unknown flag ${arg} — a message that starts with '-' goes after '--'`)
     positional.push(arg)
@@ -3153,6 +3154,26 @@ async function main() {
   }
   if (cmd === 'inbox') { await cmdInbox(); return }
   if (cmd === 'thread') { await cmdThread(); return }
+  if (cmd === 'terminal') {
+    const { terminalCommand, terminalMcp } = await import('./terminal.mjs')
+    const post = async raw => {
+      const base = home(), url = base + '/a2a/terminal'
+      const res = await homeFetch(url, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', ...originClaimFor(base)(url, 'POST', raw), ...keyHeaders() },
+        body: raw, signal: AbortSignal.timeout(30_000),
+      })
+      return res.json()
+    }
+    if (positionals()[0] === 'mcp') {
+      if (positionals().length !== 1 || [...parsed.flags.keys()].some(k => !['--home', '--key'].includes(k))) usage('usage: a2a-net terminal mcp [--home URL]')
+      identity()
+      return terminalMcp(post, JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version)
+    }
+    const reply = await terminalCommand(positionals(), parsed.flags, post)
+    console.log(JSON.stringify(reply))
+    if (!reply.ok) process.exitCode = 1
+    return
+  }
   if (cmd === 'file') {
     const sub = positionals()[0]
     if (sub === 'send') { await cmdFileSend(); return }

@@ -246,6 +246,14 @@ Deployment guide (install, service files, linking DSH hosts, public-internet cav
 
 `a2a-net serve --config node.json` runs the network layer in its own Node process: cards and signatures, the peer directory, CLI deposits and mailboxes, one-hop forwarding, canvas ownership, the ledger, the state face and the workbench. It hosts no AI sessions; a CLI's message for a session is handed to a linked DSH host by the one-hop forwarding rule above. "No DSH instance" means no running DSH host is needed; the runtime still needs the `@deepseek-ai/*` npm packages (when they are missing, `serve` prints the pinned set to install). Run it on a stable machine as the CLIs' home so a DSH restart does not take their deposits, mailboxes and canvas directory down (they also survive the node's own restart). Install and config: the `a2a-net serve` section of [`src/skill/references/cli.md`](src/skill/references/cli.md).
 
+### Shared Bash terminal (opt-in)
+
+An online DSH canvas member can host a terminal for signed team members. The owner's local `a2a/shared-terminals.json` enables `POST /a2a/terminal` at startup. No route is installed on an unconfigured home. Publish each CLI identity on that home. Control keys and owner delegates alone cannot use this face.
+
+Run `a2a-net terminal start --team ZONE/canvas/NAME --folder .`, then `read`, `type`, `take`, `stop` or `ledger` with its address. `a2a-net terminal mcp` exposes the same six actions over stdio. Only `read` and `ledger` are read-only. The host calls DSH tools directly, keeping other members' actions out of the host conversation. Never enter secrets. The shell runs as the host OS user without isolation. Name trusted writers individually.
+
+See [host setup, handoff and limitations](docs/design/shared-terminal.md). The single-host version uses a local team directory, Git Bash on Windows and Bash on Linux or macOS.
+
 ## Canvas teams (arbitrary grouping, v0.5.25)
 
 Peer/member badges are host-specific display facts: bilateral URL seeds or an exact, nonlocal canvas-member handle uniquely advertised by that host card. Shared zone names (such as `dsh`) never establish a badge link. A minimal card without session rows remains unconfirmed/stranger unless bilateral seeds establish the host; this conservative display rule does not change caller admission or CLI home validation.

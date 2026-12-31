@@ -1,0 +1,298 @@
+/** One queue per shared terminal. No inbox, chat history, follow-up or model API on this boundary. */
+import { createHmac, randomBytes, randomUUID } from 'node:crypto'
+import { existsSync } from 'node:fs'
+import { TerminalLedger, type End, type Entry, type Outcome } from './ledger.ts'
+import { addressOf, refused, terminalRefusalNext, teamOf, type Action, type Keys, type Reply, type Start } from './protocol.ts'
+import { keysTurn, startRefusal, terminalRefusal, type Caller, type TerminalNow } from './rules.ts'
+import { initialFolder, type Binding, type Policy } from './settings.ts'
+
+export interface Principal { handle: string; publicKey: string }
+export interface Screen { text: string; totalLines: number; lineBegin: number; lineEnd: number; truncated: boolean }
+export interface BashSession {
+  online(): boolean
+  send(text: string, submit: boolean): Promise<string>
+  interrupt(): Promise<void>
+  read(offset: number, count: number): Promise<Screen>
+  close(): Promise<End>
+}
+export interface TerminalDeps {
+  ledger: string
+  policy(team: string): Policy
+  /** Re-check the live deposit, seat key and current effective roster, including after waiting in a queue. */
+  admits(team: string, caller: Principal): boolean
+  present(team: string, handle: string): boolean
+  open(team: string, binding: Binding, folder: string, ended: (end: End) => void, allowed: () => boolean): Promise<BashSession>
+}
+interface Receipt { tag: string; reply: Reply }
+interface Live {
+  state: TerminalNow
+  binding: Binding
+  bash: BashSession
+  epoch: number
+  last: number
+  receipts: Map<number, Receipt>
+  wait?: string
+  initial?: Promise<void>
+  initialOutcome?: 'sent' | 'uncertain'
+}
+const no = () => refused('not-found')
+const notice = '这里没有隔离'
+const maxActive = 8
+const maxPending = 16
+const context = (address: string, t: Live) => ({
+  address, notice, opener: t.state.opener, hand: t.state.hand, next: t.state.next,
+  epoch: t.epoch, nextSeq: t.last + 1, initial: t.initialOutcome, wait: t.wait,
+})
+/** A closed terminal only retains its tail. Respect the same bottom-relative cursor as DSH. */
+function finalPage(screen: Screen | undefined, offset = 0, count = 40): Screen | undefined {
+  if (!screen) return
+  const lines = screen.text ? screen.text.split('\n') : []
+  const end = Math.max(0, lines.length - offset)
+  const text = lines.slice(Math.max(0, end - count), end).join('\n')
+  return {
+    text, totalLines: screen.totalLines, lineBegin: offset,
+    lineEnd: offset + (text ? text.split('\n').length : 0),
+    truncated: screen.truncated || screen.totalLines > lines.length,
+  }
+}
+const actor = (team: string, handle: string, policy: Policy): Caller =>
+  ({ handle, teams: new Set([team]), owner: policy.owner === handle })
+
+export class TerminalService {
+  private book?: TerminalLedger
+  private readonly live = new Map<string, Live>()
+  private readonly queues = new Map<string, Promise<void>>()
+  private readonly incidents = new Map<string, End>()
+  private readonly lastScreens = new Map<string, Screen>()
+  private readonly salt = randomBytes(32)
+  private pending = 0
+  private opening = 0
+  private disposed = false
+
+  constructor(private readonly d: TerminalDeps) {}
+
+  private enqueue<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const result = (this.queues.get(key) ?? Promise.resolve()).then(fn)
+    const tail = result.then(() => {}, () => {}).finally(() => {
+      if (this.queues.get(key) === tail) this.queues.delete(key)
+    })
+    this.queues.set(key, tail)
+    return result
+  }
+
+  async request(who: Principal, a: Action): Promise<Reply> {
+    const team = a.act === 'start' ? a.team : teamOf(a.address)
+    if (this.disposed || !team || !this.d.admits(team, who)) return no()
+    if (this.pending >= maxPending) return refused('busy')
+    this.pending++
+    try {
+      const response = await this.enqueue(a.act === 'start' ? `start/${team}` : a.address, async () => {
+        if (this.disposed || !this.d.admits(team, who)) return no()
+        if (a.act === 'start') return this.start(team, who, a)
+        const live = this.live.get(a.address)
+        if (live?.initial) await live.initial
+        if (!this.d.admits(team, who)) return no()
+        if (live && !live.bash.online()) await this.end(a.address, live, { reason: 'host-gone' })
+        return this.act(team, who, a)
+      })
+      return this.d.admits(team, who) ? response : no()
+    } catch { return refused('unavailable') }
+    finally { this.pending-- }
+  }
+
+  private ledger(): TerminalLedger {
+    return this.book ??= new TerminalLedger(this.d.ledger)
+  }
+
+  private async start(team: string, who: Principal, a: Start): Promise<Reply> {
+    const policy = this.d.policy(team)
+    const reason = startRefusal(policy, actor(team, who.handle, policy), team)
+    if (reason || !policy.binding) return refused(reason ?? 'off')
+    const binding = policy.binding
+    const prior = this.ledger().replay(who.handle, a.requestId)
+    if (prior) {
+      if (prior.act !== 'start' || teamOf(prior.address) !== team) return refused('conflict')
+      if (prior.outcome !== 'started') return refused('uncertain')
+      return this.status(prior.address)
+    }
+    if (this.live.size + this.opening >= maxActive) return refused('busy')
+    const folder = initialFolder(binding.root, a.folder)
+    if (!folder) return refused('bad-folder')
+    if (a.next && !this.d.present(team, a.next)) return no()
+    const address = addressOf(team, randomUUID())
+    const book = this.ledger()
+    const id = book.begin(a.requestId, {
+      address, actor: who.handle, act: 'start', epoch: 1, toHand: who.handle,
+      bytes: a.text === undefined ? undefined : Buffer.byteLength(a.text),
+    })
+    const allowed = () => {
+      const p = this.d.policy(team)
+      return !this.disposed && this.d.admits(team, who) && p.binding?.agent === binding.agent
+        && p.binding.root === binding.root && !startRefusal(p, actor(team, who.handle, p), team)
+    }
+    const ended = (end: End) => {
+      void this.enqueue(address, async () => {
+        const live = this.live.get(address)
+        if (live) await this.end(address, live, end)
+      }).catch(() => {})
+    }
+    let bash: BashSession | undefined
+    this.opening++
+    try {
+      bash = await this.d.open(team, binding, folder, ended, allowed)
+      if (!allowed() || !bash.online()) throw Error()
+      const live: Live = {
+        state: { team, opener: who.handle, hand: who.handle, next: a.next, over: false, handAway: false },
+        epoch: 1, last: 0, binding, bash, receipts: new Map(),
+      }
+      book.finish(id, 'started')
+      this.live.set(address, live)
+      // Do not wait for a prompt to return an address. Later operations serialize behind this one send.
+      if (a.text !== undefined) {
+        live.initial = bash.send(a.text, true).then(wait => { live.wait = wait; live.initialOutcome = 'sent' },
+          () => { live.initialOutcome = 'uncertain' })
+      }
+      return this.status(address)
+    } catch {
+      if (bash) await bash.close().catch(() => {})
+      this.live.delete(address)
+      book.finish(id, 'failed')
+      return refused('unavailable')
+    } finally { this.opening-- }
+  }
+
+  private status(address: string): Extract<Reply, { ok: true }> {
+    const t = this.live.get(address)
+    const incident = this.incidents.get(address)
+    if (incident) return { ok: true, address, notice, running: false, ...incident }
+    return t ? { ok: true, ...context(address, t), running: true }
+      : { ok: true, address, notice, running: false, ...this.ledger().ended(address) }
+  }
+
+  /** Fingerprints live only for this hand in this process. No raw command or offline guessable digest in the DB. */
+  private tag(a: Keys): string {
+    return createHmac('sha256', this.salt).update(JSON.stringify([a.text, a.submit ?? true, a.interrupt, a.next])).digest('hex')
+  }
+
+  private async act(team: string, who: Principal, a: Exclude<Action, Start>): Promise<Reply> {
+    const { address, act, requestId } = a
+    if (!this.d.admits(team, who) || (!this.book && !existsSync(this.d.ledger))) return no()
+    const book = this.ledger()
+    if (!book.exists(address)) return no()
+    const t = this.live.get(address)
+    if (act === 'ledger') return { ...this.status(address), ...book.page(a) }
+    const policy = this.d.policy(team)
+    const caller = actor(team, who.handle, policy)
+    const prior = book.replay(who.handle, requestId)
+    if (prior && (prior.address !== address || prior.act !== act)) return refused('conflict')
+    if (!t || (act === 'read' && t.state.over)) {
+      if (act === 'stop' && prior?.outcome === 'closed') return this.status(address)
+      if (act !== 'read') return refused('over')
+      if (!prior) book.finish(book.begin(requestId, { address, actor: who.handle, act, epoch: 0 }), 'read')
+      return { ...this.status(address), screen: finalPage(this.lastScreens.get(address), a.offset, a.count) }
+    }
+    const state = { ...t.state, handAway: !this.d.present(team, t.state.hand) }
+    const machine = policy.binding?.agent === t.binding.agent && policy.binding.root === t.binding.root
+      ? policy : { ...policy, on: false }
+    const refusal = terminalRefusal(act, machine, caller, state)
+    const entry: Entry = { address, actor: who.handle, act, epoch: t.epoch,
+      ...(act === 'type' ? { seq: a.seq, bytes: Buffer.byteLength(a.text ?? '') } : {}) }
+    const deny = (outcome: Outcome, code: string = outcome) => {
+      if (!prior) book.finish(book.begin(requestId, entry), outcome)
+      return refused(code)
+    }
+    if (refusal) return deny('denied', refusal)
+    if (prior && act === 'take' && prior.outcome === 'taken') return this.status(address)
+    if ((act === 'type' || act === 'take') && a.epoch !== t.epoch) return deny('stale-hand')
+    if (act === 'type') {
+      if (prior && (prior.epoch !== a.epoch || prior.seq !== a.seq)) return refused('conflict')
+      const turn = keysTurn(t.last, a.seq)
+      if (turn === 'again') {
+        const receipt = t.receipts.get(a.seq)
+        if (!receipt) return refused('already-applied')
+        return receipt.tag === this.tag(a) ? receipt.reply : refused('conflict')
+      }
+      if (turn === 'gap') return deny('gap')
+      if (a.next && !this.d.present(team, a.next)) return deny('denied', 'not-found')
+    }
+    if (prior && act !== 'read') return refused('conflict')
+    if (act === 'take') {
+      if (who.handle === state.hand) return this.status(address)
+      entry.epoch++
+      entry.fromHand = state.hand
+      entry.toHand = who.handle
+    }
+    const id = prior?.id ?? book.begin(requestId, entry)
+    try {
+      switch (act) {
+        case 'take':
+          book.finish(id, 'taken')
+          t.epoch++
+          t.state = { ...state, hand: who.handle, next: undefined, handAway: false }
+          t.last = 0
+          t.receipts.clear()
+          return this.status(address)
+        case 'type': return await this.type(t, id, a)
+        case 'read': {
+          const screen = await t.bash.read(a.offset ?? 0, a.count ?? 40)
+          if (!this.d.admits(team, who)) { book.finish(id, 'denied'); return no() }
+          book.finish(id, 'read')
+          return { ...this.status(address), screen }
+        }
+        case 'stop': {
+          const clean = await this.end(address, t)
+          book.finish(id, clean ? 'closed' : 'uncertain')
+          if (clean) return this.status(address)
+          return { ok: false, code: 'cleanup-unconfirmed', next: terminalRefusalNext('cleanup-unconfirmed'),
+            leftovers: this.incidents.get(address)?.leftovers }
+        }
+      }
+    } catch { book.finish(id, 'failed'); return refused('unavailable') }
+  }
+
+  private async type(t: Live, id: number, a: Keys): Promise<Reply> {
+    // A send can reach the PTY even if the answer is lost. Consume its number before calling DSH.
+    t.last = a.seq
+    let outcome: Outcome = 'uncertain'
+    try {
+      if (a.interrupt) { await t.bash.interrupt(); t.wait = undefined; outcome = 'interrupted' }
+      else { t.wait = await t.bash.send(a.text!, a.submit ?? true); outcome = 'sent' }
+      if (a.next) t.state = { ...t.state, next: a.next }
+    } catch { /* Never retry a possibly delivered input or put provider errors in the ledger. */ }
+    const reply: Reply = outcome === 'uncertain' ? refused(outcome) : { ...this.status(a.address), seq: a.seq, outcome }
+    t.receipts.set(a.seq, { tag: this.tag(a), reply })
+    if (t.receipts.size > 512) t.receipts.delete(a.seq - 512)
+    this.ledger().finish(id, outcome)
+    return reply
+  }
+
+  private async end(address: string, t: Live, reason?: End): Promise<boolean> {
+    if (this.live.get(address) !== t) return true
+    if (t.initial) await t.initial
+    const screen = t.state.over ? undefined : await t.bash.read(0, 40).catch(() => undefined)
+    const closed = await t.bash.close().catch((): End => ({ reason: 'cleanup-unconfirmed' }))
+    const end = closed.reason === 'cleanup-unconfirmed' ? closed : reason ?? closed
+    if (end.reason === 'cleanup-unconfirmed') {
+      this.incidents.set(address, end)
+      if (this.incidents.size > maxActive) this.incidents.delete(this.incidents.keys().next().value!)
+      t.state = { ...t.state, over: true }
+    } else this.incidents.delete(address)
+    // Keep a failed close retryable, but never send more keys to it or request another screen.
+    if (end.reason !== 'cleanup-unconfirmed' || !t.bash.online()) this.live.delete(address)
+    if (screen) {
+      this.lastScreens.set(address, screen)
+      if (this.lastScreens.size > maxActive) this.lastScreens.delete(this.lastScreens.keys().next().value!)
+    }
+    this.ledger().end(address, end)
+    return end.reason !== 'cleanup-unconfirmed'
+  }
+
+  async dispose(): Promise<void> {
+    this.disposed = true
+    await Promise.all(this.queues.values())
+    await Promise.allSettled([...this.live].map(([address, t]) => this.enqueue(address, () => this.end(address, t, { reason: 'host-gone' }))))
+    this.lastScreens.clear()
+    this.incidents.clear()
+    this.book?.close()
+  }
+}

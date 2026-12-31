@@ -1,0 +1,272 @@
+import { randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { mkdtempSync } from '../temp-dirs.ts'
+import { addressOf, parseAction, teamOf, terminalRefusalNext, type Action } from '../../src/terminal/protocol.ts'
+import { TerminalService, type BashSession, type TerminalDeps } from '../../src/terminal/service.ts'
+import { initialFolder, localPolicy } from '../../src/terminal/settings.ts'
+import { ProcessFamily } from '../../src/terminal/processes.ts'
+import type { End } from '../../src/terminal/ledger.ts'
+
+const A = 'claude/1111111111111111', B = 'codex/2222222222222222', C = 'reader/3333333333333333', X = 'outsider/4444444444444444'
+const team = 'dsh/canvas/接力'
+const running: TerminalService[] = []
+afterEach(async () => { for (const s of running.splice(0)) await s.dispose() })
+
+function setup() {
+  const dir = mkdtempSync(join(tmpdir(), 'shared-terminal-'))
+  const config = join(dir, 'shared-terminals.json')
+  const root = join(dir, 'disk')
+  mkdirSync(root)
+  const ledger = join(dir, 'audit.sqlite')
+  const roster = new Set([A, B, C])
+  const online = new Set(roster)
+  const save = (on = true, trusted = [A, B]) => writeFileSync(config, JSON.stringify({
+    on, teams: { [team]: { agent: 'dsh-1', root, trusted } },
+  }))
+  const screen = { text: 'private_output_1788', totalLines: 1, lineBegin: 0, lineEnd: 1, truncated: false }
+  const bash = {
+    send: vi.fn(async (_text: string, _submit: boolean) => 'inferred_idle'),
+    read: vi.fn(async (_offset: number, _count: number) => screen),
+    interrupt: vi.fn(async () => {}),
+    close: vi.fn(async (): Promise<End> => ({ reason: 'closed' })),
+    online: vi.fn(() => true),
+  } satisfies BashSession
+  let exited: (end: End) => void
+  const open = vi.fn<TerminalDeps['open']>(async (_team, _binding, _folder, ended) => { exited = ended; return bash })
+  const make = () => {
+    const service = new TerminalService({
+      ledger, policy: t => localPolicy(config, t),
+      admits: (t, who) => team === t && who.publicKey === who.handle && roster.has(who.handle) && online.has(who.handle),
+      present: (t, handle) => team === t && roster.has(handle) && online.has(handle), open,
+    })
+    running.push(service)
+    return service
+  }
+  let service = make()
+  let address = ''
+  const call = async (actor: string, act: Action['act'], args: Record<string, unknown> = {}) => {
+    const a = parseAction({ act, requestId: randomUUID(), ...(act === 'start' ? { team, folder: '.' } : { address }), ...args })
+    expect(a).toBeDefined()
+    return service.request({ handle: actor, publicKey: actor }, a!)
+  }
+  const start = async (extra = {}) => {
+    save()
+    const opened = await call(A, 'start', extra)
+    expect(opened).toMatchObject({ ok: true, notice: '这里没有隔离', epoch: 1, hand: A, nextSeq: 1 })
+    address = String((opened as { address: string }).address)
+    return opened
+  }
+  return { roster, online, save, start, call, ledger, config, root, screen, bash, open, dir,
+    address: () => address, exit: (end: End) => exited(end),
+    restart: async () => { await service.dispose(); running.splice(running.indexOf(service), 1); service = make() },
+  }
+}
+
+describe('host admission and idempotency', () => {
+  it('does nothing until opted in and refuses a malformed policy, an outsider, an untrusted writer or a folder escape', async () => {
+    const f = setup()
+    expect(await f.call(A, 'start')).toMatchObject({ code: 'off' })
+    writeFileSync(f.config, '{')
+    expect(await f.call(A, 'start')).toMatchObject({ code: 'off' })
+    writeFileSync(f.config, JSON.stringify({ on: true, teams: { [team]: { on: 'false', agent: 'dsh-1', root: f.root, trusted: [A] } } }))
+    expect(await f.call(A, 'start')).toMatchObject({ code: 'off' })
+    f.save()
+    expect(await f.call(X, 'start')).toMatchObject({ code: 'not-found' })
+    expect(await f.call(C, 'start')).toMatchObject({ code: 'not-trusted' })
+    expect(existsSync(f.ledger)).toBe(false)
+    expect(await f.call(A, 'start', { folder: '..' })).toMatchObject({ code: 'bad-folder' })
+    symlinkSync(f.dir, join(f.root, 'escape'), process.platform === 'win32' ? 'junction' : 'dir')
+    expect(initialFolder(f.root, 'escape')).toBeUndefined()
+    expect(f.open).not.toHaveBeenCalled()
+  })
+
+  it('opens once, returns before initial input settles and orders the next request behind it', async () => {
+    const f = setup()
+    const gate = Promise.withResolvers<string>()
+    f.bash.send.mockReturnValueOnce(gate.promise)
+    const requestId = randomUUID()
+    const opened = await f.start({ requestId, text: 'first' })
+    expect(await f.call(A, 'start', { requestId, text: 'first' })).toEqual(opened)
+    expect(f.open).toHaveBeenCalledTimes(1)
+    const read = f.call(B, 'read', { offset: 4, count: 3 })
+    await Promise.resolve()
+    expect(f.bash.read).not.toHaveBeenCalled()
+    gate.resolve('timeout')
+    expect(await read).toMatchObject({ running: true, initial: 'sent', wait: 'timeout' })
+    expect(f.bash.read).toHaveBeenCalledWith(4, 3)
+  })
+
+  it('serializes duplicate and gapped keys, nominations, hand changes and delayed retries', async () => {
+    const f = setup()
+    await f.start()
+    const key = { epoch: 1, seq: 1, text: '工作', next: B, submit: false }
+    expect(await f.call(B, 'take', { epoch: 1 })).toMatchObject({ code: 'not-your-turn' })
+    expect(await f.call(A, 'type', { ...key, seq: 2 })).toMatchObject({ code: 'gap' })
+    const [a, b] = await Promise.all([f.call(A, 'type', key), f.call(A, 'type', key)])
+    expect(a).toEqual(b)
+    expect(a).toMatchObject({ seq: 1, nextSeq: 2, next: B })
+    expect(await f.call(A, 'type', { ...key, text: '别的' })).toMatchObject({ code: 'conflict' })
+    expect(f.bash.send).toHaveBeenCalledTimes(1)
+    expect(f.bash.send).toHaveBeenCalledWith('工作', false)
+    expect(await f.call(B, 'take', { epoch: 1 })).toMatchObject({ epoch: 2, nextSeq: 1 })
+    expect(await f.call(A, 'type', key)).toMatchObject({ code: 'not-your-turn' })
+    expect(await f.call(B, 'type', key)).toMatchObject({ code: 'stale-hand' })
+    expect(await f.call(B, 'type', { epoch: 2, seq: 1, interrupt: true })).toMatchObject({ outcome: 'interrupted' })
+    expect(f.bash.interrupt).toHaveBeenCalledTimes(1)
+    expect(await f.call(A, 'take', { epoch: 2 })).toMatchObject({ epoch: 3 })
+    expect(await f.call(A, 'type', key)).toMatchObject({ code: 'stale-hand' })
+  })
+
+  it('requires a trusted current member even after the hand disappears, and allows read and stop after opt-out', async () => {
+    const f = setup()
+    await f.start()
+    f.online.delete(A)
+    expect(await f.call(C, 'take', { epoch: 1 })).toMatchObject({ code: 'not-trusted' })
+    expect(await f.call(B, 'take', { epoch: 1 })).toMatchObject({ hand: B })
+    f.save(true, [A])
+    expect(await f.call(B, 'type', { epoch: 2, seq: 1, text: 'denied' })).toMatchObject({ code: 'not-trusted' })
+    f.save(false)
+    expect(await f.call(B, 'type', { epoch: 2, seq: 1, text: 'denied' })).toMatchObject({ code: 'off' })
+    expect(await f.call(C, 'stop')).toMatchObject({ code: 'not-your-turn' })
+    expect(await f.call(C, 'read')).toMatchObject({ screen: f.screen })
+    expect(await f.call(B, 'stop')).toMatchObject({ running: false, reason: 'closed' })
+    expect(await f.call(B, 'read')).toMatchObject({ running: false, screen: f.screen })
+    expect(f.bash.send).not.toHaveBeenCalled()
+    expect(f.bash.close).toHaveBeenCalledTimes(1)
+  })
+
+  it('rechecks membership after queueing and before returning output', async () => {
+    const f = setup()
+    await f.start()
+    const gate = Promise.withResolvers<typeof f.screen>()
+    f.bash.read.mockReturnValueOnce(gate.promise)
+    const first = f.call(A, 'read')
+    await vi.waitFor(() => expect(f.bash.read).toHaveBeenCalled())
+    const pending = f.call(A, 'type', { epoch: 1, seq: 1, text: 'no' })
+    f.roster.delete(A)
+    gate.resolve(f.screen)
+    for (const answer of await Promise.all([first, pending])) expect(answer).toMatchObject({ code: 'not-found' })
+    expect(f.bash.send).not.toHaveBeenCalled()
+  })
+})
+
+describe('on-demand audit and end-of-life', () => {
+  it('stores only lengths and fixed summaries including errors, and never repeats an uncertain send', async () => {
+    const f = setup()
+    await f.start()
+    const text = 'secret_1788_口令'
+    const key = { text, epoch: 1, seq: 1 }
+    f.bash.send.mockRejectedValueOnce(Error(text + 'provider-error'))
+    for (let i = 0; i < 2; i++) expect(await f.call(A, 'type', key)).toMatchObject({ code: 'uncertain' })
+    expect(f.bash.send).toHaveBeenCalledTimes(1)
+    const requestId = randomUUID()
+    await f.call(A, 'read', { requestId }); await f.call(A, 'read', { requestId })
+    const audit = await f.call(B, 'ledger')
+    expect(audit).toMatchObject({ entries: [
+      { act: 'read' }, { act: 'type', seq: 1, bytes: Buffer.byteLength(text), outcome: 'uncertain', summary: `打字（${Buffer.byteLength(text)} 字节）` },
+      { act: 'start' },
+    ] })
+    if (process.platform !== 'win32') expect(statSync(f.ledger).mode & 0o077).toBe(0)
+    for (const marker of [text, 'provider-error', f.screen.text, f.root]) {
+      expect(JSON.stringify(audit)).not.toContain(marker)
+      expect(readFileSync(f.ledger).includes(marker)).toBe(false)
+    }
+  })
+
+  it('retains history after shutdown, filters and pages by member, and revokes access mid-page', async () => {
+    const f = setup()
+    await f.start({ next: B })
+    await f.call(B, 'take', { epoch: 1 })
+    await f.call(B, 'type', { epoch: 2, seq: 1, text: 'input' })
+    await f.call(A, 'stop')
+    await f.restart()
+    const first = await f.call(C, 'ledger', { limit: 1, member: B })
+    expect(first).toMatchObject({ entries: [{ act: 'type', actor: B }], before: expect.any(Number) })
+    const cursor = { before: (first as { before: number }).before, member: B }
+    expect(await f.call(C, 'ledger', cursor)).toMatchObject({ entries: [{ act: 'take', fromHand: A, toHand: B }] })
+    f.roster.delete(C)
+    const missing = await f.call(B, 'ledger', { address: addressOf(team, randomUUID()) })
+    expect(await f.call(C, 'ledger', cursor)).toEqual(missing)
+    expect(await f.call(X, 'read')).toEqual(missing)
+    expect(missing).toMatchObject({ ok: false, code: 'not-found' })
+  })
+
+  it('keeps the bottom-relative read cursor on the final page and marks missing scrollback', async () => {
+    const f = setup()
+    await f.start()
+    Object.assign(f.screen, { text: 'third\nfourth\nfifth', totalLines: 5, lineEnd: 3 })
+    await f.call(A, 'stop')
+    expect(await f.call(C, 'read', { offset: 1, count: 1 })).toMatchObject({
+      screen: { text: 'fourth', lineBegin: 1, lineEnd: 2, totalLines: 5, truncated: true },
+    })
+    expect(await f.call(B, 'read', { offset: 4 })).toMatchObject({
+      screen: { text: '', lineBegin: 4, lineEnd: 4, truncated: true },
+    })
+    expect(f.bash.read).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps a failed close visible and retryable without sending more input or reading another screen', async () => {
+    const f = setup()
+    await f.start()
+    const leftovers = [{ pid: 123, name: 'still-running' }]
+    f.bash.close.mockResolvedValueOnce({ reason: 'cleanup-unconfirmed', leftovers })
+    expect(await f.call(A, 'stop')).toMatchObject({ ok: false, code: 'cleanup-unconfirmed', leftovers })
+    expect(await f.call(B, 'read')).toMatchObject({ screen: f.screen, reason: 'cleanup-unconfirmed', leftovers })
+    expect(await f.call(A, 'type', { epoch: 1, seq: 1, text: 'no' })).toMatchObject({ code: 'over' })
+    expect(await f.call(B, 'ledger')).toMatchObject({ reason: 'cleanup-unconfirmed' })
+    expect(await f.call(C, 'stop')).toMatchObject({ code: 'not-your-turn' })
+    expect(await f.call(A, 'stop')).toMatchObject({ reason: 'closed' })
+    expect(f.bash.close).toHaveBeenCalledTimes(2)
+    expect(f.bash.send).not.toHaveBeenCalled()
+    expect(f.bash.read).toHaveBeenCalledTimes(1)
+    await f.restart()
+    expect(await f.call(B, 'read')).toMatchObject({ reason: 'closed' })
+  })
+
+  it('does not return any state to a seat removed while a numbered send is settling', async () => {
+    const f = setup()
+    await f.start()
+    const gate = Promise.withResolvers<string>()
+    f.bash.send.mockReturnValueOnce(gate.promise)
+    const pending = f.call(A, 'type', { epoch: 1, seq: 1, text: 'sent once' })
+    await vi.waitFor(() => expect(f.bash.send).toHaveBeenCalledTimes(1))
+    f.roster.delete(A)
+    gate.resolve('timeout')
+    expect(await pending).toMatchObject({ ok: false, code: 'not-found' })
+    expect(await f.call(B, 'read')).toMatchObject({ nextSeq: 2 })
+  })
+
+  it.each(['deadline', 'memory', 'shell-exit', 'host-gone'] as const)('records %s once and refuses further keys', async reason => {
+    const f = setup()
+    await f.start()
+    f.exit({ reason, exitCode: 17 })
+    expect(await f.call(C, 'read')).toMatchObject({ running: false, reason, exitCode: 17 })
+    expect(await f.call(A, 'type', { epoch: 1, seq: 1, text: 'no' })).toMatchObject({ code: 'over' })
+    expect(f.bash.close).toHaveBeenCalledTimes(1)
+  })
+})
+
+it('parses a canonical address, rejects bad input, privilege injection and oversized messages', () => {
+  const address = addressOf(team, randomUUID())
+  expect(teamOf(address)).toBe(team)
+  const a = { act: 'read', address, requestId: randomUUID() }
+  for (const invalid of [{ caller: A }, { owner: true }, { team }, { sessionId: 'pty-7' }, { address: address + '?' },
+    { act: 'signal' }, { requestId: 'password' }, { count: 201 }, { offset: -1 }, { act: 'type', epoch: 1, seq: 1, text: 'x', interrupt: true },
+    { act: 'type', text: '中'.repeat(5500), epoch: 1, seq: 1 }]) expect(parseAction({ ...a, ...invalid })).toBeUndefined()
+  for (const code of ['not-found', 'off', 'not-trusted', 'stale-hand', 'unavailable', 'untrusted-origin', 'unknown']) {
+    expect(terminalRefusalNext(code).length).toBeGreaterThan(10)
+  }
+})
+
+it('tracks detached descendants by birth time, never siblings or reused PIDs', () => {
+  const family = new ProcessFamily(2)
+  const at = 'Thu Dec 31 23:04:05 2026'
+  const start = `2 1 10 ${at} bash\n3 2 20 ${at} nohup\n4 3 30 ${at} /usr/bin/worker\n5 1 80 ${at} sibling`
+  expect(family.observe(start).bytes).toBe(60 * 1024)
+  expect(family.observe(`4 1 30 ${at} /usr/bin/worker`).alive).toEqual([{ pid: 4, name: 'worker' }])
+  expect(family.observe('4 1 20 Fri Jan  1 00:00:00 2027 worker').alive).toEqual([])
+  expect(() => family.observe('invalid')).toThrow()
+})

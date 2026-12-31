@@ -8,6 +8,31 @@ const who = (handle: string, over: Partial<Caller> = {}): Caller => ({ handle, t
 const opener = who('z/opener'), hand = who('z/hand'), member = who('z/member'), trusted = who('z/trusted'), stranger = who('z/stranger', { teams: new Set(['z/canvas/other']) }), owner = who('z/owner', { teams: new Set(), owner: true })
 const terminal = (over: Partial<TerminalNow> = {}): TerminalNow => ({ team: 'z/canvas/work', opener: 'z/opener', hand: 'z/hand', handAway: false, over: false, ...over })
 
+describe('every cell of the team permission table', () => {
+  const named = who('z/named')
+  const at = terminal({ next: named.handle })
+  // One independent assertion per cell, including all denials. Treat taking one's own keyboard as a no-op.
+  for (const [role, caller, read, type, take, stop] of [
+    ['hand', hand, undefined, undefined, undefined, undefined],
+    ['opener', opener, undefined, 'not-your-turn', undefined, undefined],
+    ['nominee', named, undefined, 'not-your-turn', undefined, 'not-your-turn'],
+    ['member', member, undefined, 'not-your-turn', 'not-your-turn', 'not-your-turn'],
+    ['owner', owner, undefined, 'not-your-turn', undefined, undefined],
+    ['outsider', stranger, 'not-found', 'not-found', 'not-found', 'not-found'],
+  ] as const) {
+    const verdicts = { read, type, take, stop }
+    for (const action of ['read', 'type', 'take', 'stop'] as const) {
+      it(`${role} / ${action}`, () => {
+        expect(terminalRefusal(action, boxed, caller, at)).toBe(verdicts[action])
+        const namedHere = { ...open, trusted: new Set([caller.handle]) }
+        expect(terminalRefusal(action, namedHere, caller, at)).toBe(verdicts[action])
+        const needsTrust = (action === 'type' || action === 'take') && !caller.owner && caller !== stranger
+        expect(terminalRefusal(action, open, caller, at)).toBe(needsTrust ? 'not-trusted' : verdicts[action])
+      })
+    }
+  }
+})
+
 describe('starting', () => {
   it('is off until the owner of the machine turns it on, for the owner too', () => {
     for (const caller of [member, trusted, owner]) expect(startRefusal({ ...boxed, on: false }, caller, 'z/canvas/work')).toBe('off')

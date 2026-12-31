@@ -73,6 +73,8 @@ const routes = new Map<string, OwnerAction>([
   ['POST /__dsh_a2a/superagent/deliverables', 'deliverable.score'],
 ])
 
+// POST /a2a/terminal intentionally has no owner-delegate action. A signed team member
+// must be admitted by the terminal's own host, even when a delegate can prompt a session.
 /** Read-only view of all mapped owner-scope routes (`METHOD /path` -> `OwnerAction`), shared with tests so new routes are automatically covered. */
 export const OWNER_SCOPE_ROUTES: ReadonlyMap<string, OwnerAction> = routes
 
