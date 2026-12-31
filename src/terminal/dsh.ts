@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto'
 import { pathToFileURL } from 'node:url'
 import { Guard } from './guard.ts'
 import type { End } from './ledger.ts'
-import type { BashSession, Screen, TerminalDeps } from './service.ts'
+import { TerminalOpenFailure, type BashSession, type Screen, type TerminalDeps } from './service.ts'
 
 type Tool = 'terminal_open' | 'terminal_list' | 'terminal_read' | 'terminal_send' | 'terminal_signal' | 'terminal_close'
 type Data = Record<string, unknown>
@@ -73,7 +73,7 @@ export function dshOpen(host: DshHost): TerminalDeps['open'] {
       BashTerminalBackend: new (ctx: object, config: Data) => Backend
     }
     const guard = new Guard(binding, host.directory, folder)
-    let closing = false, released = false
+    let claimed = false, closing = false, released = false
     let monitor: NodeJS.Timeout | undefined
     const list = async () => {
       const rows = await invoke('terminal_list', {})
@@ -85,20 +85,27 @@ export function dshOpen(host: DshHost): TerminalDeps['open'] {
       clearInterval(monitor)
       let end = await guard.stop().catch((): End => ({ reason: 'cleanup-unconfirmed' }))
       try {
+        // terminal_open can create the PTY and lose the response. Recover only this one-use backend.
+        if (!sessionId && claimed) {
+          const owned = registry.list(agent).filter(row => row.type === type)
+          if (owned.length !== 1 || !owned[0]!.sessionId) throw Error()
+          sessionId = owned[0]!.sessionId
+        }
         if (sessionId) {
           const current = await list()
           if (current) {
             if (end.reason === 'closed') end = exitStatus(current) ?? end
             await invoke('terminal_close', { sessionId })
-            if (await list()) throw Error()
           }
+          const after = host.registry()
+          if (!after || after.list(agent).some(matches) || await list()) throw Error()
         }
         released = true
         guard.release()
         return await guard.confirm(end)
       } catch {
         if (!online()) guard.release()
-        return { reason: 'cleanup-unconfirmed' }
+        return end.reason === 'cleanup-unconfirmed' ? end : { reason: 'cleanup-unconfirmed' }
       }
     }
     try {
@@ -108,7 +115,6 @@ export function dshOpen(host: DshHost): TerminalDeps['open'] {
         pollIntervalMs: 30, exactProbeAfterMs: 60, idleSilenceMs: 300, handoffGraceMs: 400,
         promptTailGraceMs: 0, timeoutMs: 1800, disposeGraceMs: 2000,
       })
-      let claimed = false
       const unregister = registry.registerBackend({
         type, async spawn(spec) {
           if (claimed || spec.owner !== agent || spec.cwd !== folder || !allowed() || !online()) throw Error()
@@ -124,11 +130,15 @@ export function dshOpen(host: DshHost): TerminalDeps['open'] {
       } finally { unregister() }
       if (!allowed() || !online()) throw Error()
     } catch {
-      await close()
+      if (!claimed && !sessionId) guard.release()
+      else {
+        const cleanup = await close()
+        if (cleanup.reason === 'cleanup-unconfirmed') throw new TerminalOpenFailure(cleanup)
+      }
       throw Error()
     }
 
-    let checking = false
+    let checking = false, failures = 0
     const check = async (): Promise<End | undefined> => {
       if (!online()) return { reason: 'host-gone' }
       const end = await guard.poll()
@@ -140,7 +150,10 @@ export function dshOpen(host: DshHost): TerminalDeps['open'] {
     monitor = setInterval(() => {
       if (checking || closing) return
       checking = true
-      void check().catch((): End => ({ reason: 'cleanup-unconfirmed' })).then(end => {
+      // One slow ps or transient list failure is not evidence that a running job must be stopped.
+      void check().then(end => { failures = 0; return end }, (): End | undefined => {
+        if (++failures >= 3) return { reason: 'cleanup-unconfirmed' }
+      }).then(end => {
         checking = false
         if (end && !closing) { clearInterval(monitor); ended(end) }
       })

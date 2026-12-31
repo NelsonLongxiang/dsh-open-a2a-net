@@ -75,6 +75,8 @@ export interface IdleUnloadMember {
   readonly subagentRunning: boolean
   /** Whether a release the owner armed waits to go into the session: it fires into a running seat only. */
   readonly armedRelease: boolean
+  /** Shared terminals belong to the member's runtime but do not write to its session log. */
+  readonly hostingTerminal?: boolean
   /** Whether a page holds the member open: on the hosts in use such a page cannot write to it again once it was unloaded. */
   readonly openInPage: boolean
   /** Whether the host goes on with the session's goal by itself; `undefined` when that cannot be read. */
@@ -127,6 +129,7 @@ export function unloadBlockers(member: IdleUnloadMember, nowMs: number, threshol
   else if (member.pendingDecisions !== 0) blocked.push('pending-decisions')
   if (member.subagentRunning) blocked.push('subagent-running')
   if (member.armedRelease) blocked.push('armed-release')
+  if (member.hostingTerminal) blocked.push('shared-terminal')
   if (member.openInPage) blocked.push('open-in-page')
   if (member.unsettledTasks === true) blocked.push('unsettled-tasks')
   else if (member.unsettledTasks !== false) blocked.push('tasks-unknown')
@@ -427,6 +430,7 @@ export interface IdleUnloadCollectDeps {
   readonly subagentRunning: (sessionId: string) => boolean
   /** Whether an owner release waits to fire into the seat. */
   readonly armedRelease: (sessionId: string) => boolean
+  readonly hostingTerminal?: (sessionId: string) => boolean
   readonly openInPage: (sessionId: string) => boolean
   /** When the session was loaded: one just opened, or just woken, is not idle yet, however old its last event is. */
   readonly loadedAtMs: (agent: unknown) => number | undefined
@@ -503,6 +507,7 @@ export function collectIdleUnloadMembers(deps: IdleUnloadCollectDeps): IdleUnloa
       unsettledTasks: deps.unsettled(sessionId),
       subagentRunning: deps.subagentRunning(sessionId),
       armedRelease: deps.armedRelease(sessionId),
+      hostingTerminal: deps.hostingTerminal?.(sessionId),
       openInPage: deps.openInPage(sessionId),
       goalRunning: loaded ? (deps.goalPickup?.(sessionId) === true ? true : readGoalRunning(deps.goalsService, agent)) : undefined,
       wakeRefusal: deps.wakeRefusal?.(sessionId),

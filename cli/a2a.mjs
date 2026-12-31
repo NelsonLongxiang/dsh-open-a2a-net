@@ -3162,6 +3162,12 @@ async function main() {
         method: 'POST', headers: { 'Content-Type': 'application/json', ...originClaimFor(base)(url, 'POST', raw), ...keyHeaders() },
         body: raw, signal: AbortSignal.timeout(30_000),
       })
+      // A missing DSH route sends an empty 404. A terminal admission denial is a JSON 404.
+      if (res.status === 404) {
+        const text = await res.text()
+        if (text === '') return { ok: false, code: 'off', next: 'Shared terminals are not enabled on this host. Check the home address and ask its owner.' }
+        return JSON.parse(text)
+      }
       return res.json()
     }
     if (positionals()[0] === 'mcp') {

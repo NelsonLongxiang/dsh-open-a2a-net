@@ -50,7 +50,7 @@ vi.mock('../../src/superagent/host/member-idle-unload.ts', async importOriginal 
 // The owner's releases are looked at once a minute; here every 50 ms.
 vi.mock('../../src/user-session-release.ts', async importOriginal => ({ ...await importOriginal<typeof import('../../src/user-session-release.ts')>(), RELEASE_POLL_MS: 50 }))
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { createPrivateKey } from 'node:crypto'
+import { createPrivateKey, generateKeyPairSync, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -60,6 +60,11 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import * as plugin from '../../src/index.ts'
 import { apply, type Config } from '../../src/index.ts'
 import { JOIN_CAP } from '../../src/joined-store.ts'
+import { CanvasStore } from '../../src/canvas-store.ts'
+import { signCard } from '../../src/card.ts'
+import { CliDepositStore } from '../../src/cli-deposit.ts'
+import type { DshHost } from '../../src/terminal/dsh.ts'
+import type { TerminalDeps } from '../../src/terminal/service.ts'
 import { signOriginClaim } from '../../src/origin-claim.ts'
 import { RECEIPT_UNLOADED_RETRY_MS } from '../../src/receipt-outbox.ts'
 import { REMINDER_MIN_MS, REMINDER_WARNING_MS } from '../../src/reconciliation-state.ts'
@@ -110,6 +115,7 @@ const ASSIGNMENT = '[superagent assignment]'
 const MiB = 1024 * 1024
 
 interface MountOptions {
+  setupTerminal?: (home: string) => void
   logBytes?: number; second?: 'loaded' | 'unloadable'; holdWake?: boolean; nativeTools?: boolean
   /** The teardown of every session, or of the one named, waits for `finishTeardown`. */
   holdTeardown?: boolean | string
@@ -135,6 +141,7 @@ interface MountOptions {
 
 async function mount(extra: Partial<Config> = {}, opts: MountOptions = {}) {
   const home = opts.home ?? mkdtempSync(join(tmpdir(), 'sa-idle-unload-'))
+  opts.setupTerminal?.(home)
   // The session logs as the host keeps them; only their size is read (the member's may be a large, sparse file).
   if (opts.home === undefined) for (const id of opts.stored ?? [R_ID, M_ID, N_ID, O_ID, X_ID, Y_ID]) {
     const dir = join(home, 'sessions', '2026-12', id)
@@ -272,7 +279,7 @@ async function mount(extra: Partial<Config> = {}, opts: MountOptions = {}) {
   const assignmentsOf = (a: TestAgent): number => a.steered.filter(t => t.includes(ASSIGNMENT)).length
   const assignments = (): number => assignmentsOf(M)
   return {
-    ctx, home, agents, R, M, N, O, X, Y, resumed, broken, resetting, sa, state, hostState, card, tool, idle, gone, drop, work, assignments, assignmentsOf, pages,
+    ctx, home, port, post, agents, R, M, N, O, X, Y, resumed, broken, resetting, sa, state, hostState, card, tool, idle, gone, drop, work, assignments, assignmentsOf, pages,
     /** What the signed-in owner reads. */
     read: async (path: string): Promise<Record<string, any>> => await (await globalThis.fetch(`http://127.0.0.1:${port}${path}`, { headers: { Connection: 'close', ...key, ...mockGuiLogin() } })).json() as Record<string, any>,
     /** A message from another host of the network, in the name of a process that takes no answer. */
@@ -301,6 +308,100 @@ beforeEach(() => { released.length = 0; Object.assign(sweeps, { stopped: false, 
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs() })
 /** From here on nothing is unloaded, and no sweep asks for a wake: what happens is what the session's load itself does. */
 const noMoreSweeps = (): void => { sweeps.stopped = true }
+
+// Use the real plugin, HTTP, signatures, membership, terminal service and unload sweep. Only the DSH shell is a stand-in.
+const shell = vi.hoisted(() => ({ close: vi.fn(), send: vi.fn() }))
+vi.mock('../../src/terminal/dsh.ts', () => ({
+  dshOpen: (host: DshHost): TerminalDeps['open'] => async (team, binding) => {
+    const agent = host.agent(team, binding.agent)
+    if (!agent) throw new Error('asleep')
+    return {
+      online: () => host.agent(team, binding.agent) === agent,
+      send: async text => { shell.send(text); return 'stdin_read' },
+      read: async () => ({ text: 'same shell', totalLines: 1, lineBegin: 0, lineEnd: 1, truncated: false }),
+      interrupt: async () => {},
+      close: async () => { shell.close(); return { reason: 'closed' } },
+    }
+  },
+}))
+
+async function withTerminal() {
+  const team = 'dsh/canvas/team'
+  const writers = ['alpha', 'beta'].map((name, i) => ({
+    name, handle: name + '/' + String(i + 1).repeat(16), privateKey: generateKeyPairSync('ed25519').privateKey,
+  }))
+  shell.send.mockClear()
+  shell.close.mockClear()
+  const m = await mount({}, { second: 'unloadable', asPlugin: true, setupTerminal: home => {
+    const dir = join(home, 'a2a')
+    mkdirSync(dir, { recursive: true })
+    const roster = new CanvasStore(join(dir, 'canvas.json'))
+    const deposits = new CliDepositStore(join(dir, 'cli-deposits.json'))
+    roster.create('team')
+    for (const { name, handle, privateKey } of writers) {
+      const card = signCard({ name, team: handle, session: name, capabilities: { route: true, async: true }, expiresAt: Date.now() + 120_000 }, privateKey)
+      expect(deposits.deposit(JSON.stringify(card)).ok).toBe(true)
+      roster.addMember('team', handle, undefined, { ownerKey: card.publicKey })
+    }
+    const binding = { agent: M_ID, root: home, trusted: writers.map(w => w.handle) }
+    writeFileSync(join(dir, 'shared-terminals.json'), JSON.stringify({ on: true, teams: { [team]: binding } }))
+  } })
+  const origin = 'http://127.0.0.1:' + m.port
+  const client = ({ name, handle, privateKey }: typeof writers[number]) => (act: string, args: object = {}) => {
+    const body = { act, requestId: randomUUID(), ...args }
+    return m.post('/a2a/terminal', body, signOriginClaim({ url: origin + '/a2a/terminal', method: 'POST', body: JSON.stringify(body) },
+      { caller: name, callerUrl: origin + '/a2a/cli/' + encodeURIComponent(handle), privateKey, unbound: false, now: Date.now() }))
+  }
+  const write = client(writers[0]!), watch = client(writers[1]!)
+  return { ...m, write, watch, start: () => write('start', { team, folder: '.' }) }
+}
+
+describe('shared terminal host', () => {
+  it('keeps only the hosting member awake through idle sweeps, then sleeps after stop; start never wakes it', async () => {
+    const m = await withTerminal()
+    try {
+      const started = await m.start()
+      expect(started).toMatchObject({ ok: true })
+      const address = started.address
+      m.idle(m.M, m.N!)
+      await m.gone(m.N!)
+      expect(await m.write('type', { address, epoch: 1, seq: 1, text: 'hello' })).toMatchObject({ ok: true })
+      await wait(150)
+      expect(await m.watch('read', { address })).toMatchObject({ ok: true, screen: { text: 'same shell' } })
+      expect(shell.send).toHaveBeenCalledExactlyOnceWith('hello')
+      expect(m.M.session.events).toHaveLength(1)
+      expect(m.M.steered).toEqual([])
+      expect(await m.write('stop', { address })).toMatchObject({ ok: true })
+      await m.gone(m.M)
+      expect(shell.close).toHaveBeenCalledTimes(1)
+      expect(await m.start()).toMatchObject({ ok: false, code: 'unavailable' })
+      expect(m.resumed).toEqual([])
+    } finally { await m.dispose() }
+  })
+
+  it('warns once without copying a broken policy to logs and still lets the opener stop', async () => {
+    const m = await withTerminal()
+    try {
+      const { address } = await m.start()
+      const lines = warned(m.ctx)
+      writeFileSync(join(m.home, 'a2a', 'shared-terminals.json'), '{ "private-directory":')
+      for (let i = 0; i < 2; i++) expect(await m.start()).toMatchObject({ code: 'off' })
+      expect(lines.filter(s => s.includes('shared-terminals.json'))).toHaveLength(1)
+      expect(lines.join('')).not.toContain('private-directory')
+      expect(await m.write('stop', { address })).toMatchObject({ ok: true })
+    } finally { await m.dispose() }
+  })
+
+  it('closes the shell on plugin reload even while it is hosting', async () => {
+    const m = await withTerminal()
+    try {
+      expect(await m.start()).toMatchObject({ ok: true })
+      await m.restart()
+      await vi.waitFor(() => expect(shell.close).toHaveBeenCalledTimes(1))
+    } finally { await m.dispose() }
+  })
+})
+
 /** The team memory's server: the session has its tools once it is up. */
 const memoryOf = (m: Awaited<ReturnType<typeof mount>>, a: TestAgent): { up: boolean } => {
   const server = { up: false }

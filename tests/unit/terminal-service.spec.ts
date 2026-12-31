@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mkdtempSync } from '../temp-dirs.ts'
 import { addressOf, parseAction, teamOf, terminalRefusalNext, type Action } from '../../src/terminal/protocol.ts'
-import { TerminalService, type BashSession, type TerminalDeps } from '../../src/terminal/service.ts'
+import { TerminalOpenFailure, TerminalService, type BashSession, type TerminalDeps } from '../../src/terminal/service.ts'
 import { initialFolder, localPolicy } from '../../src/terminal/settings.ts'
 import { ProcessFamily } from '../../src/terminal/processes.ts'
 import type { End } from '../../src/terminal/ledger.ts'
@@ -62,10 +62,98 @@ function setup() {
   }
   return { roster, online, save, start, call, ledger, config, root, screen, bash, open, dir,
     advance: (ms: number) => { elapsed += ms },
+    hosts: (id = 'dsh-1') => service.hosts(id),
     address: () => address, exit: (end: End) => exited(end),
     restart: async () => { await service.dispose(); running.splice(running.indexOf(service), 1); service = make() },
   }
 }
+
+describe('terminal runtime and handoff boundaries', () => {
+  it('holds exactly its own member through opening and closing and releases on failure', async () => {
+    const f = setup(), began = Promise.withResolvers<void>(), open = Promise.withResolvers<BashSession>()
+    const closing = Promise.withResolvers<void>(), closed = Promise.withResolvers<End>()
+    f.open.mockImplementationOnce(async () => { began.resolve(); return open.promise })
+    const started = f.start()
+    await began.promise
+    expect(f.hosts()).toBe(true)
+    expect(f.hosts('unrelated')).toBe(false)
+    open.resolve(f.bash)
+    await started
+    f.bash.close.mockImplementationOnce(async () => { closing.resolve(); return closed.promise })
+    const stop = f.call(A, 'stop')
+    await closing.promise
+    expect(f.hosts()).toBe(true)
+    closed.resolve({ reason: 'closed' })
+    await stop
+    expect(f.hosts()).toBe(false)
+    f.open.mockRejectedValueOnce(Error('could not spawn'))
+    expect(await f.call(A, 'start')).toMatchObject({ code: 'unavailable' })
+    expect(f.hosts()).toBe(false)
+  })
+
+  it('holds the member until its last terminal closes and limits the host to eight', async () => {
+    const f = setup()
+    for (let i = 0; i < 8; i++) await f.start()
+    expect(await f.call(A, 'start')).toMatchObject({ code: 'busy' })
+    expect(f.open).toHaveBeenCalledTimes(8)
+    expect(await f.call(A, 'stop')).toMatchObject({ reason: 'closed' })
+    expect(f.hosts()).toBe(true)
+    await f.start()
+    expect(f.open).toHaveBeenCalledTimes(9)
+  })
+
+  it('reports incomplete startup cleanup, even on replay, without exposing a backend exception', async () => {
+    const f = setup(), requestId = randomUUID()
+    f.save()
+    const leftovers = [{ pid: 44, name: 'worker' }]
+    f.open.mockRejectedValueOnce(new TerminalOpenFailure({ reason: 'cleanup-unconfirmed', leftovers }))
+    expect(await f.call(A, 'start', { requestId })).toMatchObject({ ok: false, code: 'cleanup-unconfirmed', leftovers })
+    expect(await f.call(A, 'start', { requestId })).toMatchObject({ code: 'cleanup-unconfirmed' })
+    expect(f.open).toHaveBeenCalledTimes(1)
+    f.bash.online.mockReturnValueOnce(false)
+    f.bash.close.mockRejectedValueOnce(Error('private error'))
+    const result = await f.call(A, 'start')
+    expect(result).toMatchObject({ code: 'cleanup-unconfirmed' })
+    expect(JSON.stringify(result)).not.toContain('private error')
+  })
+
+  it('makes failed cleanup take precedence over a deadline; retrying stop needs a fresh UUID', async () => {
+    const f = setup()
+    await f.start()
+    const requestId = randomUUID()
+    const failed = { reason: 'cleanup-unconfirmed' as const, leftovers: [{ pid: 45, name: 'worker' }] }
+    f.bash.close.mockResolvedValueOnce(failed).mockResolvedValueOnce(failed)
+    f.exit({ reason: 'deadline', exitCode: 124 })
+    expect(await f.call(B, 'read')).toMatchObject({ running: false, ...failed })
+    expect(await f.call(A, 'stop', { requestId })).toMatchObject({ code: 'cleanup-unconfirmed' })
+    expect(await f.call(A, 'stop', { requestId })).toMatchObject({ code: 'conflict' })
+    expect(f.hosts()).toBe(true)
+    expect(await f.call(A, 'stop')).toMatchObject({ reason: 'closed' })
+    expect(f.hosts()).toBe(false)
+  })
+
+  it('rechecks the roster before returning a takeover preview or changing the hand', async () => {
+    const f = setup()
+    await f.start({ next: B })
+    f.bash.read.mockImplementationOnce(async () => { f.roster.delete(B); return f.screen })
+    expect(await f.call(B, 'take', { epoch: 1 })).toEqual({ ok: false, code: 'not-found', next: terminalRefusalNext('not-found') })
+    expect(await f.call(A, 'read')).toMatchObject({ hand: A, epoch: 1 })
+  })
+
+  it('replays keys without extending the lease and drops an unused nomination after takeover', async () => {
+    const f = setup()
+    await f.start({ next: C })
+    f.save(true, [A, B, C])
+    const keys = { requestId: randomUUID(), epoch: 1, seq: 1, text: 'one', next: C }
+    expect(await f.call(A, 'type', keys)).toMatchObject({ ok: true })
+    f.advance(599_999)
+    expect(await f.call(A, 'type', keys)).toMatchObject({ ok: true })
+    expect(f.bash.send).toHaveBeenCalledTimes(1)
+    f.advance(1)
+    expect(await f.call(B, 'take', { epoch: 1 })).toMatchObject({ epoch: 2, hand: B })
+    expect(await f.call(C, 'take', { epoch: 2 })).toMatchObject({ code: 'not-your-turn' })
+  })
+})
 
 describe('host admission and idempotency', () => {
   it('does nothing until opted in and refuses a malformed policy, an outsider, an untrusted writer or a folder escape', async () => {

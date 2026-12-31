@@ -77,6 +77,8 @@ export function terminalRoster(d: Roster) {
 interface TerminalFaceDeps extends Admission, Roster {
   ctx: Context
   home: string
+  hosts: Set<Pick<TerminalService, 'hosts'>>
+  warn(message: string): void
   agent: DshHost['agent']
 }
 
@@ -89,8 +91,14 @@ export function registerTerminalFace(server: WebServer, d: TerminalFaceDeps): vo
   const { ctx } = d
   const optional = ctx as unknown as { get(name: string): unknown }
   ctx.effect(() => {
+    let warned = false
+    const invalidPolicy = () => {
+      if (warned) return
+      warned = true
+      d.warn('a2a: shared-terminals.json is invalid or unreadable. Check the file before using owner privileges.')
+    }
     const service = new TerminalService({
-      ledger, ...terminalRoster(d), policy: team => localPolicy(config, team),
+      ledger, ...terminalRoster(d), policy: team => localPolicy(config, team, invalidPolicy),
       open: dshOpen({
         context: ctx, directory: join(directory, 'terminal-runtime'), agent: d.agent,
         registry: () => optional.get('terminals') as ReturnType<DshHost['registry']>,
@@ -100,6 +108,10 @@ export function registerTerminalFace(server: WebServer, d: TerminalFaceDeps): vo
     const unregister = registerFace(server, {
       kind: 'exact', path: '/a2a/terminal', handler: terminalHandler(d, service),
     })
-    return () => { unregister(); return service.dispose() }
+    d.hosts.add(service)
+    return () => {
+      unregister()
+      return service.dispose().finally(() => { d.hosts.delete(service) })
+    }
   }, 'a2a: shared Bash terminals')
 }

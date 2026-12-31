@@ -2178,6 +2178,11 @@ export function apply(ctx: Context, bootConfig: Config): void {
    * for them: the host still answers with the disposing agent and drops its inbox.
    */
   const unloading = new Set<string>()
+  const terminalHosts = new Set<{ hosts(id: string): boolean }>()
+  const hostingTerminal = (id: string): boolean => {
+    for (const service of terminalHosts) if (service.hosts(id)) return true
+    return false
+  }
   /** Whether a session is out of reach although the host may have it loaded: it is just being unloaded, or a reset left it so that nothing is said to it. What comes for it is kept, or waits for its wake. */
   const away = (id: string): boolean => unloading.has(id) || resets?.shut(id) === true
   const goalsApi = () => ctx.get('goals' as never) as { get?(agent: unknown): GoalState | undefined; resume?(agent: unknown, ref: { readonly id: string; readonly revision: number }): unknown; disarm?(agent: unknown): unknown } | undefined
@@ -3113,6 +3118,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
           wakeRefusal: id => wakeCoordinator.lastingRefusal(id)?.reason,
           subagentRunning: id => [...subagentRuns.values()].includes(id),
           armedRelease: id => armedRelease(id),
+          hostingTerminal,
           openInPage: id => Date.now() - (openInPageAt.get(id) ?? 0) < OPEN_IN_PAGE_MS,
           loadedAtMs: agent => loadedAt.get(agent as object),
           goalPickup: id => goalPickup?.told(id)?.next !== undefined,
@@ -3134,7 +3140,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
           const outcome = await releaseMemberRuntime({
             coordinator: wakeCoordinator,
             nodeOf: id => memberResetLiveSessionOf(id) as Agent | undefined,
-            isIdle: agent => agent.status === 'idle',
+            // A terminal may have opened while the sweep waited for the wake slot.
+            isIdle: agent => agent.status === 'idle' && !hostingTerminal(String(agent.id)),
             eventsOf: agent => sessionEventCountOf(agent),
             seatQueues: id => { const agent = memberResetLiveSessionOf(id) as Agent | undefined; return agent === undefined ? undefined : seatQueuesOf(agent) },
             unloading,
@@ -6205,6 +6212,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     })
     registerFileFaces(webServer, { ctx, config, blobStore, ownOrigin: () => originOf(ownCardUrl), canvasStore, verifyOriginClaim, knownHost, peerKeyAdmits, controlRoute, recordActivity })
     registerTerminalFace(webServer, {
+      hosts: terminalHosts, warn: message => logger.warn(message),
       ctx, home, verifyOriginClaim, canvas: parseCanvasTeamName, members: canvasStore, deposits: cliDeposits,
       key: req => config.apiKey === '' || secretEqual(String(req.headers['x-api-key'] ?? ''), config.apiKey),
       deposited: url => cliDepositCard(url)?.card !== undefined,

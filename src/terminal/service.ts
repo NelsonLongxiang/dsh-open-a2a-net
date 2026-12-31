@@ -11,6 +11,10 @@ export interface Screen {
   text: string; totalLines: number; lineBegin: number; lineEnd: number; truncated: boolean
   programs?: 'observed' | 'none-observed' | 'unknown'
 }
+/** Only structured cleanup evidence crosses the bridge. Never expose a backend error or input. */
+export class TerminalOpenFailure extends Error {
+  constructor(readonly cleanup: End) { super('shared terminal cleanup unconfirmed') }
+}
 export interface BashSession {
   online(): boolean
   send(text: string, submit: boolean): Promise<string>
@@ -73,7 +77,7 @@ export class TerminalService {
   private readonly lastScreens = new Map<string, Screen>()
   private readonly salt = randomBytes(32)
   private pending = 0
-  private opening = 0
+  private readonly opening = new Map<string, string>()
   private disposed = false
 
   constructor(private readonly d: TerminalDeps) {}
@@ -115,6 +119,13 @@ export class TerminalService {
     return this.book ??= new TerminalLedger(this.d.ledger)
   }
 
+  /** The member's own transcript stays idle. Hold its runtime from before DSH opens through the last close. */
+  hosts(sessionId: string): boolean {
+    for (const id of this.opening.values()) if (id === sessionId) return true
+    for (const t of this.live.values()) if (t.binding.agent === sessionId) return true
+    return false
+  }
+
   private async start(team: string, who: Principal, a: Start): Promise<Reply> {
     const policy = this.d.policy(team)
     const reason = startRefusal(policy, actor(team, who.handle, policy), team)
@@ -123,10 +134,13 @@ export class TerminalService {
     const prior = this.ledger().replay(who.handle, a.requestId)
     if (prior) {
       if (prior.act !== 'start' || teamOf(prior.address) !== team) return refused('conflict')
-      if (prior.outcome !== 'started') return refused('uncertain')
+      if (prior.outcome !== 'started') {
+        if (this.ledger().ended(prior.address).reason === 'cleanup-unconfirmed') return refused('cleanup-unconfirmed')
+        return refused('uncertain')
+      }
       return this.status(prior.address)
     }
-    if (this.live.size + this.opening >= maxActive) return refused('busy')
+    if (this.live.size + this.opening.size >= maxActive) return refused('busy')
     const folder = initialFolder(binding.root, a.folder)
     if (!folder) return refused('bad-folder')
     if (a.next && !this.d.present(team, a.next)) return no()
@@ -148,7 +162,7 @@ export class TerminalService {
       }).catch(() => {})
     }
     let bash: BashSession | undefined
-    this.opening++
+    this.opening.set(address, binding.agent)
     try {
       bash = await this.d.open(team, binding, folder, ended, allowed)
       if (!allowed() || !bash.online()) throw Error()
@@ -164,12 +178,17 @@ export class TerminalService {
           () => { live.initialOutcome = 'uncertain' })
       }
       return this.status(address)
-    } catch {
-      if (bash) await bash.close().catch(() => {})
+    } catch (error) {
+      const cleanup = bash ? await bash.close().catch((): End => ({ reason: 'cleanup-unconfirmed' }))
+        : error instanceof TerminalOpenFailure ? error.cleanup : undefined
       this.live.delete(address)
       book.finish(id, 'failed')
+      if (cleanup?.reason === 'cleanup-unconfirmed') {
+        book.end(address, cleanup)
+        return { ok: false, code: cleanup.reason, next: terminalRefusalNext(cleanup.reason), leftovers: cleanup.leftovers }
+      }
       return refused('unavailable')
-    } finally { this.opening-- }
+    } finally { this.opening.delete(address) }
   }
 
   private status(address: string): Extract<Reply, { ok: true }> {

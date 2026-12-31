@@ -22,10 +22,10 @@ const cli = join(process.cwd(), 'cli', 'a2a.mjs')
 const team = 'dsh/canvas/shared'
 const run = promisify(execFile)
 
-async function host(idleClock?: () => number) {
+async function host(idleClock?: () => number, depositClock?: () => number) {
   const root = mkdtempSync(join(tmpdir(), 'terminal-http-'))
   const members = new CanvasStore(join(root, 'teams.json'))
-  const deposits = new CliDepositStore(join(root, 'deposits.json'))
+  const deposits = new CliDepositStore(join(root, 'deposits.json'), { now: depositClock })
   const config = join(root, 'shared-terminals.json')
   const cards = new Map<string, CliDepositCard>()
   members.create('shared')
@@ -61,7 +61,7 @@ async function host(idleClock?: () => number) {
   function add(name: string, handle: string, pem: string, member = true) {
     const callerUrl = base + '/a2a/cli/' + encodeURIComponent(handle)
     const privateKey = createPrivateKey(pem)
-    const card = signCard({ name, team: handle, session: name, capabilities: { route: true, async: true }, expiresAt: Date.now() + 120_000 }, privateKey)
+    const card = signCard({ name, team: handle, session: name, capabilities: { route: true, async: true }, expiresAt: Date.now() + 5 * 3_600_000 }, privateKey)
     expect(deposits.deposit(JSON.stringify(card)).ok).toBe(true)
     if (member) members.addMember('shared', handle, undefined, { ownerKey: card.publicKey })
     cards.set(callerUrl, { handle, name, card })
@@ -107,6 +107,12 @@ it('a permissive intermediary cannot vouch for an outsider, change the payload o
     const url = h.base + '/a2a/terminal'
     const body = JSON.stringify({ act: 'start', team, folder: '.', requestId: randomUUID() })
     const signed = signOriginClaim({ url, method: 'POST', body }, who)
+    expect((await fetch(url, { method: 'POST', body, headers: signed })).status).toBe(403)
+    const large = 'x'.repeat(65_537)
+    const largeHeaders = { 'X-API-Key': 'test', ...signOriginClaim({ url, method: 'POST', body: large }, who) }
+    const oversized = await fetch(url, { method: 'POST', body: large, headers: largeHeaders })
+    expect(oversized.status).toBe(413)
+    expect(await oversized.json()).toMatchObject({ code: 'too-large' })
     const send = (payload = body, headers = signed) => fetch('http://127.0.0.1:' + via.port + '/forward', { method: 'POST', body: payload, headers: {
       'X-API-Key': 'test', 'X-Forwarded-For': '127.0.0.1', ...headers,
     } })
@@ -170,6 +176,56 @@ it('only the signed writer keeps its hand active, and a returning writer gets th
     expect(JSON.stringify(audit)).not.toContain('output-only')
     expect(h.send).not.toHaveBeenCalled()
   } finally { await h.close() }
+})
+
+it('denies the next signed action as soon as a four-hour deposit expires, even with a valid card', async () => {
+  let elapsed = 0
+  const now = Date.now(), h = await host(undefined, () => now + elapsed)
+  try {
+    const handle = 'actor/1111111111111111'
+    const who = h.add('actor', handle, generateKeyPairSync('ed25519').privateKey.export({ format: 'pem', type: 'pkcs8' }).toString())
+    h.allow(handle)
+    const post = async (action: object) => {
+      const url = h.base + '/a2a/terminal', body = JSON.stringify({ requestId: randomUUID(), ...action })
+      const headers = { 'X-API-Key': 'test', ...signOriginClaim({ url, method: 'POST', body }, who) }
+      return fetch(url, { method: 'POST', body, headers })
+    }
+    const started = await post({ act: 'start', team, folder: '.' })
+    expect(started.status).toBe(200)
+    const { address } = await started.json() as { address: string }
+    elapsed = 4 * 3_600_000 - 1
+    expect((await post({ act: 'read', address })).status).toBe(200)
+    elapsed++
+    const refused = await post({ act: 'type', address, epoch: 1, seq: 1, text: 'never' })
+    expect(refused.status).toBe(404)
+    expect(await refused.json()).toMatchObject({ code: 'not-found' })
+    expect(h.send).not.toHaveBeenCalled()
+  } finally { await h.close() }
+})
+
+it('the CLI distinguishes a host without the route from a real membership refusal', async () => {
+  const h = await host()
+  const off = createServer((req, res) => { req.resume(); res.writeHead(404); res.end() })
+  try {
+    off.listen(0, '127.0.0.1')
+    await once(off, 'listening')
+    const where = off.address()
+    if (!where || typeof where === 'string') throw Error()
+    const handle = await h.init('alice', 'codex')
+    h.members.removeMember('shared', handle)
+    const call = async (base: string) => {
+      const env = { ...h.env('alice'), A2A_HOME: base }
+      const result = await run(process.execPath, [cli, 'terminal', 'start', '--team', team, '--folder', '.'], { env })
+        .catch((error: { stdout: string }) => error)
+      return JSON.parse(result.stdout)
+    }
+    expect(await call(h.base)).toMatchObject({ code: 'not-found' })
+    expect(await call('http://127.0.0.1:' + where.port)).toMatchObject({ code: 'off', next: expect.stringContaining('host') })
+  } finally {
+    off.closeAllConnections()
+    await new Promise<void>(resolve => off.close(() => resolve()))
+    await h.close()
+  }
 })
 
 it('the CLI and stdio MCP hand off one address and sequence, then read the audit only when asked', async () => {

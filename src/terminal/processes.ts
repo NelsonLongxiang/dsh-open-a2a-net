@@ -1,5 +1,6 @@
 /** Observe only the subprocess family of one DSH PTY. Never send signals to PIDs from a process listing. */
 import { execFile } from 'node:child_process'
+import { readFileSync } from 'node:fs'
 import { basename } from 'node:path'
 import { promisify } from 'node:util'
 import type { ProcessInfo } from './protocol.ts'
@@ -10,17 +11,30 @@ interface Row extends ProcessInfo { parent: number; birth: string; rss: number }
 export async function processSnapshot(): Promise<string> {
   // comm is the executable, not the argument list. Use the same date representation on BSD and Linux.
   return (await run('/bin/ps', ['-axo', 'pid=,ppid=,rss=,lstart=,comm='], {
-    timeout: 1500, maxBuffer: 4 * 1024 * 1024, env: { LC_ALL: 'C', PATH: '/usr/bin:/bin' },
+    timeout: 1500, maxBuffer: 4 * 1024 * 1024, env: { TZ: 'UTC', LC_ALL: 'C', PATH: '/usr/bin:/bin' },
   })).stdout
 }
 
+/** Linux stat field 22 counts ticks since boot. A process name may itself contain spaces or ')'. */
+export function linuxBirth(pid: number, parent: number): string | undefined {
+  let stat: string
+  try { stat = readFileSync('/proc/' + pid + '/stat', 'utf8') } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === 'ENOENT' || code === 'ESRCH') return
+    throw error
+  }
+  const fields = stat.slice(stat.lastIndexOf(')') + 1).trim().split(/\s+/)
+  // A fork/reparent between ps and stat needs a fresh sample, never an unrelated PID.
+  if (!stat.startsWith(pid + ' (') || Number(fields[1]) !== parent || !/^\d+$/.test(fields[19] ?? '')) throw Error()
+  return fields[19]
+}
+
 export class ProcessFamily {
-  private readonly seen = new Map<number, string>()
-  private first = true
+  private seen?: Map<number, string>
 
-  constructor(private readonly root: number) {}
+  constructor(private readonly root: number, private readonly birth?: typeof linuxBirth) {}
 
-  observe(snapshot: string): { bytes: number; alive: ProcessInfo[] } {
+  observe(snapshot: string): { bytes: number; alive: ProcessInfo[]; uncertain?: boolean } {
     const rows = new Map<number, Row>()
     const children = new Map<number, number[]>()
     for (const line of snapshot.split('\n')) {
@@ -33,22 +47,39 @@ export class ProcessFamily {
       children.set(parent, list)
     }
     if (!rows.size) throw Error()
-    if (this.first) {
-      const root = rows.get(this.root)
-      if (!root) throw Error()
-      this.seen.set(this.root, root.birth)
-      this.first = false
+    // Only read /proc for this family. Do not discard the last good sample on an incomplete observation.
+    const identity = (pid: number) => {
+      const row = rows.get(pid)
+      if (row) return this.birth ? this.birth(pid, row.parent) : row.birth
     }
-    // A descendant can outlive its parent or leave its process group. Keep checking it by birth time.
-    for (const [pid, birth] of this.seen) if (rows.get(pid)?.birth !== birth) this.seen.delete(pid)
+    const next = new Map<number, string>()
+    if (!this.seen) {
+      const birth = identity(this.root)
+      if (!birth) throw Error()
+      next.set(this.root, birth)
+    } else {
+      // Keep detached descendants. A clock jump can change every displayed start time on BSD.
+      let changed = false
+      for (const [pid, birth] of this.seen) {
+        const now = identity(pid)
+        if (birth === now) next.set(pid, birth)
+        else if (now !== undefined) changed = true
+      }
+      if (changed && !next.size) return { bytes: 0, alive: [], uncertain: true }
+    }
     let bytes = 0
     const alive: ProcessInfo[] = []
-    for (const pid of this.seen.keys()) {
+    for (const pid of next.keys()) {
       const row = rows.get(pid)!
       bytes += row.rss
       alive.push({ pid, name: row.name })
-      for (const child of children.get(pid) ?? []) this.seen.set(child, rows.get(child)!.birth)
+      for (const child of children.get(pid) ?? []) {
+        if (next.has(child)) continue
+        const birth = identity(child)
+        if (birth) next.set(child, birth)
+      }
     }
+    this.seen = next
     return { bytes, alive }
   }
 }

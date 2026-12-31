@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSy
 import { basename, dirname, join } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
-import { ProcessFamily, processSnapshot } from './processes.ts'
+import { ProcessFamily, linuxBirth, processSnapshot } from './processes.ts'
 import type { End } from './ledger.ts'
 import type { Binding } from './settings.ts'
 
@@ -18,7 +18,7 @@ export class Guard {
   private observed?: boolean
 
   constructor(private readonly binding: Binding, directory: string, folder: string) {
-    this.until = Date.now() + binding.lifetimeMs
+    this.until = performance.now() + binding.lifetimeMs
     if (process.platform === 'linux' || process.platform === 'darwin') {
       // Do not read or append to the host user's interactive shell history. Keep DSH's prompt markers.
       this.shellPath = '/usr/bin/env'
@@ -65,13 +65,13 @@ export class Guard {
   async ready(pid: unknown): Promise<void> {
     if (!this.control) {
       if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid < 2) throw Error()
-      this.family = new ProcessFamily(pid)
+      this.family = new ProcessFamily(pid, process.platform === 'linux' ? linuxBirth : undefined)
       // Capture Bash and its launch helpers before the first input. A quiet PTY can still have a job.
-      this.startup = new Set(this.family.observe(await processSnapshot()).alive.map(p => p.pid))
+      this.startup = new Set((await this.sample()).alive.map(p => p.pid))
       return
     }
-    const until = Date.now() + 4000
-    while (Date.now() < until) {
+    const until = performance.now() + 4000
+    while (performance.now() < until) {
       const state = this.state()
       if (state === 'running') return
       if (state) break
@@ -80,17 +80,23 @@ export class Guard {
     throw Error()
   }
 
+  private async sample() {
+    const sample = this.family!.observe(await processSnapshot())
+    if (sample.uncertain) throw Error()
+    return sample
+  }
+
   async poll(): Promise<End | undefined> {
     if (this.control) {
       const state = this.state()
       if (!state) throw Error()
       if (state !== 'running') return state
     } else {
-      const { bytes, alive } = this.family!.observe(await processSnapshot())
+      const { bytes, alive } = await this.sample()
       this.observed = alive.some(p => !this.startup!.has(p.pid))
       if (bytes > this.binding.memoryMiB * 1024 * 1024) return { reason: 'memory' }
     }
-    if (Date.now() > this.until + (this.control ? 1000 : 0)) return { reason: 'deadline', exitCode: 124 }
+    if (performance.now() > this.until + (this.control ? 1000 : 0)) return { reason: 'deadline', exitCode: 124 }
   }
 
   /** Last process sample, including background jobs. A missing child cannot prove a shell builtin has finished. */
@@ -103,26 +109,28 @@ export class Guard {
   async stop(): Promise<End> {
     if (!this.control) {
       if (!this.family) throw Error()
-      this.family.observe(await processSnapshot())
+      await this.sample()
       return { reason: 'closed' }
     }
-    const until = Date.now() + 2600
+    const until = performance.now() + 2600
     writeFileSync(join(this.control, 'stop'), '', { flag: 'a' })
     do {
       const state = this.state()
       if (state && state !== 'running') return state
       await wait(25)
-    } while (Date.now() < until)
+    } while (performance.now() < until)
     return { reason: 'cleanup-unconfirmed' }
   }
 
   async confirm(end: End): Promise<End> {
     if (!this.family) return end
-    const until = Date.now() + 2500
+    const until = performance.now() + 2500
     for (;;) {
-      const { alive } = this.family.observe(await processSnapshot())
+      const sample = await this.sample().catch(() => undefined)
+      if (!sample) return { reason: 'cleanup-unconfirmed' }
+      const { alive } = sample
       if (!alive.length) return end
-      if (Date.now() > until) return { reason: 'cleanup-unconfirmed', leftovers: alive.slice(0, 64) }
+      if (performance.now() > until) return { reason: 'cleanup-unconfirmed', leftovers: alive.slice(0, 64) }
       await wait(80)
     }
   }
