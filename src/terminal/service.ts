@@ -4,10 +4,13 @@ import { existsSync } from 'node:fs'
 import { TerminalLedger, type End, type Entry, type Outcome } from './ledger.ts'
 import { addressOf, refused, terminalRefusalNext, teamOf, type Action, type Keys, type Reply, type Start } from './protocol.ts'
 import { keysTurn, startRefusal, terminalRefusal, type Caller, type TerminalNow } from './rules.ts'
-import { initialFolder, type Binding, type Policy } from './settings.ts'
+import { DEFAULT_HAND_IDLE_MS, initialFolder, type Binding, type Policy } from './settings.ts'
 
 export interface Principal { handle: string; publicKey: string }
-export interface Screen { text: string; totalLines: number; lineBegin: number; lineEnd: number; truncated: boolean }
+export interface Screen {
+  text: string; totalLines: number; lineBegin: number; lineEnd: number; truncated: boolean
+  programs?: 'observed' | 'none-observed' | 'unknown'
+}
 export interface BashSession {
   online(): boolean
   send(text: string, submit: boolean): Promise<string>
@@ -17,6 +20,8 @@ export interface BashSession {
 }
 export interface TerminalDeps {
   ledger: string
+  /** Host elapsed milliseconds. Independent of the signature, registration, ledger and process clocks. */
+  idleClock?: () => number
   policy(team: string): Policy
   /** Re-check the live deposit, seat key and current effective roster, including after waiting in a queue. */
   admits(team: string, caller: Principal): boolean
@@ -30,6 +35,8 @@ interface Live {
   bash: BashSession
   epoch: number
   last: number
+  lastActive: number
+  takenAt?: number
   receipts: Map<number, Receipt>
   wait?: string
   initial?: Promise<void>
@@ -41,7 +48,7 @@ const maxActive = 8
 const maxPending = 16
 const context = (address: string, t: Live) => ({
   address, notice, opener: t.state.opener, hand: t.state.hand, next: t.state.next,
-  epoch: t.epoch, nextSeq: t.last + 1, initial: t.initialOutcome, wait: t.wait,
+  epoch: t.epoch, nextSeq: t.last + 1, takenAt: t.takenAt, initial: t.initialOutcome, wait: t.wait,
 })
 /** A closed terminal only retains its tail. Respect the same bottom-relative cursor as DSH. */
 function finalPage(screen: Screen | undefined, offset = 0, count = 40): Screen | undefined {
@@ -70,6 +77,10 @@ export class TerminalService {
   private disposed = false
 
   constructor(private readonly d: TerminalDeps) {}
+
+  private elapsed(): number {
+    return this.d.idleClock?.() ?? performance.now()
+  }
 
   private enqueue<T>(key: string, fn: () => Promise<T>): Promise<T> {
     const result = (this.queues.get(key) ?? Promise.resolve()).then(fn)
@@ -143,7 +154,7 @@ export class TerminalService {
       if (!allowed() || !bash.online()) throw Error()
       const live: Live = {
         state: { team, opener: who.handle, hand: who.handle, next: a.next, over: false, handAway: false },
-        epoch: 1, last: 0, binding, bash, receipts: new Map(),
+        epoch: 1, last: 0, lastActive: this.elapsed(), binding, bash, receipts: new Map(),
       }
       book.finish(id, 'started')
       this.live.set(address, live)
@@ -180,9 +191,11 @@ export class TerminalService {
     const book = this.ledger()
     if (!book.exists(address)) return no()
     const t = this.live.get(address)
-    if (act === 'ledger') return { ...this.status(address), ...book.page(a) }
-    const policy = this.d.policy(team)
-    const caller = actor(team, who.handle, policy)
+    if (act === 'ledger') {
+      const page = book.page(a)
+      if (t && who.handle === t.state.hand) t.lastActive = this.elapsed()
+      return { ...this.status(address), ...page }
+    }
     const prior = book.replay(who.handle, requestId)
     if (prior && (prior.address !== address || prior.act !== act)) return refused('conflict')
     if (!t || (act === 'read' && t.state.over)) {
@@ -191,16 +204,26 @@ export class TerminalService {
       if (!prior) book.finish(book.begin(requestId, { address, actor: who.handle, act, epoch: 0 }), 'read')
       return { ...this.status(address), screen: finalPage(this.lastScreens.get(address), a.offset, a.count) }
     }
-    const state = { ...t.state, handAway: !this.d.present(team, t.state.hand) }
-    const machine = policy.binding?.agent === t.binding.agent && policy.binding.root === t.binding.root
-      ? policy : { ...policy, on: false }
-    const refusal = terminalRefusal(act, machine, caller, state)
+    const check = () => {
+      const policy = this.d.policy(team)
+      const machine = policy.binding?.agent === t.binding.agent && policy.binding.root === t.binding.root
+        ? policy : { ...policy, on: false }
+      const handAway = act === 'take' && (this.elapsed() - t.lastActive >= (policy.handIdleMs ?? DEFAULT_HAND_IDLE_MS)
+        || !this.d.present(team, t.state.hand))
+      return terminalRefusal(act, machine, actor(team, who.handle, policy), { ...t.state, handAway })
+    }
     const entry: Entry = { address, actor: who.handle, act, epoch: t.epoch,
       ...(act === 'type' ? { seq: a.seq, bytes: Buffer.byteLength(a.text ?? '') } : {}) }
-    const deny = (outcome: Outcome, code: string = outcome) => {
+    const deny = (outcome: Outcome, code: string = outcome): Reply => {
       if (!prior) book.finish(book.begin(requestId, entry), outcome)
+      if (code === 'not-your-turn' && act === 'type' && t.takenAt !== undefined) {
+        const hand = t.state.hand, takenAt = t.takenAt
+        return { ok: false, code, hand, takenAt,
+          next: `${hand} took the keyboard at ${new Date(takenAt).toISOString()}. Read the screen and ledger before taking it back.` }
+      }
       return refused(code)
     }
+    const refusal = check()
     if (refusal) return deny('denied', refusal)
     if (prior && act === 'take' && prior.outcome === 'taken') return this.status(address)
     if ((act === 'type' || act === 'take') && a.epoch !== t.epoch) return deny('stale-hand')
@@ -216,27 +239,41 @@ export class TerminalService {
       if (a.next && !this.d.present(team, a.next)) return deny('denied', 'not-found')
     }
     if (prior && act !== 'read') return refused('conflict')
+    let preview: Screen | undefined
     if (act === 'take') {
-      if (who.handle === state.hand) return this.status(address)
+      if (who.handle === t.state.hand) {
+        t.lastActive = this.elapsed()
+        return this.status(address)
+      }
+      // Read under the same queue as typing. Do not send a probe, interrupt, or replace the PTY.
+      try { preview = await t.bash.read(0, 40) } catch { return deny('failed', 'unavailable') }
+      if (this.disposed || !this.d.admits(team, who)) return no()
+      const changed = check()
+      if (changed) return deny('denied', changed)
+      if (!t.bash.online()) return deny('failed', 'unavailable')
       entry.epoch++
-      entry.fromHand = state.hand
+      entry.fromHand = t.state.hand
       entry.toHand = who.handle
     }
-    const id = prior?.id ?? book.begin(requestId, entry)
+    const at = Date.now()
+    const id = prior?.id ?? book.begin(requestId, entry, at)
     try {
       switch (act) {
         case 'take':
           book.finish(id, 'taken')
           t.epoch++
-          t.state = { ...state, hand: who.handle, next: undefined, handAway: false }
+          t.state = { ...t.state, hand: who.handle, next: undefined, handAway: false }
+          t.takenAt = at
+          t.lastActive = this.elapsed()
           t.last = 0
           t.receipts.clear()
-          return this.status(address)
+          return { ...this.status(address), screen: preview }
         case 'type': return await this.type(t, id, a)
         case 'read': {
           const screen = await t.bash.read(a.offset ?? 0, a.count ?? 40)
           if (!this.d.admits(team, who)) { book.finish(id, 'denied'); return no() }
           book.finish(id, 'read')
+          if (!prior && who.handle === t.state.hand) t.lastActive = this.elapsed()
           return { ...this.status(address), screen }
         }
         case 'stop': {
@@ -253,6 +290,7 @@ export class TerminalService {
   private async type(t: Live, id: number, a: Keys): Promise<Reply> {
     // A send can reach the PTY even if the answer is lost. Consume its number before calling DSH.
     t.last = a.seq
+    t.lastActive = this.elapsed()
     let outcome: Outcome = 'uncertain'
     try {
       if (a.interrupt) { await t.bash.interrupt(); t.wait = undefined; outcome = 'interrupted' }

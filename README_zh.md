@@ -189,6 +189,8 @@ a2a-net pi install                            # 把 a2a-seat 扩展复制到 ~/.
 
 用 `a2a-net terminal start --team ZONE/canvas/NAME --folder .` 打开。拿到地址后可用 `read`、`type`、`take`、`stop` 和 `ledger`。`a2a-net terminal mcp` 通过标准输入输出提供同名的六个工具，其中 `read` 和 `ledger` 只读。宿主直接调用 DSH 工具，其他成员的操作不进入托管成员的对话。终端以宿主系统用户身份运行，没有沙箱。主人逐个指定可信写入者，请勿输入凭据。
 
+持键人在这个终端上满 10 分钟没有签名操作，获准写入的队员就能接手。宿主设置 `handIdleMs` 默认 `600000` 毫秒。持键人查看输出也算活跃。接手前先看最后一屏，正在跑的程序会继续运行。
+
 [配置、接手与限制](docs/design/shared-terminal.md)中给出了单机示例。当前先用本机团队文件夹，Windows 用 Git Bash，Linux 和 macOS 用 Bash。
 
 ## 画布队伍（任意组队，v0.5.25）

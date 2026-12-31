@@ -12,7 +12,9 @@ export type Keys = Target & { act: 'type'; epoch: number; seq: number; text?: st
 export type Read = Target & { act: 'read'; offset?: number; count?: number }
 export type Ledger = Target & { act: 'ledger'; before?: number; limit?: number; member?: string }
 export type Action = Start | Keys | Read | Ledger | (Target & { act: 'take'; epoch: number }) | (Target & { act: 'stop' })
-export type Reply = { ok: true; [key: string]: unknown } | { ok: false; code: string; next: string; leftovers?: ProcessInfo[] }
+export type Reply = { ok: true; [key: string]: unknown } | {
+  ok: false; code: string; next: string; leftovers?: ProcessInfo[]; hand?: string; takenAt?: number
+}
 export interface ProcessInfo { pid: number; name: string }
 
 /** Never distinguish a missing address from a team or membership the caller cannot see. */
@@ -22,7 +24,7 @@ export function terminalRefusalNext(code: string): string {
     case 'off': return 'Ask the host owner to enable this team. Existing terminals can still be read and stopped.'
     case 'not-trusted': return 'Ask the host owner to allow your full CLI handle for this team.'
     case 'untrusted-origin': return 'Use your own published CLI identity and home API key. Sign the exact request body.'
-    case 'not-your-turn': return 'Read the current hand and ask that member to nominate you before taking over.'
+    case 'not-your-turn': return 'Read the latest screen. Ask the current hand for a nomination or wait for the idle interval before taking over.'
     case 'gap': case 'stale-hand': case 'conflict': case 'already-applied': case 'uncertain':
       return 'Check read and ledger for the current epoch and sequence before sending anything else.'
     case 'over': return 'Read the final state. Start another terminal in the same team folder to continue.'

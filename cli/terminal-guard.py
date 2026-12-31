@@ -185,12 +185,15 @@ def publish(control, **state):
 
 def watch(job, port, owner, pi, control, until, held):
     event, key, value = D(), U(), H()
-    started = False
+    reported = None
     while True:
         observe(job, held)
-        if not started and (control / "ready").is_file() and alive(pi.process):
-            started = True
-            publish(control, running=True)
+        if (reported is not None or (control / "ready").is_file()) and alive(pi.process):
+            # Only the presence of another job member crosses this boundary, never its argv.
+            programs = any(pid != pi.pid for pid, _, _ in held)
+            if programs != reported:
+                publish(control, running=True, programs=programs)
+                reported = programs
         if receive(port, byref(event), byref(key), byref(value), 30):
             if event.value in (10, 11):  # JOB_MEMORY_LIMIT or the single configured NOTIFICATION_LIMIT
                 return "memory", 137

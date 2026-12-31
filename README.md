@@ -252,6 +252,8 @@ An online DSH canvas member can host a terminal for signed team members. The own
 
 Run `a2a-net terminal start --team ZONE/canvas/NAME --folder .`, then `read`, `type`, `take`, `stop` or `ledger` with its address. `a2a-net terminal mcp` exposes the same six actions over stdio. Only `read` and `ledger` are read-only. The host calls DSH tools directly, keeping other members' actions out of the host conversation. Never enter secrets. The shell runs as the host OS user without isolation. Name trusted writers individually.
 
+A trusted teammate can take over after 10 minutes without a signed action by the current writer on that terminal (host setting `handIdleMs`, default `600000`). Reading output keeps the writer active. Check the last screen before taking over. Running jobs continue.
+
 See [host setup, handoff and limitations](docs/design/shared-terminal.md). The single-host version uses a local team directory, Git Bash on Windows and Bash on Linux or macOS.
 
 ## Canvas teams (arbitrary grouping, v0.5.25)

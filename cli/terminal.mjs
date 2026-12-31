@@ -13,14 +13,14 @@ const definitions = [
   ['start', 'Open shared Bash in a team folder. Anyone with the keyboard runs as the host user. No sandbox.', {
     team: string('Full canvas team name'), folder: string('Folder under the team root on the host'), text, next,
   }, ['team', 'folder']],
-  ['read', 'Read a bounded page, current hand, epoch, next sequence and exit status.', {
+  ['read', 'Read a page and the last process sample before taking over. A signed read by the current hand keeps it active.', {
     address, offset: { type: 'integer', minimum: 0, maximum: 1_000_000 }, count: { ...positive, maximum: 200 },
   }, ['address']],
   ['type', 'Type as the current hand, or interrupt the foreground command. Use text or interrupt, never both.', {
     address, epoch, seq: { ...positive, description: 'Use nextSeq from read. Retry with the same epoch and sequence.' },
     text, submit: { type: 'boolean', default: true }, interrupt: { type: 'boolean', const: true }, next,
   }, ['address', 'epoch', 'seq']],
-  ['take', 'Take the keyboard. The previous hand becomes a reader and your sequence starts at 1.', { address, epoch }, ['address', 'epoch']],
+  ['take', 'Take the keyboard after nomination, departure or inactivity (default 10 minutes). Check the returned screen before typing. Jobs continue.', { address, epoch }, ['address', 'epoch']],
   ['stop', 'Close the shared terminal and terminate its process tree.', { address }, ['address']],
   ['ledger', 'Page through the team audit trail without input or output text.', {
     address, member: string('Full actor handle'), before: positive, limit: { ...positive, maximum: 100 },

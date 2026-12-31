@@ -159,7 +159,10 @@ export function dshOpen(host: DshHost): TerminalDeps['open'] {
           if (await session.send('\x03', false) === 'session_exit') throw Error()
         } else if (data(await invoke('terminal_signal', { sessionId, signal: 'SIGINT' })).delivered !== true) throw Error()
       },
-      async read(offset, count) { return screen(await invoke('terminal_read', { sessionId, offset, count })) },
+      async read(offset, count) {
+        const page = screen(await invoke('terminal_read', { sessionId, offset, count }))
+        return { ...page, programs: guard.programs }
+      },
       close,
     }
     return session

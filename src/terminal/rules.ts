@@ -19,7 +19,7 @@ export interface MachineTerminals { readonly on: boolean; readonly sandboxed: bo
  * @property opener - who started it.
  * @property hand - the one who types now.
  * @property next - whom the hand has named to go on.
- * @property handAway - whether the hand's session has ended or is out of reach: then its work may be taken up without it.
+ * @property handAway - the hand has left or has made no signed move on this terminal for the host's idle interval.
  * @property over - whether what ran in it has ended. Its last output can still be read.
  */
 export interface TerminalNow { readonly team: string; readonly opener: string; readonly hand: string; readonly next?: string; readonly handAway: boolean; readonly over: boolean }

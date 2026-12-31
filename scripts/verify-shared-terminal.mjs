@@ -1,12 +1,20 @@
 // After pnpm build: pnpm verify -- node scripts/verify-shared-terminal.mjs <DSH packages> [Git Bash exe] [Python exe]
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
+import { execFileSync, spawn } from 'node:child_process'
+import { createPrivateKey, randomUUID } from 'node:crypto'
+import { once } from 'node:events'
+import { createServer } from 'node:http'
+import { createInterface } from 'node:readline'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { signCard } from '../lib/card.js'
+import { CliDepositStore } from '../lib/cli-deposit.js'
+import { terminalHandler } from '../lib/faces/terminal.js'
+import { verifyOriginClaim } from '../lib/origin-claim.js'
 import { TerminalService } from '../lib/terminal/service.js'
 import { dshOpen } from '../lib/terminal/dsh.js'
 
@@ -24,7 +32,66 @@ const temp = mkdtempSync(join(parent, 'terminal-dsh-'))
 const disk = join(temp, 'team')
 mkdirSync(disk)
 process.env.DSH_HOME = join(temp, 'dsh')
-const team = 'fixture/canvas/work', a = 'alpha/1111111111111111', b = 'beta/2222222222222222'
+const team = 'fixture/canvas/work', b = 'beta/2222222222222222'
+const cli = fileURLToPath(new URL('../cli/a2a.mjs', import.meta.url))
+
+// Use a disposable, signed stdio client. Killing this one child must not revoke its deposit.
+function writer() {
+  const env = { ...process.env, A2A_CLI_HOME: join(temp, 'writer'), A2A_KEY: 'test',
+    A2A_CLAIM_AUDIENCE: '', A2A_POCKET_TOKEN: '', A2A_TOKEN: '', A2A_HOME: 'http://127.0.0.1:1' }
+  execFileSync(process.execPath, [cli, 'init', 'alpha', '--harness', 'claude-code'], { env, windowsHide: true })
+  const { handle, name, privateKeyPem } = JSON.parse(readFileSync(join(env.A2A_CLI_HOME, 'cli.json'), 'utf8'))
+  const card = signCard({ name, team: handle, session: name, capabilities: { route: true, async: true },
+    expiresAt: Date.now() + 3_600_000 }, createPrivateKey(privateKeyPem))
+  const deposits = new CliDepositStore(join(temp, 'deposits.json'))
+  assert(deposits.deposit(JSON.stringify(card)).ok)
+  return { handle, name, card, env, deposits }
+}
+
+async function untilCrash(identity, service, exercise) {
+  const { handle, name, card, env } = identity
+  let base, callerUrl
+  const server = createServer(terminalHandler({
+    key: req => req.headers['x-api-key'] === 'test', deposited: url => url === callerUrl,
+    verifyOriginClaim: (req, { rawBody }) => verifyOriginClaim(req, {
+      cliDeposit: url => url === callerUrl ? { handle, name, card } : undefined,
+      rawBody, cardCache: new Map(), now: Date.now(), unboundOpen: false, audiences: [base],
+      freshCard: true, loopbackArrival: false, onUnbound() {}, fetch: async () => assert.fail('external fetch'),
+    }),
+  }, service))
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  base = 'http://127.0.0.1:' + server.address().port
+  callerUrl = base + '/a2a/cli/' + encodeURIComponent(handle)
+  const child = spawn(process.execPath, [cli, 'terminal', 'mcp'], {
+    env: { ...env, A2A_HOME: base }, windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'],
+  })
+  const done = once(child, 'exit')
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
+  let id = 0
+  const rpc = async (method, params) => {
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params }) + '\n')
+    const reply = JSON.parse((await lines.next()).value)
+    assert.equal(reply.id, id)
+    return reply.result
+  }
+  try {
+    await rpc('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'fixture', version: '1' } })
+    child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+    await exercise(async (name, args) => {
+      const result = (await rpc('tools/call', { name, arguments: args })).structuredContent
+      assert(result.ok, result.code)
+      return result
+    })
+    assert(child.kill('SIGKILL'))
+  } finally {
+    if (!child.killed) child.kill()
+    await done
+    server.closeAllConnections()
+    await new Promise(resolve => server.close(resolve))
+  }
+  assert(identity.deposits.get(handle))
+}
 
 // Independent host-side check, scoped to this run's unique directory. No command lines or signals.
 function detached() {
@@ -49,10 +116,14 @@ async function until(ready, what) {
 
 async function exercise(ctx, agent, resumeStream) {
   let replaced = false, checkedDetached = false
+  const identity = writer(), a = identity.handle
+  let elapsed = 0
   const binding = { agent: agent.id, root: disk, gitBash, python, backend: resolveHost('dsh-terminal-bash'), lifetimeMs: 45_000, memoryMiB: 256 }
   const service = new TerminalService({
     ledger: join(temp, 'ledger.sqlite'), policy: () => ({ on: true, sandboxed: false, trusted: new Set([a, b]), binding }),
-    admits: (t, actor) => t === team && [a, b].includes(actor.handle), present: () => true,
+    idleClock: () => elapsed,
+    admits: (t, actor) => t === team && [a, b].includes(actor.handle),
+    present: (t, handle) => t === team && (handle === b || !!identity.deposits.get(handle)),
     open: dshOpen({
       context: ctx, directory: join(temp, 'jobs'),
       tools: () => ({
@@ -72,25 +143,59 @@ async function exercise(ctx, agent, resumeStream) {
     return result
   }
   try {
-    const { address } = await call(a, 'start', { team, folder: '.', next: b })
+    const { address } = await call(a, 'start', { team, folder: '.' })
     // Model a registry reload that reuses the old ID for an ordinary terminal. Never read it.
     replaced = true
     const stale = await service.request({ handle: b, publicKey: 'fixture' }, { act: 'read', address, requestId: randomUUID() })
     replaced = false
     assert(!stale.ok && stale.code === 'unavailable' && !stale.screen)
     const first = { address, epoch: 1, seq: 1, text: '[[ "$HISTFILE" == /dev/null ]] || exit 29; export A2A_TEST_PRIVATE=kept; echo A-$$ > seen' }
-    await call(a, 'type', first)
-    await call(a, 'type', first)
-    // A send receipt or inferred idle is not proof of output. Observe the effects, never resend to poll.
     const seen = () => existsSync(join(disk, 'seen')) ? readFileSync(join(disk, 'seen'), 'utf8').trim() : ''
-    await until(() => /^A-\d+$/.test(seen()), 'the first input')
-    await call(b, 'take', { address, epoch: 1 })
+    const tryTake = () => service.request({ handle: b, publicKey: 'fixture' }, { act: 'take', address, epoch: 1, requestId: randomUUID() })
+    await untilCrash(identity, service, async signed => {
+      await signed('type', first)
+      await signed('type', first)
+      await until(() => /^A-\d+$/.test(seen()), 'the first input')
+      // A quiet foreground job with an explicit release file. No signal or PTY input is needed to let it finish.
+      await signed('type', { address, epoch: 1, seq: 2, text:
+        'echo watching-$$; for ((i=0; i<80; ++i)); do [[ -e release ]] && break; sleep 0.25; done; [[ -e release ]] && echo done-$$ > finished' })
+      await until(async () => (await signed('read', { address })).screen.programs === 'observed', 'a running child')
+      elapsed = 599_000
+      await signed('read', { address })
+      elapsed = 601_000
+      assert.equal((await tryTake()).code, 'not-your-turn')
+      await signed('read', { address })
+    })
+    elapsed += 599_000
+    assert.equal((await tryTake()).code, 'not-your-turn')
+    const before = await call(b, 'read', { address })
+    assert.equal(before.screen.programs, 'observed')
+    elapsed += 1000
+    const taken = await call(b, 'take', { address, epoch: 1 })
+    assert.equal(taken.screen.programs, 'observed')
+    assert(taken.screen.text.includes('watching-' + seen().slice(2)))
+    assert.equal(taken.epoch, 2)
+    const old = await service.request({ handle: a, publicKey: 'fixture' }, {
+      act: 'type', address, epoch: 1, seq: 3, text: 'exit 57', requestId: randomUUID(),
+    })
+    assert.equal(old.code, 'not-your-turn')
+    assert.equal(old.hand, b)
+    assert.equal(old.takenAt, taken.takenAt)
+    assert(!existsSync(join(disk, 'finished')))
+    writeFileSync(join(disk, 'release'), '')
+    await until(() => existsSync(join(disk, 'finished')) &&
+      readFileSync(join(disk, 'finished'), 'utf8').trim() === 'done-' + seen().slice(2), 'foreground job to finish normally')
     await call(b, 'type', { address, epoch: 2, seq: 1, text: 'echo B-$$-$A2A_TEST_PRIVATE >> seen' })
     await until(() => seen().endsWith('-kept'), 'the second input')
     const rows = seen().split(/\r?\n/)
     assert.equal(rows.length, 2)
     assert.equal(rows[1], 'B-' + rows[0].slice(2) + '-kept')
-    await until(async () => (await call(b, 'read', { address })).screen.text.includes('A2A_TEST_PRIVATE'), 'the screen')
+    console.log('Signed MCP writer killed, deposit intact. Watching beyond 10 min blocked takeover. Idle 599s denied, 600s taken. Same Bash, job finished normally.')
+    await until(async () => {
+      const { screen } = await call(b, 'read', { address })
+      return screen.text.includes('A2A_TEST_PRIVATE') && screen.programs === 'none-observed'
+    }, 'a screen without a child after job completion')
+    console.log('Screen before and during takeover: observed. After normal completion: none-observed.')
     // Interrupt a foreground command only. The same shell and exported value must remain.
     await call(b, 'type', { address, epoch: 2, seq: 2, text: 'echo ready > active; sleep 25 && echo late > completed' })
     await until(() => existsSync(join(disk, 'active')), 'foreground start')
@@ -120,7 +225,19 @@ async function exercise(ctx, agent, resumeStream) {
       assert.deepEqual(detached(), [])
       console.log('Linux PID namespace: nohup and double fork + setsid observed before stop, zero survivors.')
     }
-    const { entries } = await call(a, 'ledger', { address })
+    const entries = []
+    let beforeId
+    do {
+      const page = await call(a, 'ledger', { address, before: beforeId })
+      entries.push(...page.entries)
+      beforeId = page.before
+    } while (beforeId !== undefined)
+    const handoffs = entries.filter(e => e.outcome === 'taken')
+    assert.equal(handoffs.length, 1)
+    assert.equal(handoffs[0].at, old.takenAt)
+    assert.equal(handoffs[0].fromHand, a)
+    assert.equal(handoffs[0].toHand, b)
+    console.log('Returning writer refused: not-your-turn. New hand and timestamp match the single transfer in the ledger.')
     assert.equal(entries.filter(e => e.act === 'type' && e.seq === 1).length, 2)
     assert(!readFileSync(join(temp, 'ledger.sqlite')).includes('A2A_TEST_PRIVATE'))
   } finally { await service.dispose() }

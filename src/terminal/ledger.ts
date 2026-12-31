@@ -49,11 +49,11 @@ export class TerminalLedger {
   }
 
   /** Reserve before dispatch. A crash cannot make an uncertain write look safe to replay. */
-  begin(requestId: string, e: Entry): number {
+  begin(requestId: string, e: Entry, at = Date.now()): number {
     return Number(this.db.prepare(`INSERT INTO operations
       (at, address, actor, requestId, act, epoch, seq, bytes, fromHand, toHand)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(Date.now(), e.address, e.actor, requestId, e.act, e.epoch, e.seq ?? null, e.bytes ?? null,
+      .run(at, e.address, e.actor, requestId, e.act, e.epoch, e.seq ?? null, e.bytes ?? null,
         e.fromHand ?? null, e.toHand ?? null).lastInsertRowid)
   }
 

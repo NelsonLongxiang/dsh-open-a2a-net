@@ -22,7 +22,7 @@ const cli = join(process.cwd(), 'cli', 'a2a.mjs')
 const team = 'dsh/canvas/shared'
 const run = promisify(execFile)
 
-async function host() {
+async function host(idleClock?: () => number) {
   const root = mkdtempSync(join(tmpdir(), 'terminal-http-'))
   const members = new CanvasStore(join(root, 'teams.json'))
   const deposits = new CliDepositStore(join(root, 'deposits.json'))
@@ -32,7 +32,7 @@ async function host() {
   const send = vi.fn(async (_text: string) => 'stdin_read')
   const service = new TerminalService({
     ...terminalRoster({ members, deposits, canvas: t => t === team ? 'shared' : undefined }),
-    ledger: join(root, 'ledger.sqlite'), policy: t => localPolicy(config, t),
+    ledger: join(root, 'ledger.sqlite'), idleClock, policy: t => localPolicy(config, t),
     open: async () => ({
       send, online: () => true, interrupt: async () => {},
       read: async () => ({ text: 'output-only', totalLines: 1, lineBegin: 0, lineEnd: 1, truncated: false }),
@@ -129,6 +129,47 @@ it('a permissive intermediary cannot vouch for an outsider, change the payload o
     await new Promise<void>(resolve => relay.close(() => resolve()))
     await h.close()
   }
+})
+
+it('only the signed writer keeps its hand active, and a returning writer gets the same handoff time as the ledger', async () => {
+  let elapsed = 0
+  const h = await host(() => elapsed)
+  try {
+    const client = (name: string, handle: string) => {
+      const pem = generateKeyPairSync('ed25519').privateKey.export({ format: 'pem', type: 'pkcs8' }).toString()
+      const who = h.add(name, handle, pem)
+      return async (action: object, status = 200, tamper = false) => {
+        const url = h.base + '/a2a/terminal', body = JSON.stringify({ requestId: randomUUID(), ...action })
+        const signed = signOriginClaim({ url, method: 'POST', body }, who)
+        const res = await fetch(url, { method: 'POST', headers: { 'X-API-Key': 'test', ...signed }, body: tamper ? body + ' ' : body })
+        expect(res.status).toBe(status)
+        return res.json()
+      }
+    }
+    const a = 'alpha/1111111111111111', b = 'beta/2222222222222222'
+    const writer = client('alpha', a), reader = client('beta', b)
+    h.allow(a, b)
+    const { address } = await writer({ act: 'start', team, folder: '.' })
+    const read = { act: 'read', address }, take = { act: 'take', address, epoch: 1 }
+    elapsed = 599_000
+    await writer(read)
+    elapsed = 600_000
+    expect(await reader(take, 409)).toMatchObject({ code: 'not-your-turn' })
+    elapsed = 1_198_000
+    await writer(read, 403, true)
+    await reader(read)
+    expect(await reader(take, 409)).toMatchObject({ code: 'not-your-turn' })
+    elapsed = 1_199_000
+    expect(h.deposits.get(a)).toBeDefined()
+    const taken = await reader(take)
+    expect(taken).toMatchObject({ hand: b, epoch: 2, screen: { text: 'output-only' }, takenAt: expect.any(Number) })
+    const old = await writer({ act: 'type', address, epoch: 1, seq: 1, text: 'never' }, 409)
+    expect(old).toMatchObject({ code: 'not-your-turn', hand: b, takenAt: taken.takenAt })
+    const audit = await writer({ act: 'ledger', address, member: b })
+    expect(audit.entries[0]).toMatchObject({ act: 'take', outcome: 'taken', fromHand: a, toHand: b, at: old.takenAt })
+    expect(JSON.stringify(audit)).not.toContain('output-only')
+    expect(h.send).not.toHaveBeenCalled()
+  } finally { await h.close() }
 })
 
 it('the CLI and stdio MCP hand off one address and sequence, then read the audit only when asked', async () => {

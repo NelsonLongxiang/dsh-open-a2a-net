@@ -14,6 +14,8 @@ export class Guard {
   private readonly control?: string
   private readonly until: number
   private family?: ProcessFamily
+  private startup?: Set<number>
+  private observed?: boolean
 
   constructor(private readonly binding: Binding, directory: string, folder: string) {
     this.until = Date.now() + binding.lifetimeMs
@@ -45,7 +47,10 @@ export class Guard {
     const path = join(this.control!, 'state')
     if (!existsSync(path)) return
     const value = JSON.parse(readFileSync(path, 'utf8'))
-    if (value.running === true) return 'running'
+    if (value.running === true) {
+      this.observed = typeof value.programs === 'boolean' ? value.programs : undefined
+      return 'running'
+    }
     if (value.running === false && ['memory', 'deadline', 'host-gone', 'shell-exit', 'closed', 'cleanup-unconfirmed'].includes(value.reason)
       && Number.isSafeInteger(value.exitCode)) {
       const leftovers = Array.isArray(value.leftovers) ? value.leftovers.slice(0, 64)
@@ -61,7 +66,8 @@ export class Guard {
     if (!this.control) {
       if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid < 2) throw Error()
       this.family = new ProcessFamily(pid)
-      this.family.observe(await processSnapshot())
+      // Capture Bash and its launch helpers before the first input. A quiet PTY can still have a job.
+      this.startup = new Set(this.family.observe(await processSnapshot()).alive.map(p => p.pid))
       return
     }
     const until = Date.now() + 4000
@@ -80,9 +86,17 @@ export class Guard {
       if (!state) throw Error()
       if (state !== 'running') return state
     } else {
-      if (this.family!.observe(await processSnapshot()).bytes > this.binding.memoryMiB * 1024 * 1024) return { reason: 'memory' }
+      const { bytes, alive } = this.family!.observe(await processSnapshot())
+      this.observed = alive.some(p => !this.startup!.has(p.pid))
+      if (bytes > this.binding.memoryMiB * 1024 * 1024) return { reason: 'memory' }
     }
     if (Date.now() > this.until + (this.control ? 1000 : 0)) return { reason: 'deadline', exitCode: 124 }
+  }
+
+  /** Last process sample, including background jobs. A missing child cannot prove a shell builtin has finished. */
+  get programs(): 'observed' | 'none-observed' | 'unknown' {
+    if (this.observed === undefined) return 'unknown'
+    return this.observed ? 'observed' : 'none-observed'
   }
 
   /** Request cleanup by the supervisor before asking DSH to release ConPTY. No PID-based kill. */

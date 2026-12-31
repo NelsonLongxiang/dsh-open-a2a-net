@@ -16,6 +16,7 @@ const running: TerminalService[] = []
 afterEach(async () => { for (const s of running.splice(0)) await s.dispose() })
 
 function setup() {
+  let elapsed = 0
   const dir = mkdtempSync(join(tmpdir(), 'shared-terminal-'))
   const config = join(dir, 'shared-terminals.json')
   const root = join(dir, 'disk')
@@ -23,8 +24,8 @@ function setup() {
   const ledger = join(dir, 'audit.sqlite')
   const roster = new Set([A, B, C])
   const online = new Set(roster)
-  const save = (on = true, trusted = [A, B]) => writeFileSync(config, JSON.stringify({
-    on, teams: { [team]: { agent: 'dsh-1', root, trusted } },
+  const save = (on = true, trusted = [A, B], handIdleMs?: unknown) => writeFileSync(config, JSON.stringify({
+    on, handIdleMs, teams: { [team]: { agent: 'dsh-1', root, trusted } },
   }))
   const screen = { text: 'private_output_1788', totalLines: 1, lineBegin: 0, lineEnd: 1, truncated: false }
   const bash = {
@@ -38,7 +39,7 @@ function setup() {
   const open = vi.fn<TerminalDeps['open']>(async (_team, _binding, _folder, ended) => { exited = ended; return bash })
   const make = () => {
     const service = new TerminalService({
-      ledger, policy: t => localPolicy(config, t),
+      ledger, idleClock: () => elapsed, policy: t => localPolicy(config, t),
       admits: (t, who) => team === t && who.publicKey === who.handle && roster.has(who.handle) && online.has(who.handle),
       present: (t, handle) => team === t && roster.has(handle) && online.has(handle), open,
     })
@@ -60,6 +61,7 @@ function setup() {
     return opened
   }
   return { roster, online, save, start, call, ledger, config, root, screen, bash, open, dir,
+    advance: (ms: number) => { elapsed += ms },
     address: () => address, exit: (end: End) => exited(end),
     restart: async () => { await service.dispose(); running.splice(running.indexOf(service), 1); service = make() },
   }
@@ -150,6 +152,114 @@ describe('host admission and idempotency', () => {
     gate.resolve(f.screen)
     for (const answer of await Promise.all([first, pending])) expect(answer).toMatchObject({ code: 'not-found' })
     expect(f.bash.send).not.toHaveBeenCalled()
+  })
+})
+
+describe('idle keyboard handoff', () => {
+  it('allows a trusted hand at exactly ten minutes with the old deposit intact, once and without input', async () => {
+    const f = setup()
+    await f.start()
+    await f.call(A, 'type', { epoch: 1, seq: 1, text: 'long job' })
+    f.advance(599_000)
+    expect(await f.call(B, 'take', { epoch: 1 })).toMatchObject({ code: 'not-your-turn' })
+    expect(f.bash.read).not.toHaveBeenCalled()
+    expect(await f.call(C, 'read')).toMatchObject({ hand: A, screen: f.screen })
+    f.advance(999)
+    expect(await f.call(B, 'take', { epoch: 1 })).toMatchObject({ code: 'not-your-turn' })
+    f.advance(1)
+    expect(f.online.has(A)).toBe(true)
+    expect(await f.call(X, 'take', { epoch: 1 })).toMatchObject({ code: 'not-found' })
+    expect(await f.call(C, 'take', { epoch: 1 })).toMatchObject({ code: 'not-trusted' })
+    const requestId = randomUUID()
+    const result = await f.call(B, 'take', { epoch: 1, requestId })
+    expect(result).toMatchObject({ ok: true, hand: B, epoch: 2, nextSeq: 1, screen: f.screen, running: true, takenAt: expect.any(Number) })
+    const { takenAt } = result as { takenAt: number }
+    expect(f.bash.read).toHaveBeenLastCalledWith(0, 40)
+    expect(await f.call(B, 'take', { epoch: 1, requestId })).toMatchObject({ hand: B, epoch: 2, takenAt })
+    const returned = await f.call(A, 'type', { epoch: 1, seq: 2, text: 'must not arrive' })
+    expect(returned).toMatchObject({ code: 'not-your-turn', hand: B, takenAt })
+    expect(returned.next).toContain(B)
+    expect(returned.next).toContain(new Date(takenAt).toISOString())
+    expect(f.bash.send).toHaveBeenCalledTimes(1)
+    expect(f.bash.interrupt).not.toHaveBeenCalled()
+    expect(f.bash.close).not.toHaveBeenCalled()
+    expect(f.open).toHaveBeenCalledTimes(1)
+    await f.restart()
+    const { entries } = await f.call(A, 'ledger') as { entries: { outcome: string }[] }
+    expect(entries.filter(e => e.outcome === 'taken')).toMatchObject([
+      { act: 'take', actor: B, fromHand: A, toHand: B, at: takenAt, epoch: 2 },
+    ])
+    expect(readFileSync(f.ledger).includes(f.screen.text)).toBe(false)
+  })
+
+  it('renews only this hand on this terminal while it watches a long command', async () => {
+    const f = setup()
+    await f.start()
+    const idle = f.address()
+    await f.start()
+    for (let i = 0; i < 3; i++) {
+      f.advance(590_000)
+      expect(await f.call(A, 'read')).toMatchObject({ hand: A, running: true })
+      f.advance(10_000)
+      expect(await f.call(B, 'take', { epoch: 1 })).toMatchObject({ code: 'not-your-turn' })
+    }
+    expect(await f.call(B, 'take', { address: idle, epoch: 1 })).toMatchObject({ hand: B })
+    f.advance(590_000)
+    expect(await f.call(B, 'take', { epoch: 1 })).toMatchObject({ hand: B })
+  })
+
+  it('renews on input and explicit audit, ignores stale input, replayed reads and other members', async () => {
+    const f = setup()
+    await f.start()
+    const requestId = randomUUID()
+    await f.call(A, 'read', { requestId })
+    f.advance(590_000)
+    await f.call(A, 'type', { epoch: 1, seq: 1, text: 'work' })
+    f.advance(10_000)
+    expect(await f.call(B, 'take', { epoch: 1 })).toMatchObject({ code: 'not-your-turn' })
+    f.advance(580_000)
+    await f.call(A, 'ledger')
+    f.advance(10_000)
+    expect(await f.call(B, 'take', { epoch: 1 })).toMatchObject({ code: 'not-your-turn' })
+    f.advance(589_999)
+    expect(await f.call(A, 'type', { epoch: 2, seq: 2, text: 'stale' })).toMatchObject({ code: 'stale-hand' })
+    await f.call(A, 'read', { requestId })
+    await f.call(B, 'ledger')
+    f.advance(1)
+    expect(await f.call(B, 'take', { epoch: 1 })).toMatchObject({ hand: B })
+  })
+
+  it('honours live host settings and serializes two simultaneous takers, starting a fresh interval', async () => {
+    const f = setup()
+    await f.start()
+    f.advance(30_000)
+    for (const invalid of [0, -1, 1.5, '30000', null]) {
+      f.save(true, [A, B], invalid)
+      expect(await f.call(B, 'take', { epoch: 1 })).toMatchObject({ code: 'off' })
+    }
+    f.save(true, [A, B, C], 30_000)
+    const [first, second] = await Promise.all([f.call(B, 'take', { epoch: 1 }), f.call(C, 'take', { epoch: 1 })])
+    expect(first).toMatchObject({ hand: B, epoch: 2 })
+    expect(second).toMatchObject({ code: 'not-your-turn' })
+    f.advance(29_999)
+    expect(await f.call(C, 'take', { epoch: 2 })).toMatchObject({ code: 'not-your-turn' })
+    f.advance(1)
+    expect(await f.call(C, 'take', { epoch: 2 })).toMatchObject({ hand: C, epoch: 3 })
+  })
+
+  it('keeps the original hand if the screen cannot be read or trust is withdrawn during preview', async () => {
+    const f = setup()
+    await f.start()
+    f.advance(600_000)
+    f.bash.read.mockRejectedValueOnce(Error('no screen'))
+    expect(await f.call(B, 'take', { epoch: 1 })).toMatchObject({ code: 'unavailable' })
+    f.bash.read.mockImplementationOnce(async () => { f.save(true, [A]); return f.screen })
+    const result = await f.call(B, 'take', { epoch: 1 })
+    expect(result).toMatchObject({ code: 'not-trusted' })
+    expect(result).not.toHaveProperty('screen')
+    expect(await f.call(A, 'read')).toMatchObject({ epoch: 1, hand: A })
+    expect(f.bash.interrupt).not.toHaveBeenCalled()
+    expect(f.bash.close).not.toHaveBeenCalled()
   })
 })
 

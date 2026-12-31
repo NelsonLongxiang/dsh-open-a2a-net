@@ -17,7 +17,9 @@ export interface Binding {
 export interface Policy extends MachineTerminals {
   owner?: string
   binding?: Binding
+  handIdleMs?: number
 }
+export const DEFAULT_HAND_IDLE_MS = 10 * 60_000
 const closed: Policy = { on: false, sandboxed: false, trusted: new Set() }
 const bounded = (n: unknown, min: number, max: number) => typeof n === 'number' && Number.isSafeInteger(n) && n >= min && n <= max
 
@@ -28,15 +30,16 @@ export function localPolicy(path: string, team: string): Policy {
     if (!Object.hasOwn(raw.teams, team)) return closed
     const entry = raw.teams[team]
     const { agent, root, trusted, owner } = entry
-    const { backend, python, gitBash, memoryMiB = 512, lifetimeMs = 3_600_000 } = raw
+    const { backend, python, gitBash, memoryMiB = 512, lifetimeMs = 3_600_000, handIdleMs = DEFAULT_HAND_IDLE_MS } = raw
     if (typeof agent !== 'string' || !agent || typeof root !== 'string' || !isAbsolute(root)
       || !Array.isArray(trusted) || !trusted.every(v => typeof v === 'string' && CLI_HANDLE_RE.test(v))
       || (owner !== undefined && (typeof owner !== 'string' || !CLI_HANDLE_RE.test(owner)))
       || ![backend, python, gitBash].every(v => v === undefined || (typeof v === 'string' && isAbsolute(v)))
-      || !bounded(memoryMiB, 64, 65_536) || !bounded(lifetimeMs, 1_000, 86_400_000)) return closed
+      || !bounded(memoryMiB, 64, 65_536) || !bounded(lifetimeMs, 1_000, 86_400_000)
+      || !bounded(handIdleMs, 1, 86_400_000)) return closed
     return {
       on: raw.on === true && (entry.on === undefined || entry.on === true), sandboxed: false, trusted: new Set<string>(trusted), owner,
-      binding: { agent, root, backend, python, gitBash, memoryMiB, lifetimeMs },
+      handIdleMs, binding: { agent, root, backend, python, gitBash, memoryMiB, lifetimeMs },
     }
   } catch { return closed }
 }

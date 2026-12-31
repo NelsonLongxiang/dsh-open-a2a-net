@@ -26,7 +26,7 @@
 | `start` | 给哪个队、在哪台、哪个文件夹、跑什么；马上回地址，不等跑完 |
 | `read` | 从第几行往后看；还在跑，还是完了、退出码是多少 |
 | `type` | 往里打字，每次带轮次和编号 |
-| `take` | 接手：从现在起由我打字，原来那位只看 |
+| `take` | 先读取最后一屏，再交接键盘。原来的 Bash 和在跑的程序继续工作 |
 | `stop` | 停，连它起的子进程一起收 |
 
 - 地址：`a2a://<队>/terminal/<编号>`。发给谁，谁按自己的权限去看；地址不是口令。
@@ -49,6 +49,7 @@
   "gitBash": "C:/SharedGit/usr/bin/bash.exe",
   "python": "C:/Python312/python.exe",
   "lifetimeMs": 3600000,
+  "handIdleMs": 600000,
   "memoryMiB": 512,
   "teams": {
     "lab/canvas/report": {
@@ -68,7 +69,8 @@
 a2a-net terminal start --team lab/canvas/report --folder . --next codex/2222222222222222
 # 把返回的完整 address 作为下面的 ADDRESS。两家各用自己的 CLI 身份。
 a2a-net terminal type "$ADDRESS" --epoch 1 --seq 1 --text 'export STAGE=outline'
-a2a-net terminal read "$ADDRESS"
+# 接手方先看最后一屏、程序活动和键盘轮次，再决定要不要接。
+a2a-net terminal read "$ADDRESS" --count 40
 a2a-net terminal take "$ADDRESS" --epoch 1
 a2a-net terminal type "$ADDRESS" --epoch 2 --seq 1 --text 'echo "$STAGE"'
 a2a-net terminal stop "$ADDRESS"
@@ -77,7 +79,11 @@ a2a-net terminal ledger "$ADDRESS" --member codex/2222222222222222 --limit 10
 
 - 用 `a2a-net terminal mcp` 启动标准输入输出 MCP 服务。工具和命令同名。CLI 的 `--request-id` 对应 `requestId`，`--no-enter` 对应 `submit: false`，`--interrupt` 对应 `interrupt: true`。可用 `--stdin` 送 UTF-8 文本，不让正文出现在命令行参数中。MCP 调用端仍按自己的策略审批写操作。
 - `start` 返回地址。可带 `text` 作为初始输入，后续在 `read` 看 `initial` 与 `wait`。输入用 `epoch` 区分轮次，用 `seq` 区分本轮按键。重试保留同一 UUID v4 和编号；断线后先读状态。拒绝缺号、旧轮次与同号不同键。最近 512 个按键的回执在内存，较早的重发也不会二次输入。`uncertain` 表示可能已送达，先看结果和账本。
-- 开启或打字时用 `next` 指定接手者。未点名时，只有前一位已离队、登记失效或撤销后，其他可信成员才能接手。客户端关窗不一定立即注销登记。开终端的成员和主人可主动收回键盘。
+- 开启或打字时用 `next` 指定接手者。指定的人、开终端的人和主人仍可按权限立即接手。前一位离队、登记失效或撤销时，团队内获准写入的成员也能立即接手。
+- 窗口突然关闭可能保留登记。宿主的 `handIdleMs` 默认 600000 毫秒（10 分钟），可设为 1 到 86400000 的整数，按现行配置判断。当前持键人在这个终端上满 10 分钟没有新的有效签名操作，其他可信成员即可主动 `take`。到时不会自动交接、注销身份或停止程序。接手后重新计时，终端本身的 `lifetimeMs` 仍然有效。
+- 开始、接手、看输出、打字（含中断）和主动查账都表明当前持键人仍在操作。长命令等待期间，持键人每隔几分钟用 `read` 查看一次即可。旁观者的读取、其他终端的操作、命令自己输出、宿主巡检和重复投递同一编号的按键不会续期。
+- 接手前请用 `read` 核对最后一屏。宿主在实际换手前也会先读 40 行并复核权限，读不到就不交接。成功的 `take` 回执带上该屏，以及新一轮的 `hand`、`epoch` 和 `takenAt`（Unix 毫秒）。开着的程序不会收到探测按键或中断。前一位再打字会收到 `not-your-turn`，其中 `hand` 和 `takenAt` 对应账本中成功接手的 `toHand` 和 `at`，`next` 也写明了接手者和 UTC 时间。
+- `screen.programs` 是最近一次进程采样。除 Bash 和启动它的程序外，`observed` 表示看到其他进程，包含后台任务，`none-observed` 表示当时未看到，`unknown` 表示无法判断。短命令、内建命令和两次采样间的变化可能无法识别，仍要核对屏幕和实际结果。账本不保存屏幕。
 - `read` 的 `offset` 从最近一行向前计数，`count` 最大 200。固定 160 × 40，Bash 历史文件指向 `/dev/null`，输出只保留最后 1000 行、至多 256 KiB，每次最多 32 KiB。输入回执确认的是按键投递。`inferred_idle` 只表示当时没有新输出，`timeout` 表示本轮等待到期。需要结果时继续 `read` 核对输出或查看目标文件，不要通过重发按键催结果。共享终端的 `running`、`exitCode` 指 Bash 的生命周期。结束原因包括 `closed`、`shell-exit`、`deadline`、`memory`、`host-gone` 和 `cleanup-unconfirmed`。终端结束后内存只留最近 8 个终端最后一屏，宿主重启后仍可查账。
 - `ledger` 用返回的 `before` 继续翻页，每页最多 100 行。在 `a2a/terminal-ledger.sqlite` 里只记结构化动作和结果。日志不保存输入、输出、初始路径或工具错误。异常中断留下的 `pending` 需要核对，不能据此重发。账本只在主动请求时返回，状态和结果通过原请求和后续查询取得，托管成员没有自动推送。
 - 宿主对 `POST /a2a/terminal` 强制核验本机 CLI 登记、v3 正文签名、当前生效的画布名单和已有的席位公钥。配置了 API key 时还必须带上它。不接收转发者代签、属主委托令牌或正文中自报的角色。地址中团队名按 URL 组件编码。
@@ -92,6 +98,7 @@ a2a-net terminal ledger "$ADDRESS" --member codex/2222222222222222 --limit 10
 
 - `pnpm typecheck`、`pnpm verify:docs`、`pnpm verify -- node node_modules/vitest/vitest.mjs run tests/unit/terminal- tests/wire/terminal.spec.ts tests/wire/route-admission-1450.spec.ts`。合入前在合成树跑完整 `pnpm verify`。
 - 有已构建的 DSH 时，先 `pnpm build`，再运行 `pnpm verify -- node scripts/verify-shared-terminal.mjs <DSH 的 packages 绝对路径> [Git Bash 绝对路径] [Python 绝对路径]`。后两项仅 Windows 需要。脚本只建一次性宿主，用受控模型比较空白组和操作组的事件及模型输入，不连接在用宿主。在装有 bubblewrap、script 和 Python 3 的 Linux 上，还会从宿主分别核对 `nohup` 和两次 fork 加 `setsid` 的进程在关停前后是否存在。
+- 脚本还会启动专用的 MCP 写入进程，在它查看长命令时尝试接手，再强制结束这个子进程，保留登记。只推进宿主的空闲计时，验证 599 秒拒绝、600 秒允许、同一个 Bash 中的任务自然完成，旧持键人的拒答与账本相符。
 
 ## 账本
 
@@ -109,7 +116,7 @@ a2a-net terminal ledger "$ADDRESS" --member codex/2222222222222222 --limit 10
 | 正在打字的那位 | 能 | 能 | 不用 | 能 |
 | 开它的那位 | 能 | 先接手 | 能 | 能 |
 | 被点名接手的 | 能 | 先接手 | 能 | 不能 |
-| 队里别的成员 | 能 | 先接手 | 打字的那位不在了才能 | 不能 |
+| 队里别的成员 | 能 | 先接手 | 打字的那位不在了或已达到空闲时限才能 | 不能 |
 | 机器的主人本人 | 能 | 先接手 | 能 | 能 |
 | 不在队里的 | 不能 | 不能 | 不能 | 不能 |
 
