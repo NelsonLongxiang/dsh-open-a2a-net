@@ -8,7 +8,7 @@ import { DiskError, invalid, leaf, missing } from './address.ts'
 
 const privateName = /^(?:\.env(?:\..*)?|\.ssh|\.gnupg|\.npmrc|\.pypirc|\.netrc|id_(?:rsa|dsa|ed25519|ecdsa)(?:_sk)?|.+\.(?:pem|p12|pfx|key|ppk|jks|keystore)|credentials(?:\.json)?)$/i
 const dependency = /^(?:node_modules|\.venv|__pycache__)$/i
-const privateKey = /-----BEGIN (?:[A-Z0-9-]{1,24} ){0,3}PRIVATE KEY-----|PuTTY-User-Key-File-/i
+const privateKey = /-----BEGIN (?:[A-Z0-9-]{1,24} ){0,3}PRIVATE KEY(?: BLOCK)?-----|PuTTY-User-Key-File-/i
 const directory = 'dir'
 export type Contents = Map<string, string>
 
@@ -72,8 +72,8 @@ export function differences(a: Contents, b: Contents): string[] {
   return [...new Set([...a.keys(), ...b.keys()])].filter(name => a.get(name) !== b.get(name)).sort()
 }
 
-// 'target' is a new, unpublished staging branch. A failed copy or a simultaneous
-// edit cannot advance a head: the whole result is checked before its only commit.
+// Compare the unpublished branch with both source scans. This detects observed
+// changes during staging, but writers must still stop for a consistent snapshot.
 export async function stage(source: string, target: string): Promise<void> {
   const desired = await scan(source)
   const existing = await scan(target)
@@ -93,8 +93,10 @@ export async function stage(source: string, target: string): Promise<void> {
       await pipeline(createReadStream(join(source, path)), createWriteStream(file, { flags: 'wx' }))
     }
   }
-  const paths = differences(desired, await scan(target))
-  if (paths.length) throw new DiskError('dirty', { paths })
+  const staged = await scan(target)
+  const changed = new Set(differences(desired, staged))
+  for (const path of differences(staged, await scan(source))) changed.add(path)
+  if (changed.size) throw new DiskError('dirty', { paths: [...changed].sort() })
 }
 
 async function walk(root: string, path: string, creating: boolean): Promise<void> {

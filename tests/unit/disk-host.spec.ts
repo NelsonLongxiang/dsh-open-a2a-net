@@ -97,6 +97,25 @@ describe('one saved successor, even in different processes', () => {
     expect(await store.list()).toEqual([])
   })
 
+  it('orders pending saves across restarts, including an older record without a sequence', async () => {
+    const dir = home(), store = new History(dir)
+    await store.initialize()
+    const legacy = proposal(1, null), newer = proposal(1, null), laterSlot = proposal(2, first)
+    await writeFile(join(dir, 'pending', legacy.attempt + '.json'), JSON.stringify(legacy))
+    await store.begin(laterSlot)
+    await new History(dir).begin(newer)
+    expect(await new History(dir).pending()).toEqual([newer, legacy, laterSlot])
+  })
+
+  it('does not use an unrelated malformed row to rank a save or hide it during recovery', async () => {
+    const dir = home(), store = new History(dir)
+    await store.initialize()
+    const unrelated = { ...proposal(1, null), member: 'bob', branch: 'wrong' }
+    await writeFile(join(dir, 'pending', unrelated.attempt + '.json'), JSON.stringify(unrelated))
+    await store.begin(proposal(1, null))
+    await expect(store.pending()).rejects.toMatchObject({ code: 'unresolved' })
+  })
+
   it('never goes back to an old head when a predecessor went missing', async () => {
     const dir = home(), store = new History(dir)
     await store.initialize()

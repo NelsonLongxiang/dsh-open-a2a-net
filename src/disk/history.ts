@@ -135,20 +135,42 @@ export class History {
   }
 
   async begin(record: Intent): Promise<void> {
-    await create(join(this.#pending, record.attempt + '.json'), record)
+    // A second save can have the same predecessor and slot as an earlier one
+    // whose reply was lost. Record the observed order across process restarts.
+    let sequence = 1
+    for (const prior of await this.#records(record)) sequence = Math.max(sequence, prior.sequence + 1)
+    if (!Number.isSafeInteger(sequence)) throw new DiskError('unresolved')
+    await create(join(this.#pending, record.attempt + '.json'), { ...record, sequence })
   }
 
-  async pending(): Promise<Intent[]> {
-    const pending: Intent[] = []
+  async #records(contender?: Intent) {
+    const pending: { intent: Intent; sequence: number }[] = []
     for (const file of await readdir(this.#pending)) {
       if (file.endsWith('.part')) continue
-      const intent: Intent = JSON.parse(await readFile(join(this.#pending, file), 'utf8'))
+      let record: Intent & { sequence?: number }
+      try { record = JSON.parse(await readFile(join(this.#pending, file), 'utf8')) } catch (err) {
+        // A new save ranks only identifiable contenders. A completed row may
+        // disappear after readdir. Recovery still checks every remaining row.
+        if (contender && (code(err) === 'ENOENT' || err instanceof SyntaxError)) continue
+        throw err
+      }
+      if (contender && (record?.member !== contender.member || record.piece !== contender.piece || record.order !== contender.order)) continue
+      const { sequence = 0, ...intent } = record
+      if (!Number.isSafeInteger(sequence) || sequence < 0) throw new DiskError('unresolved')
       if (!/^[a-f0-9]{32}\.json$/.test(file) || file !== intent.attempt + '.json'
         || intent.branch !== 'v-' + intent.attempt || !isCommit(intent.base) || !Number.isSafeInteger(intent.order)
         || intent.order < 1 || !/^host:[a-f0-9]{64}$/.test(intent.workspace)) throw new DiskError('unresolved')
-      pending.push(intent)
+      pending.push({ intent, sequence })
     }
     return pending
+  }
+
+  async pending(): Promise<Intent[]> {
+    // Recover predecessors first. In a contested slot, try the latest observed
+    // save first. Concurrent contenders still have to win the one atomic link.
+    const records = await this.#records()
+    records.sort((a, b) => a.intent.order - b.intent.order || b.sequence - a.sequence)
+    return records.map(row => row.intent)
   }
 
   async finish(record: Intent): Promise<void> {

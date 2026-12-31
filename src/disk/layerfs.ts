@@ -59,12 +59,16 @@ export class LayerFS {
     let raw: string
     try {
       const result = await execute(this.#exe, [...args, '--detail', '--json'], {
-        cwd: this.#home, windowsHide: true, env, encoding: 'utf8',
+        cwd: this.#home, windowsHide: true, env, encoding: 'utf8', timeout: 60_000,
       })
       raw = result.stdout
     } catch (e) {
+      // A timed-out process may have written a partial response. Never treat it
+      // as a definitive refusal or send the command again.
+      const failure = e as { killed?: boolean; signal?: string; code?: string; stderr: string }
+      if (failure.killed || failure.signal || failure.code === 'ETIMEDOUT') throw new DiskError('unresolved')
       let refusal: unknown
-      try { refusal = JSON.parse((e as { stderr: string }).stderr).error } catch { /* no reliable answer */ }
+      try { refusal = JSON.parse(failure.stderr).error } catch { /* no reliable answer */ }
       if (refusal === 'Busy') throw new DiskError('busy')
       if (refusal === 'NotFound') throw new DiskError('not-found')
       throw new DiskError(refusal === 'Unavailable' ? 'unavailable' : 'unresolved')

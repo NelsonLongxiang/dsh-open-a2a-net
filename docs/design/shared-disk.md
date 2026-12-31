@@ -21,35 +21,41 @@ Bob 从 Alice 的工作目录地址 `a2a://trial/alice/demo@<版本>` 调用 `op
 ## 保存和中断
 
 - 盘内固定目录为 `files`。本次 WinFsp 下，空盘根目录的属性存在，Node 的 `readdir` 却可能报 `ENOENT`。普通空子目录能返回空列表。显式建子目录保留了真缺失和空目录的区别。
-- [适配器](../../src/disk/layerfs.ts)只调用指定的 `layerfs.exe`，要求相邻同版 `layerfs-service.exe`。每队一套私有 Home 和 SQLite Store。先从 `main` 派生分支，`workspace mount --host` 使用回执中的盘符和工作区 ID。编辑加 `--writable`，同一进程同一 Home 的 CLI 命令串行，多个文件夹可同时编辑。
-- 每次打开都有独立的 `work-…` 分支。保存时另从已确认的起点派生 `v-…` 分支。[文件检查](../../src/disk/files.ts)遍历当前视图，按路径、类型和 SHA-256 比较，复制变化的普通文件，处理删除和空目录，再核对暂存区。直接编辑的挂载不会被整体提交或回写。该操作需要读全树，成本随目录和内容增长。请在停止写入后保存，跨文件一致性须由写入者保证。
+- [适配器](../../src/disk/layerfs.ts)只调用指定的 `layerfs.exe`，要求相邻同版 `layerfs-service.exe`。每队一套私有 Home 和 SQLite Store。先从 `main` 派生分支，`workspace mount --host` 使用回执中的盘符和工作区 ID。编辑加 `--writable`，同一进程同一 Home 的 CLI 命令串行，多个文件夹可同时编辑。单条命令启动后限时 60 秒，到时终止该 CLI 进程并释放排队位置。中断不代表底层操作已取消，结果按未确认处理，不自动重发。
+- 每次打开都有独立的 `work-…` 分支。保存时另从已确认的起点派生 `v-…` 分支。[文件检查](../../src/disk/files.ts)遍历当前视图，按路径、类型和 SHA-256 比较，复制变化的普通文件，处理删除和空目录。复制完成后，重新扫描暂存区，再读一次来源。暂存结果必须和前后两次来源扫描都相符，盘根也不能多出 `files` 之外的项目。发现差异会在 Commit 前报 `dirty`，列出相对路径，保留原稿和上一版。来源因此多读一遍，代价随目录和内容增长。两次扫描无法保证原子快照，最后一次检查之后仍可能有写入。请先停写，再保存或关闭。
 - [版本记录](../../src/disk/history.ts)按成员和工作名分组。调用 Commit 前先在私有 NTFS 目录写入 `pending`，包含此次尝试号和工作区 ID。收到确认的提交后才发布完整记录。通过 NTFS 硬链接独占下一个序号。同一位置最多一个人成功，已提交但争用失败的候选留在 `conflicts` 和原私有分支，成员看不到它。过期编辑仍留在原文件夹，先把需要的内容另存，再处理冲突。
-- 节点重启后，在上一个写入者已停止且尚未受理新请求时调用 `recover()`。只按原分支和尝试号查询 `commit get`，从初始层开始用 `base`，从提交开始用 `parent` 核对。匹配到仍在的暂存挂载才正常卸载。已发布的同一尝试可再次核对，未确认返回 `unresolved` 并保留记录。不会重发 Commit，也不会仅凭盘符卸载。
+- 节点重启后，在上一个写入者已停止且尚未受理新请求时调用 `recover()`。先处理较小的版本序号。同一成员、同一件工作争同一序号时，后来的尝试会记录它看到的待确认顺序，恢复时优先核实后一次。已经发布的版本不会被替换。没有顺序字段的旧记录排在新记录之后。互不可见的并发尝试和同为旧格式的记录之间没有先后保证。损坏的记录仍会导致恢复报错。只按原分支和尝试号查询 `commit get`，从初始层开始用 `base`，从提交开始用 `parent` 核对。匹配到仍在的暂存挂载才正常卸载。已发布的同一尝试可再次核对，未确认返回 `unresolved` 并保留记录。不会重发 Commit，也不会仅凭盘符卸载。
 - 服务退出后，失效编辑报告 `unavailable` 和本件工作已知的最后版本。已存内容能重开。未保存内容、尚未产生尝试记录的暂存挂载和断电恢复没有保证。保留原目录用于排查。客户端关闭只释放盘符和活动工作区文件，加密启动回执、调用日志、分支和版本历史仍占空间。当前 Windows CLI 没有压库或删分支的命令。
 
 ## 适用边界
 
 在同一个 Windows 用户下，可信的节点给出名单和当前成员。成员接口拒绝冒填作者、写别人的工作或使用他人的 `work`。陌生团队、陌生成员和不存在的工作都返回 `not-found`。能直接操作同一用户的盘、库文件或 CLI 的进程可以绕过这层防误改。本步没有安全隔离、远程授权或跨机离线同步。
 
-拒绝常见凭据名（如 `.env`、`.ssh`、`id_ed25519`、`*.key`）、常见私钥头、链接、多硬链接普通文件和 `node_modules` 等本地依赖目录。返回相对路径。规则无法识别任意伪装的秘密，测试只用生成的数据。依赖和临时材料放在盘外。
+拒绝常见凭据名（如 `.env`、`.ssh`、`id_ed25519`、`*.key`）、常见私钥头（包括 PGP 私钥块和 PuTTY 头）、链接、多硬链接普通文件和 `node_modules` 等本地依赖目录。返回相对路径。规则无法识别任意伪装的秘密，测试只用生成的数据。依赖和临时材料放在盘外。
 
 ## 复验
 
-在 A2A-NET 仓库根目录运行。使用 Windows 11 x64 普通用户、Node 24、WinFsp 2.2.26323、[Windows 原生 LayerFS e2723ae38fb2](https://github.com/NelsonLongxiang/layerfs/tree/e2723ae38fb263a30496bb96c65899a23e384b4c) 的 release 配对程序及新的本地私有 NTFS 目录。测试目录及其子目录只允许本账户和 SYSTEM 访问，权限须能继承。依赖装在 A2A-NET 的源码目录，盘内只放测试数据。示例中的两个路径按实际环境填写。不要复用旧的样本目录。机器须有多个空闲盘符。命令保留样本和证据，不操作已安装的宿主。
+在 A2A-NET 仓库根目录用 Node 24 运行下列命令，Windows、macOS 和 Linux 都不需要安装驱动。
+
+```sh
+node scripts/verify-temp-clean.mjs -- node node_modules/vitest/vitest.mjs run tests/unit/disk-host.spec.ts tests/unit/disk-team.spec.ts
+```
+
+[成员操作用例](../../tests/unit/disk-team.spec.ts)用[普通目录模拟命令行](../../tests/fixtures/disk-cli.ts)，运行实际的成员接口、适配器、文件检查和发布逻辑。在读第二个文件时替换全部文件或新增一份，核对拒绝路径、原版本、工作稿和下一次主动保存。中断用例按操作位置触发，不依赖等待时长。
+
+以下实挂用例使用 Windows 11 x64 普通用户、Node 24、WinFsp 2.2.26323、[Windows 原生 LayerFS e2723ae38fb2](https://github.com/NelsonLongxiang/layerfs/tree/e2723ae38fb263a30496bb96c65899a23e384b4c) 的 release 配对程序及新的本地私有 NTFS 目录。测试目录及其子目录只允许本账户和 SYSTEM 访问，权限须能继承。依赖装在 A2A-NET 的源码目录，盘内只放测试数据。示例中的两个路径按实际环境填写。不要复用旧的样本目录。机器须有多个空闲盘符。命令保留样本和证据，不操作已安装的宿主。
 
 ```powershell
 $exe = 'D:\tools\layerfs\layerfs.exe'
 $root = 'D:\private\disk-trial'
 $env:LAYERFS_CONSTRUCTION_WORKERS = '1'
-node scripts/verify-temp-clean.mjs -- node node_modules/vitest/vitest.mjs run tests/unit/disk-host.spec.ts
-if ($LASTEXITCODE) { throw 'unit' }
 foreach ($item in 'empty','workflow','tree','conflict','pending','retained','interrupted','wal') {
   node scripts/verify-shared-disk.mjs $exe $root $item
   if ($LASTEXITCODE) { throw $item }
 }
 ```
 
-[单元用例](../../tests/unit/disk-host.spec.ts)无需驱动。[实挂用例](../../scripts/verify-shared-disk.mjs)每次创建新目录，以 JSON 行打印结果。等待前一项退出后再开始下一项，失败后先核实样本和挂载状态。三个中断用例只结束脚本自己创建的发布子进程。`pending` 在提交前停止，确认没有新版本，测试再卸载它已知未提交的盘。`retained` 在确认提交后、卸载前停止，`interrupted` 在卸载后、发布前停止。两者重新连接后都从原尝试恢复，新旧版本均能读回。
+[实挂用例](../../scripts/verify-shared-disk.mjs)每次创建新目录，以 JSON 行打印结果。等待前一项退出后再开始下一项，失败后先核实样本和挂载状态。三个中断用例只结束脚本自己创建的发布子进程。`pending` 在提交前停止，确认没有新版本，测试再卸载它已知未提交的盘。`retained` 在确认提交后、卸载前停止，`interrupted` 在卸载后、发布前停止。两者重新连接后都从原尝试恢复，新旧版本均能读回。
 
 `conflict` 用两次连接模拟本地仍在编辑时主机已有新版。必须拒绝旧稿、保留本地内容、读回主机新版，并能将旧稿另存。另外强制两个实际 Commit 都完成才争同一发布位置，复读双方的内容。在隔离副本中仅把 `save` 的预期版本从打开时记录的 `draft.seen` 换成保存时现查的最新版本，原用例应在第一处预期冲突时报 `Missing expected rejection`。这条反例不需要改测试本身。
 
@@ -57,7 +63,7 @@ foreach ($item in 'empty','workflow','tree','conflict','pending','retained','int
 
 ## 单机观测
 
-[macOS 原表](https://github.com/NelsonLongxiang/dsh-open-a2a-net/issues/1789#issuecomment-8256554512)由项目方提供。Windows 列为上面可复验的公开版本，使用 Node 24.14.0，单次工程观测，系统缓存未控制。数据、挂载方式和命令边界有差异，不能用两列之比评价平台。
+[macOS 原表](https://github.com/NelsonLongxiang/dsh-open-a2a-net/issues/1789#issuecomment-8256554512)由项目方提供。Windows 列为[首次评审版本](https://github.com/NelsonLongxiang/dsh-open-a2a-net/commit/6410a351bdcf50998847434a8e359eee3d8899ac)的历史观测，未包含保存时增加的来源复读。使用 Node 24.14.0，单次工程观测，系统缓存未控制。数据、挂载方式和命令边界有差异，不能用两列之比评价平台。
 
 | 项目 | macOS 小试 | Windows 实挂 |
 |---|---:|---:|

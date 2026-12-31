@@ -144,8 +144,7 @@ export class TeamDisk {
     } finally { active.delete(work) }
   }
 
-  // Only copy approved changes to a new, private branch. The editor's drive is never
-  // committed, so a late edit cannot slip into a published version or be overwritten.
+  // Only the private staging branch is committed. Never overwrite the editor's drive.
   async #submit(ref: Piece, expected: string | null, source: Pin, message: string, fill: (path: string) => Promise<void>, work?: string) {
     allowText('message', message)
     if (message.includes('\0')) invalid()
@@ -213,6 +212,7 @@ export class TeamDisk {
       const saved = await this.#submit(draft, draft.seen, draft.saved, message ?? 'save',
         async dir => {
           await stage(await checkedFolder(draft.drive), dir)
+          await checkedFolder(draft.drive)
           await this.#store.check(draft.drive)
         }, work)
       return this.#receipt(saved)
