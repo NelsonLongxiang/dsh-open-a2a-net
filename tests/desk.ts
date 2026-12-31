@@ -26,6 +26,10 @@ export interface Desk {
   moved?: string
   /** Its process has no console on Windows. */
   none?: boolean
+  /** The cursor of its console stands before what is in the box, as before a hint of the program's own, and not behind it. */
+  ahead?: boolean
+  /** So many lines below the first one of the box. */
+  below?: number
   /** The process whose console there gives no answer, when it is one of others. */
   silent?: number
   /** The program that looks after its console writes a line of something else before its first answer. */
@@ -122,7 +126,10 @@ else {
     if (d.allowed === 'asked' || d.silent === pid) return
     if (pid !== d.pid || start !== ${JSON.stringify(BEGAN)}) tell({ no: 'closed' })
     else if (d.none || !d.allowed) tell({ no: d.none ? 'window' : 'access' })
-    else if (text === undefined) tell({ got: d.screen.split('\\n').map(row => row.trimEnd()).join('\\n').trimEnd() })
+    else if (text === undefined) {
+      const rows = d.screen.split('\\n').map(row => row.trimEnd()), box = rows.findLastIndex(row => /^[❯>]/.test(row))
+      tell({ got: rows.join('\\n').trimEnd(), at: [box + (d.below ?? 0), d.ahead ? 2 : Math.max(2, rows[box]?.length ?? 0)] })
+    }
     else { if (d.breaks !== 'before') typed(text, d.tty); if (d.breaks) process.exit(1); tell({ got: 'typed' }) }
   })
 }`

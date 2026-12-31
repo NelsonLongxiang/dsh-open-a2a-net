@@ -325,7 +325,8 @@ describe('reporter-held window queue (TASK-172 Step 2)', () => {
       inWindowOverride: async (_session: string, does: (env: Record<string, unknown>) => Promise<unknown>) => does({
         harness: 'claude-code',
         own: '11111111-1111-4111-8111-111111111111',
-        program: { typed: (s: string) => s },
+        // A program without a key that puts aside what is half typed.
+        program: { typed: (s: string) => s, aside: () => '' },
         rows: () => ({ id: CC, state: 'idle' }),
         row: { id: CC, state: 'idle' },
         window: {

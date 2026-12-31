@@ -15,10 +15,14 @@ const AGAIN_MS = 2 * 60_000
 /** Hard cap for the isolated short-lived process snapshot helper on Windows. */
 export const WINDOWS_PROCS_TIMEOUT_MS = 15_000
 
+/** Stands right behind the sign of an input box while the cursor does: before a hint of the program's own, too, which has no colour here. A sequence like those by which another terminal tells colours. */
+const CURSOR = '\x1b[?25h'
+const shown = ({ got, at: [row, column] = [] }) => ({ got: column === 2 ? got.split('\n').map((line, n) => n === row ? line.replace(/^[❯>]\s/, `$&${CURSOR}`) : line).join('\n') : got })
+
 /** What was found out of the consoles of the processes that run now: whether they can be read, and when. */
 const known = new Map(), keyOf = ({ pid, start }) => `${String(pid)} ${start}`
 
-/** @returns `ask` tells `{ got }`, or `{ no }` with why it cannot; undefined when no answer came, and nobody knows what was done. */
+/** @returns `ask` tells `{ got }`, of a screen also the line and the cell `at` which its cursor stands, or `{ no }` with why it cannot; undefined when no answer came, and nobody knows what was done. */
 function helper(limit) {
   const child = spawn(...powershell('./windows-console.ps1'), { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true }), asked = []
   let over = false
@@ -98,7 +102,7 @@ export function consoleOf(its) {
   const tells = async text => { const told = await one.ask(its, text); if (told?.got === undefined) known.delete(keyOf(its)); return told }
   return {
     /** @returns `{ got }`, what it shows, or `{ no }`, why that cannot be read. */
-    look: async () => await tells() ?? { no: 'access' },
+    look: async () => { const told = await tells() ?? { no: 'access' }; return told.got === undefined ? told : shown(told) },
     /** @returns 'typed', or why nothing was. It throws when nobody can say whether the keys arrived. */
     type: async text => { const told = await tells(text); if (told === undefined) throw new Error('the console gave no answer'); return told.no ?? told.got },
     close: () => { one.close() },

@@ -25,7 +25,7 @@ import { detectImageType } from '../lib/session-images.js'
 import { formatWindowWithPictures, savePicture, splitImageExtensions } from '../lib/session-pictures.js'
 import { readSpeaker } from '../lib/superagent/host/owner-delegate-scope.js'
 import { waitsOf } from '../lib/session-events-page.js'
-import { heldWindowQueue } from './held-queue.mjs'
+import { heldWindowQueue, turnMayBeOver } from './held-queue.mjs'
 import { antigravityTitle, claudeCodeTitle, HARNESSES, turnIsOver } from './report.mjs'
 import { consoleOf } from './windows-console.mjs'
 
@@ -82,7 +82,8 @@ const SENDS = '\u001bm', SENDS_NAMED = /\(alt\+m to send immediately\)$/, ON_ITS
 
 /**
  * The input box at the end of what a window shows: what stands in it, whether Claude Code has put something aside, and what Antigravity's CLI lists over it as
- * waiting. Undefined when none is there, or when what is typed would go elsewhere; the lines under the box tell that.
+ * waiting. Undefined when none is there, or when what is typed would go elsewhere; the lines under the box tell that. `ahead`: a console of Windows shows its text
+ * without colours, and the cursor still stands before it. So it does before what Claude Code itself suggests, and where somebody has gone back to the beginning of theirs.
  */
 export function boxOf(harness, screen) {
   const strip = s => s.replace(/\x1b\[[0-9;:?]*[ -/]*[@-~]/g, '')
@@ -149,14 +150,14 @@ export function boxOf(harness, screen) {
   const text = dropDim(rawBox).trim()
   let first = above; while (agy && /^(▸ |  ⎿  Sending to agent)/.test(lines[first - 1])) first--
   // Grey hints are none of its owner's words. A narrow window cuts them short.
-  return { text: /^(Try ".*"|Press up to edit queued messages|(Auto|Plan|Accept-edits) mode: .*(\(shift\+tab to cycle\)|\.\.\.))$/.test(text) ? '' : text, aside: /draft stashed/.test(lines[above - 1]), waits: lines.slice(first, above) }
+  return { text: /^(Try ".*"|Press up to edit queued messages|(Auto|Plan|Accept-edits) mode: .*(\(shift\+tab to cycle\)|\.\.\.))$/.test(text) ? '' : text, aside: /draft stashed/.test(lines[above - 1]), waits: lines.slice(first, above), ...(/^\s\x1b\[\?25h\S/.test(rawBox) ? { ahead: true } : {}) }
 }
 /** Types into a window that shows an input box of its session's own process. Otherwise it says why not. */
 export function typeIn(boxOf, window, harness, words, aside) {
   const box = boxOf(harness, window.screen())
   if (box === undefined) return 'view'
-  // Only one thing can be put aside at a time, and a command does not come back by itself.
-  if (box.text !== '' && (aside === '' || box.aside || box.text[0] === '/')) return 'draft'
+  // Only one thing can be put aside at a time, and a command does not come back by itself. Before one that is only suggested the cursor stands: the key does nothing to that.
+  if (box.text !== '' && (aside === '' || box.aside || (box.text[0] === '/' && !box.ahead))) return 'draft'
   if (!window.isIts()) return 'closed'
   window.type((box.text === '' ? '' : aside) + words)
   return 'typed'
@@ -399,7 +400,7 @@ export function browserGate(folder, log, opens = false, destinations = [], says 
  * @param log - says a line to whoever looks after this program.
  * @param opts - optional `{ letIn, says, acp, fetchImage, retryMs, native, consoles, logOf, terminals }` wiring shared with `reporter.mjs`; `consoles` gives the process `{ pid, start }` of a session whose console on Windows is typed into.
  */
-export function sayer(home, folder, log, { letIn = browserGate(folder, log), says = true, typing: canType = () => !existsSync(join(folder, 'no-typing')), acp, fetchImage = async () => undefined, retryMs = 300, native, consoles, logOf: customLogOf, terminals = terminalAsker(log), onChanged, now, holdMs, lostKeepMs, typeHeldOverride, inWindowOverride } = {}) {
+export function sayer(home, folder, log, { letIn = browserGate(folder, log), says = true, typing: canType = () => !existsSync(join(folder, 'no-typing')), acp, fetchImage = async () => undefined, retryMs = 300, stillMs = 3_000, native, consoles, logOf: customLogOf, terminals = terminalAsker(log), onChanged, now, holdMs, lostKeepMs, typeHeldOverride, inWindowOverride } = {}) {
   const SAID = join(folder, 'said.jsonl')
   const write = row => noteSaid(folder, row)
   /** What came of the sayings so far, or will have come of one that is under way: its note, and the answer to whoever asks again. One that has no outcome was cut off while it was delivered. */
@@ -671,12 +672,19 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     const all = formatWindowWithPictures(entry.text, (entry.files ?? []).map(({ path }) => path), entry.atConsole)
     return await inWindow(entry.session, async ({ why, harness, program, rows, row, window, works, look, length, written }) => {
       if (why !== undefined) return { hold: why, untouched: true }
-      if (works) return { hold: 'busy', untouched: true }
-      const screen = await window.screen()
-      const box = boxOf(harness, screen)
-      if (box === undefined) return { hold: 'dialog', untouched: true }
-      if (box.text !== '' || box.aside) return { hold: 'draft', untouched: true }
-      if (turnOf(harness, screen) === 'works') return { hold: 'busy', untouched: true }
+      const aside = program.aside(home)
+      /** What the window shows now: its input box, or why these words may not go in there. */
+      const shows = async () => {
+        const its = rows(), screen = await window.screen(), box = boxOf(harness, screen)
+        if (its === undefined) return { hold: 'closed' }
+        if (box === undefined || its.why === 'dialog') return { hold: 'dialog' }
+        if (!turnMayBeOver(its, now?.() ?? Date.now()) || turnOf(harness, screen) === 'works') return { hold: 'busy' }
+        return stuck(harness, screen, aside) ? { hold: 'draft' } : { box }
+      }
+      let { hold, box } = await shows()
+      // What is half typed they put aside, like words that go in at once. They come when nobody thinks of them: it has to stand there unchanged for a while first, and the turn to be over still.
+      if (hold === undefined && box.text !== '' && !box.ahead) { const was = box.text; await pause(stillMs); ({ hold, box } = await shows()); if (hold === undefined && box.text !== was) hold = 'draft' }
+      if (hold !== undefined) return { hold, untouched: true }
       if (!stillActive()) return { hold: 'busy', untouched: true }
       if (!stillAllowed()) return { hold: types(entry.session) ? 'access' : 'off', untouched: true }
       const way = wayTo(entry.session), size = length(), from = Date.now()
@@ -690,7 +698,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
           browser: { name: entry.browser.name, mark: entry.browser.mark.slice(0, 8) },
           characters: [...entry.text].length, typed: true,
         })
-        const typed = await window.type(harness, program.typed(all) + (all.endsWith('\\') ? ' ' : ''), '').catch(error => {
+        const typed = await window.type(harness, program.typed(all) + (all.endsWith('\\') ? ' ' : ''), aside).catch(error => {
           log(`typing held message for ${entry.session} went wrong: ${error.message.split('\n')[0]}`)
           broke = true
           return /-1743/.test(error.message) ? 'access' : 'typed'
@@ -734,6 +742,8 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     })
     })
   }
+  /** Whether something stands half typed at this screen that cannot be put aside. */
+  const stuck = (harness, screen, aside) => typeIn(boxOf, { screen: () => screen, isIts: () => true, type: () => {} }, harness, '', aside) === 'draft'
   const heldQueue = heldWindowQueue(folder, log, {
     letIn, types, canDeliver: canDeliverHeld, logOf, since, note: write, changed: () => onChanged?.(), dropFiles: drop, now, holdMs, lostKeepMs,
     typeHeld: typeHeldOverride ?? typeHeldIntoWindow,
