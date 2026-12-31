@@ -65,7 +65,14 @@ describe('window rename (Claude Code, Antigravity, Windows console)', () => {
     }
   })
 
-  it('refuses half-typed draft, dialog, view, changed process, and deputy without typing a single key', async () => {
+  it('goes in beside what stands in the box of Claude Code: half a line is put aside, which its program brings back by itself, and a suggestion does not count', async () => {
+    const names = (d: Awaited<ReturnType<typeof deskSayer>>, name: string): Promise<object> => d.program.rename(d.id, name, OWNER, `rn-${name}`), typed = (name: string): string => `\u0013${pasted(`/rename ${name}`)}\r`
+    for (const by of ['tmux', 'Terminal'] as const) { const d = await deskSayer({ by, screen: SCREENS['claude-code']('half typed draft') }); expect(await names(d, 'Dock'), by).toEqual({ ok: true, name: 'Dock', shows: 'now' }); expect(d.typed()).toEqual([typed('Dock')]) }
+    const more = { says: false, consoles: (id: string) => id === `claude-code:${CONSOLE}` ? { pid: process.pid, start: BEGAN } : undefined }
+    for (const its of [{ screen: SCREENS['claude-code']('half typed draft') }, { screen: SCREENS['claude-code']('/compact'), ahead: true }]) { const d = await deskSayer({ by: 'console', ...its }, more); expect(await names(d, 'Pier')).toEqual({ ok: true, name: 'Pier', shows: 'now' }); expect(d.typed()).toEqual([typed('Pier')]) }
+  })
+
+  it('refuses what cannot be put aside, dialog, view, changed process, and deputy without typing a single key', async () => {
     const { boxOf } = await import('../../cli/say.mjs')
     const rule = '\x1b[38;5;244m' + '─'.repeat(80)
     const ghostScreen = `${rule}\n\x1b[39m❯\u00a0\x1b[2mRun the tests\x1b[0m\n${rule}\n  \x1b[38;5;248m? for shortcuts\x1b[39m\n`
@@ -73,9 +80,9 @@ describe('window rename (Claude Code, Antigravity, Windows console)', () => {
     expect(boxOf('claude-code', ghostScreen)?.text).toBe('')
     expect(boxOf('claude-code', draftScreen)?.text).toBe('half typed')
 
-    // Draft in Claude Code (even though Ctrl+S exists for say, rename must NOT touch a draft) and in Antigravity
-    for (const harness of ['claude-code', 'antigravity'] as const) {
-      const d = await deskSayer({ harness, screen: SCREENS[harness]('half typed draft') })
+    // Half a command does not come back by itself, one thing at a time can be put aside, and Antigravity has no key for it.
+    for (const [harness, screen] of [['claude-code', SCREENS['claude-code']('/compact and')], ['claude-code', SCREENS['claude-code']('half', { above: '◐ medium · /effort · draft stashed' })], ['antigravity', SCREENS.antigravity('half typed draft')]] as const) {
+      const d = await deskSayer({ harness, screen })
       expect(await d.program.rename(d.id, 'ShouldNotType', OWNER, 'rn-draft')).toEqual({ ok: false, code: 'window', why: 'draft' })
       expect(d.typed()).toEqual([])
     }
@@ -126,8 +133,8 @@ describe('window rename (Claude Code, Antigravity, Windows console)', () => {
     expect(await d.program.rename(d.id, nextName, OWNER, 'rn-win')).toEqual({ ok: true, name: nextName, shows: 'now' })
     expect(d.typed()).toEqual([`${pasted(`/rename ${nextName}`)}\r`])
     expect(d.typed()[0]).not.toContain('本人从网页发来')
-    // Draft in Windows console is refused without typing
-    d.set({ screen: SCREENS['claude-code']('unsent text') })
+    // Half a command in Windows console is refused without typing
+    d.set({ screen: SCREENS['claude-code']('/unsent text') })
     expect(await d.program.rename(d.id, 'NoDraft', OWNER, 'rn-win-draft')).toEqual({ ok: false, code: 'window', why: 'draft' })
     expect(d.typed()).toHaveLength(1)
   })

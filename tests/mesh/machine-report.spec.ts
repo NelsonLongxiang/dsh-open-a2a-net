@@ -382,15 +382,15 @@ it('a session that is not as it should be is left out and named, and the others 
 
 it('a machine that says nothing for fifteen minutes is cut off, also over a restart of the host, and comes back with its next word', async () => {
   const home = tmpHome(), n = await host(home), of = async (at: MeshNode, id = 'a'): Promise<any> => (await list(at, token(at))).sessions.find((s: { id: string }) => s.id === `claude-code:${id}`)
-  await send(n, token(n), [row('a', { state: 'stopped', why: 'dialog', waiting: [{ what: 'the order', since: T0 }], mtimeMs: T0 }), row('b', { state: 'working', since: T0, dialogSince: T0 }), row('c', { state: 'stopped', why: 'limit', until: T0 })])
+  await send(n, token(n), [row('a', { state: 'stopped', why: 'dialog', waiting: [{ what: 'the order', since: T0 }], mtimeMs: T0 }), row('b', { state: 'working', since: T0, dialogSince: T0, stuck: { since: T0, why: 'dialog' } }), row('c', { state: 'stopped', why: 'limit', until: T0 })])
   const seenAt = (await of(n)).machine.seenAt as number
   await n.dispose(); open.splice(0)
   const again = await host(home)
   expect(await of(again)).toMatchObject({ state: 'stopped', why: 'dialog', live: true }); expect(await of(again, 'c')).toMatchObject({ state: 'stopped', why: 'limit', until: T0 })
-  vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(seenAt + MACHINE_LOST_MS); expect(await of(again)).toMatchObject({ state: 'stopped' }); expect(await of(again, 'b')).toMatchObject({ state: 'working', since: T0, dialogSince: T0 })
+  vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(seenAt + MACHINE_LOST_MS); expect(await of(again)).toMatchObject({ state: 'stopped' }); expect(await of(again, 'b')).toMatchObject({ state: 'working', since: T0, dialogSince: T0, stuck: { since: T0, why: 'dialog' } })
   vi.setSystemTime(seenAt + MACHINE_LOST_MS + 1)
   const lost = await of(again); expect(lost).toMatchObject({ state: 'lost', live: false, waiting: [{ what: 'the order' }], mtimeMs: T0, machine: { seenAt } }); expect(lost.why).toBeUndefined()
-  const other = await of(again, 'b'); expect(other.state).toBe('lost'); expect(other.since).toBeUndefined(); expect(other).not.toHaveProperty('dialogSince'); expect(await of(again, 'c')).not.toHaveProperty('until')
+  const other = await of(again, 'b'); expect(other.state).toBe('lost'); expect(other.since).toBeUndefined(); for (const gone of ['dialogSince', 'stuck']) expect(other).not.toHaveProperty(gone); expect(await of(again, 'c')).not.toHaveProperty('until')
   await send(again, token(again), [row('a')]); expect(await of(again)).toMatchObject({ state: 'idle', live: true })
   vi.setSystemTime(seenAt + MACHINE_LOST_MS + 2 + MACHINE_FORGOTTEN_MS); expect(await of(again)).toBeUndefined()
 })

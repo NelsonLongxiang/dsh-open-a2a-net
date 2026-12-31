@@ -247,10 +247,10 @@ async function piEndpoint(server) {
   })
 }
 
-async function piRequest(server, path, prompt, most = 512 * 1024, method = prompt ? 'POST' : 'GET') {
+async function piRequest(server, path, prompt, most = 512 * 1024, method = prompt ? 'POST' : 'GET', ms = !prompt ? 1450 : prompt.images?.length > 0 ? 20_000 : 7600) {
   const origin = 'http://127.0.0.1:' + server.port
   const res = await fetch(origin + '/api/' + path, {
-    redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(prompt ? (Array.isArray(prompt.images) && prompt.images.length > 0 ? 20_000 : 7600) : 1450),
+    redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(ms),
     ...(prompt ? { method, headers: { Origin: origin, 'Content-Type': 'application/json' }, body: JSON.stringify(prompt) } : {}),
   })
   if (!res.body || !res.headers.get('content-type')?.includes('application/json')) { await res.body?.cancel(); return method === 'PATCH' ? { status: res.status } : undefined }
@@ -316,7 +316,8 @@ async function toPi(home, reader, server, row, id, text, valid, helpers) {
   }
   helpers.begun(from, row)
   const steer = helpers.mode === 'steer'
-  const response = await piRequest(server, 'agent/' + id, { type: 'prompt', message: text, streamingBehavior: steer ? 'steer' : 'followUp', ...(pictures.length > 0 ? { images: pictures } : {}) })
+  // Pi Web loads a session first that is not loaded, and answers after that. For words that waited here nobody is waiting: they may take longer.
+  const response = await piRequest(server, 'agent/' + id, { type: 'prompt', message: text, streamingBehavior: steer ? 'steer' : 'followUp', ...(pictures.length > 0 ? { images: pictures } : {}) }, undefined, undefined, helpers.ifIdle ? 20_000 : undefined)
   if (response?.accepted === false || response?.data?.accepted === false) return { code: 'failed', untouched: true }
   if (response?.success !== true) return unknown
   return response.data?.queued || works ? { delivered: 'queued', until: steer ? 'step' : HARNESSES['pi-web'].untilQueued } : { delivered: 'steered' }

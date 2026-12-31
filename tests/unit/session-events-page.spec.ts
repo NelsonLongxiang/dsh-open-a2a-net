@@ -569,9 +569,10 @@ describe('a page that another machine brings', () => {
   })
 
   it('has what waits for its session, each saying with the number it was sent under or its said id; one of another form is left out and takes nothing else with it', () => {
-    const queued = [{ text: 'and the lids', at: 5 }, { text: 'go', at: 6, request_id: 'r-1', cut: true }]
+    const queued = [{ text: 'and the lids', at: 5, why: 'draft' }, { text: 'go', at: 6, request_id: 'r-1', cut: true }]
     const recallQueued = [{ said: 'r-1', at: 5 }, { said: 'r-2', at: 6, lost: 'busy' }]
     for (const waits of [queued, recallQueued, []]) expect(brought({ events: [], queued: waits })).toStrictEqual({ events: [], queued: waits })
+    expect(brought({ events: [], queued: [{ said: 'r-2', at: 6 }, { text: 'go', at: 7 }].map(one => ({ ...one, lost: 'busy', why: 'draft' })) })).toStrictEqual({ events: [], queued: [{ said: 'r-2', at: 6, lost: 'busy' }, { text: 'go', at: 7, lost: 'busy' }] })
     expect(brought({ events: [], queued: 'x' })).toStrictEqual({ events: [] })
     expect(brought({ events: [], queued: [null, 'x', { text: 5, at: 5 }, { text: 'a' }, { text: 'a', at: 'x' }, { text: 'b', at: 7, request_id: 'a b', cut: 1, by: 'x' }, { said: 'a', at: 'x' }, { said: 'a b', at: 7 }, { said: 'r-3', at: 8, lost: 'ok-why', by: 'x' }] })).toStrictEqual({ events: [], queued: [{ text: 'b', at: 7 }, { said: 'r-3', at: 8, lost: 'ok-why' }] })
     expect(brought({ events: [], queued: Array.from({ length: 60 }, (_, at) => ({ text: 'a', at })) })!.queued).toHaveLength(50)
@@ -641,6 +642,8 @@ describe('what waits for a Claude Code session that is at work', () => {
     expect(queuedOn(Array.from({ length: 60 }, (_, at) => ({ text: 'a', at })), ALL)).toHaveLength(50)
     const saidOnly = [{ said: 'r-1', at: 6 }, { said: 'r-1', at: 7 }, { said: 'r-2', at: 8, lost: 'unsure' }]
     expect(queuedOn(saidOnly)).toStrictEqual([{ said: 'r-1', at: 6 }, { said: 'r-2', at: 8, lost: 'unsure' }])
+    // Why it waits, of what still does.
+    const held = { text: 'go', at: 6, request_id: 'r-1', said: 'r-1' }; expect(queuedOn([{ ...held, why: 'draft' }], ALL)).toStrictEqual([{ ...held, why: 'draft' }]); for (const why of ['no such word', 5, '']) expect(queuedOn([{ ...held, why }], ALL)).toStrictEqual([held]); expect(queuedOn([{ said: 'r-2', at: 8, lost: 'busy', why: 'draft' }])).toStrictEqual([{ said: 'r-2', at: 8, lost: 'busy' }])
     expect(queuedOn(Array.from({ length: 60 }, (_, at) => ({ said: `s-${at}`, at })))).toHaveLength(50)
   })
 })

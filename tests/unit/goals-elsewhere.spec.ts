@@ -3,13 +3,13 @@
  * Standing goals for remote Codex (Windows `codex queue`) and Mac window-typed Claude Code / Antigravity sessions:
  * - `/goal` subcommands, `delivered: 'command'`, `commands: true` old-host gate, `can: ['goal']` eligibility
  * - owner-only + browser gate + re-check on revocation + `via: { id: 'a2a-net-goal' }`
- * - guards (working, dialog, waiting, queued, draft via `noDraft`, 3-minute owner talk grace)
+ * - guards (working, dialog, waiting, queued, what cannot be put aside in the box, 3-minute owner talk grace)
  * - no-answer exponential backoff (1, 2, 4 ... 30 min), restart idempotency, 20-round limit
  * - stop button & Esc in window (Codex `interrupted`, Claude Code `[Request interrupted by user]`, Antigravity `CANCELED`)
  * - `endOf` standalone last-3-lines matching (with quotes/markdown) vs mid-sentence non-matching
  * - duplicate reporter (`ambiguous-session`) refusal, zero goal text in `goals.json` / list / `said.jsonl`.
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
@@ -131,12 +131,12 @@ describe('standingGoals lifecycle, guards, backoff, restart, Esc, and browser re
     expect(await g.command({ session: CODEX_ID, text: '/goal resume', browser: BROWSER_MARK, speaker: OWNER, request_id: 'r-res' })).toMatchObject({ delivered: 'command', result: { kind: 'success' } })
     expect(g.of(CODEX_ID)).toEqual({ goal: { state: 'active', rounds: 1, maxRounds: 20 } })
 
-    // Next look sends round 2 with `via: { id: 'a2a-net-goal' }` and `noDraft: true`
+    // Next look sends round 2 with `via: { id: 'a2a-net-goal' }`, as words that come by themselves
     g.look([h.row()])
     await vi.waitFor(() => { expect(h.sent).toHaveLength(2) })
     await new Promise(r => setImmediate(r))
     expect(h.sent[1]).toMatchObject({
-      session: CODEX_ID, noDraft: true,
+      session: CODEX_ID, byItself: expect.any(Function),
       speaker: { ...OWNER, via: { id: 'a2a-net-goal', name: 'A2A-NET' } },
     })
     expect(g.of(CODEX_ID)).toEqual({ goal: { state: 'active', rounds: 2, maxRounds: 20 } })
@@ -261,6 +261,32 @@ describe('standingGoals lifecycle, guards, backoff, restart, Esc, and browser re
     expect(g.of(CODEX_ID)).toEqual({ goal: { state: 'active', rounds: 3, maxRounds: 20 } })
   })
 
+  it('is said again after ten seconds where the window had no room for it, which is no round that brought nothing; one the owner has told to go on stays told until it is said', async () => {
+    const h = harness(), g = h.make(), is = (): Record<string, unknown> => JSON.parse(h.rawGoals())[CODEX_ID], ask = async (request_id: string, text: string): Promise<unknown> => await g.command({ session: CODEX_ID, text, browser: BROWSER_MARK, speaker: OWNER, request_id })
+    /** One report later it was tried once more, and what is kept says so. */
+    const tried = async (more: object): Promise<void> => { const n = h.sent.length; g.look([h.row()]); await vi.waitFor(() => { expect(h.sent).toHaveLength(n + 1); expect(is()).toMatchObject(more) }) }
+    await ask('a', '/goal the harbours'); h.advance(60_000)
+    for (const why of ['busy', 'draft', 'busy']) { h.setSayResult({ code: 'window', why }); await tried({ quiet: 0, rounds: 1, next: expect.any(Number) }); g.look([h.row()]); expect(h.sent.at(-1)).not.toBeUndefined(); const n = h.sent.length; h.advance(9_999); g.look([h.row()]); expect(h.sent).toHaveLength(n); h.advance(1) }
+    h.setSayResult({ code: 'window', why: 'closed' }); await tried({ quiet: 1 }); h.advance(60_000); await tried({ quiet: 2 })
+    // Told to go on it does so with every report, also once it was stopped in between by nobody but the window.
+    await ask('b', '/goal pause'); await ask('c', '/goal resume'); h.setAfter({ person: false, stopped: true })
+    for (const why of ['busy', 'draft']) { h.setSayResult({ code: 'window', why }); await tried({ state: 'active', next: 0, rounds: 1 }); expect(g.goesOn(CODEX_ID)).toBe(true) }
+    h.setSayResult({ delivered: 'steered' }); await tried({ state: 'active', rounds: 2 }); expect(g.goesOn(CODEX_ID)).toBe(false)
+    // Paused while it is just being said: it does not go on.
+    await ask('d', '/goal resume'); h.say.mockImplementationOnce(async one => { h.sent.push(one); g.pause(CODEX_ID); return { code: 'window', why: 'busy' } }); await tried({ state: 'stopped', why: 'paused' }); expect(g.goesOn(CODEX_ID)).toBe(false)
+  })
+
+  it('has its words go in only while it is the goal they were said for and goes on: not once it was changed, paused or cleared while the box was looked at', async () => {
+    for (const [asks, goesIn] of [['/goal', true], ['/goal edit the lids first', false], ['/goal pause', false], ['/goal clear', false]] as const) {
+      const h = harness(), g = h.make(), tells = (text: string, request_id: string): Promise<unknown> => g.command({ session: CODEX_ID, text, browser: BROWSER_MARK, speaker: OWNER, request_id })
+      await tells('/goal sort the shelf', 'r-1'); h.advance(60_000); g.look([h.row()]); await vi.waitFor(() => { expect(h.sent).toHaveLength(2) })
+      const { byItself } = h.sent[1] as { byItself(): boolean }; expect(byItself(), asks).toBe(true)
+      await tells(asks, 'r-2'); expect(byItself(), asks).toBe(goesIn)
+      // Nor while a change is on its way there.
+      if (goesIn) { h.say.mockImplementationOnce(() => new Promise(() => {})); void tells('/goal edit the lids first', 'r-3'); expect(byItself()).toBe(false) }
+    }
+  })
+
   it('is forgotten after seven days without a round, unless it is active and its session was seen to run in that time', async () => {
     const DAY = 24 * 3_600_000, until = 1_760_000_000_000 + 10 * DAY, limit = { state: 'stopped', why: 'limit', until }
     for (const [what, row, isPaused, kept] of [['waits for its quota', limit, false, true], ['asks something', { state: 'stopped', why: 'dialog' }, false, true], ['paused', limit, true, false], ['its program has ended', { state: 'stopped', why: 'exited' }, false, false], ['gone from the list', undefined, false, false]] as const) {
@@ -377,21 +403,23 @@ describe('standingGoals lifecycle, guards, backoff, restart, Esc, and browser re
     let at = 1_000
     for (const [n, start] of [[1, '/goal '], [2, '/goal edit '], [3, '/goal edit ']] as const) for (const [answer, is] of [[unsent, undefined], [queued, 'the wells'], [{ code: 'window', why: 'closed' }, 'the springs']] as const) {
       const id = `${String(n)}-${String(is)}`; await ask(`${id}-a`, '/goal clear'); if (n > 1) await ask(`${id}-b`, '/goal the brooks')
-      const one = comes(), other = comes(), both = [ask(`${id}-c`, `${start}the springs`), ask(`${id}-d`, `${start}the wells`)]; if (n === 2) await ask(`${id}-e`, '/goal clear')
+      // The first comes once more before the second has its answer, and that once more when the first is the goal.
+      const one = comes(), other = comes(), again = comes(), both = [ask(`${id}-c`, `${start}the springs`), ask(`${id}-d`, `${start}the wells`), ask(`${id}-c`, `${start}the springs`)]; if (n === 2) await ask(`${id}-e`, '/goal clear')
       comes(); void g.command({ session: AGY_ID, text: '/goal the brooks', browser: BROWSER_MARK, speaker: OWNER, request_id: `${id}-f` })
-      one.done(queued); await both[0]; stands(`${id}-c`, at += 100); tells(); other.done(answer); expect(await both[1]).toMatchObject(is === 'the wells' ? { delivered: 'command' } : answer); if (is === 'the wells') { expect(g.words(CODEX_ID)).toHaveProperty('goal.id', `${id}-d`); stands(`${id}-d`, at += 100) }
+      one.done(queued); again.done({ ...queued, replayed: true }); await both[0]; expect(await both[2]).toMatchObject({ delivered: 'command', replayed: true }); stands(`${id}-c`, at += 100); tells()
+      const once = comes(), more = ask(`${id}-d`, `${start}the wells`); other.done(answer); once.done({ ...answer, replayed: true }); const came = is === 'the wells' ? { delivered: 'command', result: { kind: 'success' } } : answer; expect(await both[1]).toMatchObject(came); expect(await more).toMatchObject(came); if (is === 'the wells') { expect(g.words(CODEX_ID)).toHaveProperty('goal.id', `${id}-d`); stands(`${id}-d`, at += 100) }
       tells(is && `${id}-${is === 'the wells' ? 'd' : 'c'}`, is)
     }
   })
 
-  it('does not touch a half-typed draft in Claude Code window (noDraft: true) and resumes cleanly once the draft is cleared', async () => {
-    const desk = deskWith({ harness: 'claude-code', by: 'tmux', screen: SCREENS['claude-code']('unsent owner words') })
+  it('waits where what stands in the box of a Claude Code window cannot be put aside, or while somebody writes there, and goes on beside half a line that stands still', async () => {
+    const desk = deskWith({ harness: 'claude-code', by: 'tmux', screen: SCREENS['claude-code']('/compact and') }), box = SCREENS['claude-code']
     const folder = join(desk.home, 'cli')
     vi.stubEnv('PATH', desk.path); vi.stubEnv('SystemRoot', desk.windows); vi.resetModules(); mkdirSync(folder)
     writeFileSync(join(folder, 'browsers.json'), JSON.stringify({ [MARK]: { name: BROWSER_MARK.name, allowed: true, at: 1 } }))
     const { browserGate, sayer } = await import('../../cli/say.mjs')
     const letIn = browserGate(folder, () => {})
-    const say = sayer(desk.home, folder, () => {}, { letIn, says: true })
+    let stands = (): void => undefined; const say = sayer(desk.home, folder, () => {}, { letIn, says: true, stillMs: { valueOf: () => { stands(); return 100 } } as never })
     let now = 1_760_000_000_000
     const g = standingGoals(folder, () => {}, {
       say, letIn,
@@ -411,19 +439,36 @@ describe('standingGoals lifecycle, guards, backoff, restart, Esc, and browser re
       canGoal: () => true,
       now: () => now,
     })
-    // While draft stands in box -> refused as draft, ZERO keys typed, rounds stay at 1
-    gLive.look([{ id: desk.id, state: 'idle', goals: true, mtimeMs: now - 600_000 }])
-    await vi.waitFor(() => { expect(JSON.parse(readFileSync(join(folder, 'goals.json'), 'utf8'))[desk.id].next).toBeGreaterThan(now) })
-    expect(desk.typed()).toEqual([])
-    expect(gLive.of(desk.id)).toEqual({ goal: { state: 'active', rounds: 1, maxRounds: 20 } })
+    // Half a command there, or its session begins to work, or somebody goes on writing while the box is looked at: ZERO keys typed, rounds stay at 1, and it is tried again soon
+    for (const [screen, meanwhile] of [['/compact and', () => undefined], ['unsent', () => { desk.session({ status: 'busy', statusUpdatedAt: Date.now() }) }], ['unsent', () => { desk.set({ screen: box('unsent owner words') }) }]] as const) {
+      desk.session(); desk.set({ screen: box(screen) }); stands = meanwhile; now += 15_000; const from = now
+      gLive.look([{ id: desk.id, state: 'idle', goals: true, mtimeMs: now - 600_000 }])
+      await vi.waitFor(() => { expect(JSON.parse(readFileSync(join(folder, 'goals.json'), 'utf8'))[desk.id].next).toBe(from + 10_000) }, { timeout: 5_000 })
+      expect(desk.typed()).toEqual([])
+      expect(gLive.of(desk.id)).toEqual({ goal: { state: 'active', rounds: 1, maxRounds: 20 } })
+    }
+    // Nor does anything go in once typing is switched off there or the browser is taken back meanwhile
+    const kept = readFileSync(join(folder, 'browsers.json'), 'utf8')
+    for (const [meanwhile, back] of [[() => { writeFileSync(join(folder, 'no-typing'), '') }, () => { rmSync(join(folder, 'no-typing')) }], [() => { writeFileSync(join(folder, 'browsers.json'), '{}') }, () => { writeFileSync(join(folder, 'browsers.json'), kept) }]] as const) {
+      stands = meanwhile; now += 3_600_000; const from = now
+      gLive.look([{ id: desk.id, state: 'idle', goals: true, mtimeMs: now - 600_000 }])
+      await vi.waitFor(() => { expect(JSON.parse(readFileSync(join(folder, 'goals.json'), 'utf8'))[desk.id].next).toBeGreaterThan(from) }, { timeout: 5_000 }); back()
+      expect(desk.typed()).toEqual([]); expect(gLive.of(desk.id)).toEqual({ goal: { state: 'active', rounds: 1, maxRounds: 20 } })
+    }
 
-    // Draft cleared -> next check types round 2 with via: a2a-net-goal
-    desk.set({ screen: SCREENS['claude-code']('') })
-    now += 15_000
+    // What is half typed has not moved -> next check puts it aside and types round 2 with via: a2a-net-goal
+    stands = () => undefined
+    now += 3_600_000
     gLive.look([{ id: desk.id, state: 'idle', goals: true, mtimeMs: now - 600_000 }])
     await vi.waitFor(() => { expect(desk.typed()).toHaveLength(1) }, { timeout: 5_000 })
+    expect(desk.typed()[0]!.startsWith('\u0013\u001b[200~')).toBe(true)
     expect(gLive.of(desk.id)).toEqual({ goal: { state: 'active', rounds: 2, maxRounds: 20 } })
     expect(g).toBeDefined()
+
+    // Its owner stops the session while the box is looked at: the goal rests, and round 3 was none
+    desk.session(); desk.set({ screen: box('unsent') }); let looked = false; stands = () => { looked = true; gLive.pause(desk.id) }
+    await vi.waitFor(() => { now += 3_600_000; gLive.look([{ id: desk.id, state: 'idle', goals: true, mtimeMs: now - 600_000 }]); expect(looked).toBe(true) }, { timeout: 10_000, interval: 200 })
+    await vi.waitFor(() => { expect(gLive.of(desk.id)).toEqual({ goal: { state: 'stopped', why: 'paused', rounds: 2, maxRounds: 20 } }) }, { timeout: 5_000 }); expect(desk.typed()).toHaveLength(1)
   })
 
   it('FIRST-184: holds a 15 s grace window when prompt is in log before state flips to working, arms one-shot recheck, pauses past 15 s, and still pauses immediately on explicit Esc', async () => {

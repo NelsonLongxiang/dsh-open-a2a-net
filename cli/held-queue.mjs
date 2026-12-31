@@ -1,12 +1,12 @@
 /**
  * Reporter-held queue for window-based harnesses (Claude Code, Antigravity) when the owner selects `mode: 'queue'`.
  *
- * - Plaintext is kept in `<folder>/held-queue.json` (0600, atomic rename), never in `said.jsonl` or logs; owner page `queued` carries `text`, `request_id`, `said` (cut to `chars`) while held and `{ said, at, lost }` once expired/lost.
+ * - Plaintext is kept in `<folder>/held-queue.json` (0600, atomic rename), never in `said.jsonl` or logs; owner page `queued` carries `text`, `request_id`, `said` (cut to `chars`) and `why` it still waits while held and `{ said, at, lost }` once expired/lost.
  * - Flushes FIFO once the turn is over (`turnMayBeOver`, then what the window shows) and the account has quota again (`until`), strictly before standing goals.
  * - What was said into the turn at hand while a box stood in the window (`soon`) waits here too: it goes in first, once that box is gone, also while the session works.
  * - Re-checks browser allowlist, typing-enabled, window/process, what stands in the input box, and no open dialog right before typing.
- * - Crash-safe: records `typing: { at, logFrom }` before sending keys; on restart checks the session log after `logFrom`
- *   and if not found deletes plaintext and marks `lost: 'unsure'` (never types a second time).
+ * - Crash-safe: records `typing: { at, logFrom, words }` before sending keys; on restart looks for them in the session log after `logFrom` (`came`)
+ *   and if not found deletes plaintext and marks `lost: 'unsure'` (never types a second time). By the number of its words such a one is looked for a while longer, also after a restart.
  * - Expires active entries after 24 h (deleting plaintext, keeping `{ said, at, lost }` for 7 days or until recalled).
  */
 import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
@@ -18,8 +18,6 @@ export const LOST_KEEP_MS = 7 * 24 * 60 * 60_000
 const LAST_LOOKS_MS = 20 * 60_000
 const MAX_HELD = 50
 const VALID_LOST = new Set(['busy', 'closed', 'draft', 'dialog', 'off', 'access', 'unsure'])
-const contentText = v => typeof v === 'string' ? v : Array.isArray(v) ? v.map(p => typeof p === 'string' ? p : typeof p?.text === 'string' ? p.text : '').join('') : ''
-const bare = text => contentText(text).replace(/\s+/g, '')
 
 function normalizeLost(why) {
   if (typeof why === 'string' && VALID_LOST.has(why)) return why
@@ -30,21 +28,24 @@ function normalizeLost(why) {
 
 /** So long nothing comes of a session that is told as at work, before its window is looked at all the same: that shows whether its turn goes on. */
 export const SILENT_MS = 10 * 60_000
-/** Whether words for the end of a turn may be brought to its window now. What the session has asked its user is no reason against that: they may be the answer. */
-export const turnMayBeOver = (row, now) => row.why !== 'dialog' && !(row.queued > 0) && (row.state !== 'working' || now - row.mtimeMs >= SILENT_MS)
+/** So long words that were sent and not seen to arrive are looked for in the log, with each report: their session may have had to be loaded first. */
+export const LATE_LOOKS_MS = 10 * 60_000
+/** So long words wait at a session that does nothing itself before its row says so. */
+export const STUCK_MS = 3 * 60_000
+/** Whether words for the end of a turn may be brought to its window now, where no box stands. What the session has asked its user is no reason against that: they may be the answer. */
+export const turnMayBeOver = (row, now) => !(row.queued > 0) && (row.state !== 'working' || now - row.mtimeMs >= SILENT_MS)
 
 /**
  * @param folder - reporter private directory (`held-queue.json`, mode 0600).
  * @param log - reporter status logger.
- * @param deps - `{ letIn, types, logOf, since, typeHeld, goesOn, note, changed, dropFiles, now, holdMs, lostKeepMs }`; `goesOn` tells whether the owner has just said that a session's goal goes on.
+ * @param deps - `{ letIn, types, came, typeHeld, goesOn, note, changed, dropFiles, now, holdMs, lostKeepMs }`; `came` tells whether what was sent stands in its session's log by now, `goesOn` whether the owner has just said that a session's goal goes on.
  */
 export function heldWindowQueue(folder, log, deps) {
   const {
     letIn,
     types,
     canDeliver = types,
-    logOf,
-    since,
+    came,
     typeHeld,
     goesOn = () => false,
     note = () => undefined,
@@ -61,8 +62,9 @@ export function heldWindowQueue(folder, log, deps) {
   /** Sessions currently flushing their head item. */
   const flushing = new Set()
   /** In-flight flush promises keyed by `said`, resolving to `'sent' | 'held' | 'unsure'`. */
-  const wantedBack = new WeakSet()
   const inFlight = new Map()
+  /** Entries that somebody takes back while they are on their way. */
+  const wantedBack = new WeakSet()
   /** Sessions that just had a held owner message flushed in the current tick (keeps goals from racing ahead). */
   const justFlushed = new Set()
 
@@ -71,16 +73,10 @@ export function heldWindowQueue(folder, log, deps) {
     renameSync(`${FILE}.tmp`, FILE)
   }
 
-  const foundInLog = (session, logFrom, text) => {
-    const path = logOf?.(session)
-    if (path === undefined || !existsSync(path)) return false
-    const mark = bare(text).slice(0, 200)
-    if (!mark) return false
-    try {
-      return since(path, Number.isSafeInteger(logFrom) && logFrom >= 0 ? logFrom : 0)
-        .some(row => row.type !== 'queue-operation' && bare(row.message?.content ?? row.content ?? '').includes(mark))
-    } catch { return false }
-  }
+  /** When it was sent, how long its session's log was then, and the number of its words there: that is enough to look for it, without the words. What never set out (a picture of it is gone) has none of it. */
+  const sent = ({ typing }) => typing === undefined ? {} : { typing }
+  /** Whether it stands in the log. One that cannot be read says nothing. */
+  const found = entry => { try { return came(entry) } catch { return false } }
 
   const toLost = (entry, reason) => {
     dropFiles(entry.files)
@@ -93,6 +89,15 @@ export function heldWindowQueue(folder, log, deps) {
       ...(entry.by !== undefined ? { by: entry.by } : {}),
       lost,
       lostAt: clock(),
+      ...sent(entry),
+    }
+  }
+
+  /** What was sent and not seen to arrive, and stands in the log by now, did arrive: then nothing is told of it any more. */
+  const lookAgain = () => {
+    for (const entry of items.filter(e => e.lost !== undefined && clock() - e.typing?.at < LATE_LOOKS_MS)) {
+      if (!found(entry)) continue
+      removeAt(items.indexOf(entry)); note({ do: 'held-delivered', session: entry.session, request_id: entry.said, recovered: true }); changed()
     }
   }
 
@@ -132,12 +137,13 @@ export function heldWindowQueue(folder, log, deps) {
               ...(typeof entry.by === 'string' && entry.by ? { by: entry.by } : {}),
               lost: normalizeLost(entry.lost),
               lostAt: Number.isSafeInteger(entry.lostAt) ? entry.lostAt : clock(),
+              ...sent(entry),
             })
             continue
           }
           if (entry.typing !== undefined) {
             dirty = true
-            if (foundInLog(entry.session, entry.typing.logFrom, entry.text ?? '')) {
+            if (found(entry)) {
               dropFiles(entry.files)
               note({ do: 'held-delivered', session: entry.session, request_id: entry.said, recovered: true })
             } else {
@@ -188,16 +194,24 @@ export function heldWindowQueue(folder, log, deps) {
   /** The sessions at whose window words wait for a box to go. */
   const awaitBox = () => new Set(items.filter(e => e.soon && e.lost === undefined).map(e => e.session))
 
-  /** Ordered queue list for `GET /__dsh_a2a/user/session`: active entries carry `text`, `at`, `request_id`, `said`; lost entries omit text (`{ said, at, lost }`). */
+  /** What waits for a session, in the order it goes in: only the first is tried, and the others wait for it. */
+  const waiting = session => items.filter(e => e.session === session && e.lost === undefined).sort(soonFirst)
+  /** Ordered queue list for `GET /__dsh_a2a/user/session`: active entries carry `text`, `at`, `request_id`, `said` and, once it was looked whether they can go in, `why` they wait; lost entries omit text (`{ said, at, lost }`). */
   const list = session => {
     sweep()
+    const why = waiting(session)[0]?.lastWhy
     return items
       .filter(e => e.session === session)
       .sort(soonFirst)
       .slice(0, MAX_HELD)
       .map(e => e.lost !== undefined
         ? { said: e.said, at: e.at, lost: e.lost }
-        : { text: e.text, at: e.at, request_id: e.said, said: e.said })
+        : { text: e.text, at: e.at, request_id: e.said, said: e.said, ...(why !== undefined ? { why } : {}) })
+  }
+  /** Since when what waits for a session could have gone in, and what keeps it out: once that has gone on for a while. */
+  const stuck = session => {
+    const { stuckAt, lastWhy } = waiting(session)[0] ?? {}
+    return clock() - stuckAt >= STUCK_MS ? { since: stuckAt, why: lastWhy } : undefined
   }
 
   /** Whether this session has any active held owner message waiting or just flushed (goals must yield). */
@@ -206,9 +220,11 @@ export function heldWindowQueue(folder, log, deps) {
     return flushing.has(session) || justFlushed.has(session) || items.some(e => e.session === session && e.lost === undefined)
   }
 
-  /** Why these words still wait: noted each time that changes. @returns whether it did. */
+  /** Why these words still wait: noted each time that changes. While the session is at work, or its account gives nothing, they are not stuck. @returns whether it did. */
   const waitsFor = (entry, why) => {
     const norm = normalizeLost(why)
+    // Also for one that an older version left, which knew why it waits and not since when.
+    if (norm === 'busy') delete entry.stuckAt; else entry.stuckAt ??= clock()
     if (entry.lastWhy === norm) return false
     entry.lastWhy = norm
     note({ do: 'held-why', request_id: entry.said, session: entry.session, why: norm })
@@ -282,9 +298,10 @@ export function heldWindowQueue(folder, log, deps) {
         const res = await typeHeld(head, {
           stillActive: () => items.includes(head) && head.lost === undefined && !wantedBack.has(head),
           stillAllowed: () => canDeliver(session) && browserOk(head),
-          markTyping: logFrom => {
-            head.typing = { at: clock(), logFrom }
+          markTyping: (logFrom, words) => {
+            head.typing = { at: clock(), logFrom, words }
             persist()
+            return head.typing
           },
         })
 
@@ -320,6 +337,8 @@ export function heldWindowQueue(folder, log, deps) {
             done('unsure')
             changed()
           } else {
+            // Its window could not be looked at.
+            setWhy(head, 'access')
             done('held')
           }
         } else {
@@ -336,6 +355,7 @@ export function heldWindowQueue(folder, log, deps) {
   /** Inspect reported session rows, update block reasons, expire 24 h items, and flush FIFO head items at rest. */
   const look = rows => {
     sweep()
+    lookAgain()
     justFlushed.clear()
     const byId = new Map((rows ?? []).map(r => [r.id, r]))
     const seen = new Set()
@@ -358,5 +378,5 @@ export function heldWindowQueue(folder, log, deps) {
     return started
   }
 
-  return { hold, list, hasActive, awaitBox, recall, look, sweep }
+  return { hold, list, stuck, hasActive, awaitBox, recall, look, sweep }
 }

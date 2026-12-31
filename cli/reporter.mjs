@@ -225,9 +225,11 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
       return list
     }
     // Recalling or clearing held/expired messages never types into any window or needs an online native server, so keep `recall` open whenever held items exist.
-    const withHeldRecall = row => (say?.heldQueued(row.id).length ?? 0) > 0 && (row.ways?.recall !== true || (row.mute === 'window' && !typing()))
-      ? { ...row, ...(row.mute === 'window' && !typing() ? { mute: 'off' } : {}), ways: { ...(row.ways ?? {}), recall: true } }
-      : row
+    const withHeldRecall = row => {
+      if ((say?.heldQueued(row.id).length ?? 0) === 0) return row
+      const stuck = row.state === 'working' ? undefined : say.heldStuck(row.id)
+      return { ...row, ...(row.mute === 'window' && !typing() ? { mute: 'off' } : {}), ways: { ...(row.ways ?? {}), recall: true }, ...(stuck === undefined ? {} : { stuck }) }
+    }
     const extraWithMem = extra.map(list => withSharedMemory(list).map(withHeldRecall))
     /** Whether the owner can speak in its window, or why not. */
     const voice = ({ harness, why, pid, boxed }) => {
