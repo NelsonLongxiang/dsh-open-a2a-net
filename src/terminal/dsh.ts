@@ -72,7 +72,7 @@ export function dshOpen(host: DshHost): TerminalDeps['open'] {
     const { BashTerminalBackend } = await import(modulePath) as {
       BashTerminalBackend: new (ctx: object, config: Data) => Backend
     }
-    const guard = new Guard(binding, host.directory, folder)
+    const guard = await Guard.prepare(binding, host.directory, folder)
     let claimed = false, closing = false, released = false
     let monitor: NodeJS.Timeout | undefined
     const list = async () => {
@@ -160,6 +160,7 @@ export function dshOpen(host: DshHost): TerminalDeps['open'] {
     }, 1000)
     monitor.unref()
     const session: BashSession = {
+      nestedPty: guard.nestedPty,
       online: () => !released && online(),
       async send(text, submit) {
         const { waitReason } = data(await invoke('terminal_send', { sessionId, text, submit }))

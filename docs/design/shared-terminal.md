@@ -92,13 +92,13 @@ a2a-net terminal ledger "$ADDRESS" --member codex/2222222222222222 --limit 10
 ### 进程边界
 
 - Windows 在进程创建时就加入本终端的作业对象，监管进程握住唯一作业句柄。内存按整棵树的提交大小限制，在硬上限 95% 处提前通知。宿主退出、到时或超限都触发回收。独立控制目录只交换启动和停止状态。Git Bash 分配不到控制台时可能刚启动就退出，因此等 Bash 第一次显示提示符后才返回成功。遇到系统 Git 的控制台名额耗尽，换独立安装目录，不要关闭别人的窗口。
-- Linux 装有 `/usr/bin/bwrap` 和 `/usr/bin/script` 时把 Bash 放在独立进程号空间里。文件系统和网络保持可用，仍按无沙箱处理。此时中断操作会通过 DSH 发送 Ctrl+C 按键，让内层终端中断前台命令，避免误停外层进程。macOS 和缺这两项的 Linux 使用 DSH 的 Bash 收尾。Unix 以进程快照抽样统计整棵树的 RSS，和 Windows 作业对象的硬上限有区别。Linux 按 PID 和内核记录的启动刻度跟踪，macOS 固定为 UTC 读取启动时间。如果仍存在的 PID 全都对不上，收尾报 `cleanup-unconfirmed`。未进入进程号空间时，在两次抽样之间脱离的进程可能漏掉。
+- Linux 同时有 `/usr/bin/bwrap` 和 `/usr/bin/script` 时，每次打开前先按实际参数在独立进程号空间里试跑一次 `/bin/true`，成功才用这条路启动 Bash。文件系统和网络保持可用，仍按无沙箱处理。此时中断操作会通过 DSH 发送 Ctrl+C 按键，让内层终端中断前台命令，避免误停外层进程。macOS 以及缺组件、系统拒绝创建命名空间或探测超时（2 秒）的 Linux 直接使用 DSH 的 Bash。此时无法靠进程号空间兜底清理脱离进程树的后台任务。探测不会执行或重试用户的命令，也不需要改变系统策略。Unix 以进程快照抽样统计整棵树的 RSS，和 Windows 作业对象的硬上限有区别。Linux 按 PID 和内核记录的启动刻度跟踪，macOS 固定为 UTC 读取启动时间。如果仍存在的 PID 全都对不上，收尾报 `cleanup-unconfirmed`。未进入进程号空间时，在两次抽样之间脱离的进程可能漏掉。
 - 常规巡检连续三次取不到结果时才尝试收尾，成功一次就重新计数。确认宿主离开、达到时限或超出内存限制时立即处理。DSH 报已关闭后还会核对收尾证据。发现残留返回 `cleanup-unconfirmed`，可观测的残留只返回进程号和程序名。无法取得可靠结果也不报正常结束。禁止按名称、用户名或全局 PID 范围杀进程。
 
 ### 可复跑检查
 
 - `pnpm typecheck`、`pnpm verify:docs`、`pnpm verify -- node node_modules/vitest/vitest.mjs run tests/unit/terminal- tests/wire/terminal.spec.ts tests/wire/route-admission-1450.spec.ts`。合入前在合成树跑完整 `pnpm verify`。
-- 有已构建的 DSH 时，先 `pnpm build`，再运行 `pnpm verify -- node scripts/verify-shared-terminal.mjs <DSH 的 packages 绝对路径> [Git Bash 绝对路径] [Python 绝对路径]`。后两项仅 Windows 需要。脚本只建一次性宿主，用受控模型比较空白组和操作组的事件及模型输入，不连接在用宿主。在装有 bubblewrap、script 和 Python 3 的 Linux 上，还会从宿主分别核对 `nohup` 和两次 fork 加 `setsid` 的进程在关停前后是否存在。
+- 有已构建的 DSH 时，先 `pnpm build`，再运行 `pnpm verify -- node scripts/verify-shared-terminal.mjs <DSH 的 packages 绝对路径> [Git Bash 绝对路径] [Python 绝对路径]`。后两项仅 Windows 需要。脚本只建一次性宿主，用受控模型比较空白组和操作组的事件及模型输入，不连接在用宿主。同一脚本适配 DSH `0.2.2-rc.5`、`0.3.0-rc.5` 和 `0.4.0-rc.2`，按实际模块及服务接口选择插件和创建会话的方式。Linux 上会打印本次实际启动方式。只有使用独立进程号空间且装有 Python 3 时，才会从宿主分别核对 `nohup` 和两次 fork 加 `setsid` 的进程在关停前后是否存在。
 - 脚本还会启动专用的 MCP 写入进程，在它查看长命令时尝试接手，再强制结束这个子进程，保留登记。只推进宿主的空闲计时，验证 599 秒拒绝、600 秒允许、同一个 Bash 中的任务自然完成，旧持键人的拒答与账本相符。
 
 ## 账本

@@ -16,6 +16,8 @@ export class TerminalOpenFailure extends Error {
   constructor(readonly cleanup: End) { super('shared terminal cleanup unconfirmed') }
 }
 export interface BashSession {
+  /** Local diagnostic only. The verification script must not test detached children on an unwrapped PTY. */
+  readonly nestedPty?: boolean
   online(): boolean
   send(text: string, submit: boolean): Promise<string>
   interrupt(): Promise<void>

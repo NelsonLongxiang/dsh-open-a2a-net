@@ -119,23 +119,30 @@ async function exercise(ctx, agent, resumeStream) {
   const identity = writer(), a = identity.handle
   let elapsed = 0
   const binding = { agent: agent.id, root: disk, gitBash, python, backend: resolveHost('dsh-terminal-bash'), lifetimeMs: 45_000, memoryMiB: 256 }
+  const open = dshOpen({
+    context: ctx, directory: join(temp, 'jobs'),
+    tools: () => ({
+      execute(input) {
+        const pending = ctx.tools.execute(input)
+        if (input.calls[0].name === 'terminal_send') resumeStream()
+        return pending
+      },
+    }),
+    registry: () => replaced ? { list: owner => ctx.terminals.list(owner).map(row => ({ ...row, type: 'shell' })) } : ctx.terminals,
+    agent: (t, id) => t === team && id === agent.id ? agent : undefined,
+  })
+  let nestedPty = false
   const service = new TerminalService({
     ledger: join(temp, 'ledger.sqlite'), policy: () => ({ on: true, sandboxed: false, trusted: new Set([a, b]), binding }),
     idleClock: () => elapsed,
     admits: (t, actor) => t === team && [a, b].includes(actor.handle),
     present: (t, handle) => t === team && (handle === b || !!identity.deposits.get(handle)),
-    open: dshOpen({
-      context: ctx, directory: join(temp, 'jobs'),
-      tools: () => ({
-        execute(input) {
-          const pending = ctx.tools.execute(input)
-          if (input.calls[0].name === 'terminal_send') resumeStream()
-          return pending
-        },
-      }),
-      registry: () => replaced ? { list: owner => ctx.terminals.list(owner).map(row => ({ ...row, type: 'shell' })) } : ctx.terminals,
-      agent: (t, id) => t === team && id === agent.id ? agent : undefined,
-    }),
+    async open(...args) {
+      const bash = await open(...args)
+      nestedPty = bash.nestedPty === true
+      if (process.platform === 'linux') console.log('DSH launch mode: ' + (nestedPty ? 'PID namespace' : 'plain Bash'))
+      return bash
+    },
   })
   const call = async (handle, act, args) => {
     const result = await service.request({ handle, publicKey: 'fixture' }, { act, requestId: randomUUID(), ...args })
@@ -207,7 +214,7 @@ async function exercise(ctx, agent, resumeStream) {
     await until(() => existsSync(join(disk, 'continued')) && readFileSync(join(disk, 'continued'), 'utf8').trim() === rows[1], 'the same Bash after Ctrl+C')
     assert(!existsSync(join(disk, 'completed')))
     console.log('Foreground interrupted. The same Bash continued with its original variable.')
-    if (process.platform === 'linux' && existsSync('/usr/bin/bwrap') && existsSync('/usr/bin/script') && existsSync('/usr/bin/python3')) {
+    if (nestedPty && existsSync('/usr/bin/python3')) {
       // Both escape ordinary foreground job control. Both self-expire even if a broken implementation fails here.
       writeFileSync(join(disk, 'fork.py'), [
         'import os, time', 'if os.fork(): os._exit(0)', 'os.setsid()', 'if os.fork(): os._exit(0)',
@@ -270,8 +277,11 @@ async function run(active) {
   }
   try {
     await plug((await direct('llm/llm')).default)
-    for (const name of ['dsh-session', 'dsh-session-projection', 'dsh-system-prompt', 'dsh-tools']) await plug((await lib(name)).default)
-    await plug(await direct('core/tool-executor-native'))
+    // Use the built entry points. A checkout's source version can be newer than its installed host.
+    const split = existsSync(path('core/tool-registry-native/lib/index.js'))
+    const sessions = split ? ['dsh-session-data-persisted', 'dsh-session-store'] : ['dsh-session']
+    for (const name of [...sessions, 'dsh-session-projection', 'dsh-system-prompt', 'dsh-tools']) await plug((await lib(name)).default)
+    await plug(await direct(split ? 'core/tool-registry-native' : 'core/tool-executor-native'))
     await plug((await lib('dsh-agent')).default)
     ctx.provide('workingDirectory', { defaultDirectory: disk, get: () => disk, ensure: async () => disk })
     await plug((await lib('dsh-terminal')).default)
@@ -281,7 +291,11 @@ async function run(active) {
     await plug(await direct('experimental/tool-terminal'), { enableRunInBackground: false })
     await plug((await direct('core/agent-loop')).default, { agents: [] })
     ctx.llm.registerAdapter(['fixture'], new OfflineModel())
-    agent = await ctx.agentLoop.create('test-owner', { provider: 'fixture', model: 'fixture' }, { cwd: disk })
+    const sessionId = 'test-owner', agentOptions = { provider: 'fixture', model: 'fixture' }, meta = { cwd: disk }
+    const loop = ctx.get('agentLoop')
+    agent = typeof loop?.create === 'function'
+      ? await loop.create(sessionId, agentOptions, meta)
+      : (await ctx.agents.create({ sessionId, agentOptions, meta })).agent
     const talk = text => agent.followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }))
     const events = () => agent.session.snapshotEvents()
     talk('explicit first turn')

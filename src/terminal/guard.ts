@@ -1,4 +1,6 @@
 /** A DSH terminal-bash launch specification and lifecycle observations. No PTY or general shell runner here. */
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
@@ -7,17 +9,35 @@ import { ProcessFamily, linuxBirth, processSnapshot } from './processes.ts'
 import type { End } from './ledger.ts'
 import type { Binding } from './settings.ts'
 
+const run = promisify(execFile)
+const wrap = ['/usr/bin/bwrap', '--unshare-pid', '--die-with-parent', '--new-session', '--bind', '/', '/',
+  '--dev-bind', '/dev', '/dev', '--proc', '/proc', '--'] as const
+
+/** A distro may ship bwrap but deny user namespaces. Only probe a fixed no-op, never replay the user's command. */
+async function canWrap(): Promise<boolean> {
+  if (process.platform !== 'linux' || !existsSync(wrap[0]) || !existsSync('/usr/bin/script')) return false
+  try {
+    await run(wrap[0], [...wrap.slice(1), '/bin/true'], {
+      timeout: 2000, maxBuffer: 16_384, env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' },
+    })
+    return true
+  } catch { return false }
+}
+
 export class Guard {
   readonly shellPath: string
   readonly shellArgs: string[]
-  readonly nestedPty = process.platform === 'linux' && existsSync('/usr/bin/bwrap') && existsSync('/usr/bin/script')
   private readonly control?: string
   private readonly until: number
   private family?: ProcessFamily
   private startup?: Set<number>
   private observed?: boolean
 
-  constructor(private readonly binding: Binding, directory: string, folder: string) {
+  static async prepare(binding: Binding, directory: string, folder: string): Promise<Guard> {
+    return new Guard(binding, directory, folder, await canWrap())
+  }
+
+  constructor(private readonly binding: Binding, directory: string, folder: string, readonly nestedPty = false) {
     this.until = performance.now() + binding.lifetimeMs
     if (process.platform === 'linux' || process.platform === 'darwin') {
       // Do not read or append to the host user's interactive shell history. Keep DSH's prompt markers.
@@ -27,8 +47,7 @@ export class Guard {
       const bash = ['/bin/bash', '--noprofile', '--norc', '-i']
       // PID namespace only. The filesystem and network are still the user's, so the trust policy stays on.
       this.shellArgs = this.nestedPty
-        ? [...env, '/usr/bin/bwrap', '--unshare-pid', '--die-with-parent', '--new-session', '--bind', '/', '/',
-          '--dev-bind', '/dev', '/dev', '--proc', '/proc', '--', '/usr/bin/script', '-qfec', bash.join(' '), '/dev/null']
+        ? [...env, ...wrap, '/usr/bin/script', '-qfec', bash.join(' '), '/dev/null']
         : [...env, ...bash]
       return
     }

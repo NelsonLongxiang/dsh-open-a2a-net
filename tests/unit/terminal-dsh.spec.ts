@@ -11,7 +11,7 @@ const guard = vi.hoisted(() => ({
 }))
 vi.mock('../../src/terminal/guard.ts', () => ({
   Guard: class {
-    constructor() { Object.assign(this, guard) }
+    static async prepare() { return guard }
   },
 }))
 
