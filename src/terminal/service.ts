@@ -47,6 +47,7 @@ interface Live {
   wait?: string
   initial?: Promise<void>
   initialOutcome?: 'sent' | 'uncertain'
+  retry?: NodeJS.Timeout
 }
 const no = () => refused('not-found')
 const notice = '这里没有隔离'
@@ -337,7 +338,16 @@ export class TerminalService {
       t.state = { ...t.state, over: true }
     } else this.incidents.delete(address)
     // Keep a failed close retryable, but never send more keys to it or request another screen.
-    if (end.reason !== 'cleanup-unconfirmed' || !t.bash.online()) this.live.delete(address)
+    if (end.reason !== 'cleanup-unconfirmed' || !t.bash.online()) {
+      clearTimeout(t.retry)
+      this.live.delete(address)
+    } else if (!this.disposed && (reason?.reason === 'deadline' || reason?.reason === 'memory')) {
+      // The monitor has stopped. Enforce its limit until DSH releases this PTY, one queued close at a time.
+      clearTimeout(t.retry)
+      t.retry = setTimeout(() => {
+        if (!this.disposed) void this.enqueue(address, () => this.end(address, t, reason)).catch(() => {})
+      }, 3000).unref()
+    }
     if (screen) {
       this.lastScreens.set(address, screen)
       if (this.lastScreens.size > maxActive) this.lastScreens.delete(this.lastScreens.keys().next().value!)
@@ -348,6 +358,7 @@ export class TerminalService {
 
   async dispose(): Promise<void> {
     this.disposed = true
+    for (const t of this.live.values()) clearTimeout(t.retry)
     await Promise.all(this.queues.values())
     await Promise.allSettled([...this.live].map(([address, t]) => this.enqueue(address, () => this.end(address, t, { reason: 'host-gone' }))))
     this.lastScreens.clear()

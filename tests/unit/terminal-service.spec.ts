@@ -117,6 +117,51 @@ describe('terminal runtime and handoff boundaries', () => {
     expect(JSON.stringify(result)).not.toContain('private error')
   })
 
+  it.each(['deadline', 'memory'] as const)('retries %s cleanup without a caller and releases the member only after confirmation', async reason => {
+    const f = setup()
+    await f.start()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      f.bash.close.mockRejectedValueOnce(Error('busy')).mockResolvedValueOnce({ reason: 'cleanup-unconfirmed' })
+      f.exit({ reason, exitCode: 17 })
+      expect(await f.call(B, 'read')).toMatchObject({ reason: 'cleanup-unconfirmed', running: false })
+      expect(await f.call(A, 'type', { epoch: 1, seq: 1, text: 'no' })).toMatchObject({ code: 'over' })
+      await vi.advanceTimersByTimeAsync(2999)
+      expect(f.bash.close).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(f.bash.close).toHaveBeenCalledTimes(2)
+      expect(f.hosts()).toBe(true)
+      await vi.advanceTimersByTimeAsync(3000)
+      expect(f.hosts()).toBe(false)
+      expect(await f.call(B, 'read')).toMatchObject({ reason, exitCode: 17, screen: f.screen })
+      await vi.advanceTimersByTimeAsync(9000)
+      expect(f.bash.close).toHaveBeenCalledTimes(3)
+      expect(f.bash.read).toHaveBeenCalledTimes(1)
+      expect(f.bash.send).not.toHaveBeenCalled()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally { vi.useRealTimers() }
+  })
+
+  it.each(['stop', 'dispose', 'released'])('cancels automatic cleanup after %s', async action => {
+    const f = setup()
+    await f.start()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      f.bash.close.mockResolvedValue({ reason: 'cleanup-unconfirmed' })
+      if (action === 'released') f.bash.online.mockReturnValue(false)
+      f.exit({ reason: 'deadline' })
+      expect(await f.call(B, 'read')).toMatchObject({ reason: 'cleanup-unconfirmed' })
+      if (action === 'stop') {
+        f.bash.close.mockResolvedValueOnce({ reason: 'closed' })
+        expect(await f.call(A, 'stop')).toMatchObject({ reason: 'closed' })
+      } else if (action === 'dispose') await f.restart()
+      expect(vi.getTimerCount()).toBe(0)
+      await vi.advanceTimersByTimeAsync(9000)
+      expect(f.bash.close).toHaveBeenCalledTimes(action === 'released' ? 1 : 2)
+      expect(f.hosts()).toBe(false)
+    } finally { vi.useRealTimers() }
+  })
+
   it('makes failed cleanup take precedence over a deadline; retrying stop needs a fresh UUID', async () => {
     const f = setup()
     await f.start()

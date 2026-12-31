@@ -95,7 +95,9 @@ export function dshOpen(host: DshHost): TerminalDeps['open'] {
           const current = await list()
           if (current) {
             if (end.reason === 'closed') end = exitStatus(current) ?? end
-            await invoke('terminal_close', { sessionId })
+            // DSH can remove the PTY but lose the reply. Require both live lists below and the guard's
+            // process check even when a close returns an error. Never retry by session ID alone.
+            await invoke('terminal_close', { sessionId }).catch(() => {})
           }
           const after = host.registry()
           if (!after || after.list(agent).some(matches) || await list()) throw Error()

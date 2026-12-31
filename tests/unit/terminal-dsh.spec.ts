@@ -30,7 +30,7 @@ function setup() {
   const backend = join(root, 'backend.mjs')
   writeFileSync(backend, 'export class BashTerminalBackend { async spawn() { return {} } }')
   const owner = {}, ended = vi.fn(), unregistered = vi.fn()
-  const settings = { allowed: true, online: true, lostOpen: false, failClose: false, unreadable: false }
+  const settings = { allowed: true, online: true, lostOpen: false, failClose: false, lostClose: false, unreadable: false }
   const others = { sessionId: 'pty-2', type: 'shell' }
   const rows: Array<{ sessionId: string; type: string }> = [others]
   type Registry = NonNullable<ReturnType<DshHost['registry']>>
@@ -60,6 +60,7 @@ function setup() {
         case 'terminal_close':
           if (settings.failClose) throw Error('close refused')
           rows.splice(rows.findIndex(r => r.sessionId === args.sessionId), 1)
+          if (settings.lostClose) throw Error('lost the reply after removing the PTY')
           return reply({})
         case 'terminal_send': return reply({ waitReason: 'stdin_read' })
         case 'terminal_signal': return reply({ delivered: true })
@@ -108,6 +109,18 @@ describe('shared terminal over DSH Tools', () => {
     await expect(f.open()).rejects.toMatchObject({ cleanup: { reason: 'cleanup-unconfirmed' } })
     expect(f.calls).toContain('terminal_close')
     expect(f.unregistered).toHaveBeenCalledTimes(1)
+  })
+
+  it('rechecks DSH and the guard immediately when the close reply is lost', async () => {
+    const f = setup(), t = await f.open()
+    f.settings.lostClose = true
+    const left = { reason: 'cleanup-unconfirmed', leftovers: [{ pid: 45, name: 'worker' }] }
+    guard.confirm.mockResolvedValueOnce(left)
+    expect(await t.close()).toEqual(left)
+    expect(f.calls.slice(-2)).toEqual(['terminal_close', 'terminal_list'])
+    expect(t.online()).toBe(false)
+    expect(guard.release).toHaveBeenCalledTimes(1)
+    expect(f.rows).toEqual([f.others])
   })
 
   it('lets the caller retry a failed close and reports surviving processes after a successful close', async () => {

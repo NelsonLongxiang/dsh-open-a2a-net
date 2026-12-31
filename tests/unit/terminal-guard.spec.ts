@@ -4,12 +4,12 @@ import { tmpdir } from 'node:os'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mkdtempSync } from '../temp-dirs.ts'
 import { Guard } from '../../src/terminal/guard.ts'
-import { ProcessFamily, processSnapshot } from '../../src/terminal/processes.ts'
+import { ProcessFamily, linuxBirth, processSnapshot } from '../../src/terminal/processes.ts'
 
-vi.mock('../../src/terminal/processes.ts', async importOriginal => ({
-  ...await importOriginal<typeof import('../../src/terminal/processes.ts')>(),
-  processSnapshot: vi.fn(),
-}))
+vi.mock('../../src/terminal/processes.ts', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../src/terminal/processes.ts')>()
+  return { ...actual, processSnapshot: vi.fn(), linuxBirth: vi.fn(actual.linuxBirth) }
+})
 
 const at = 'Thu Dec 31 22:01:02 2026'
 const shifted = 'Thu Dec 31 23:01:02 2026'
@@ -32,6 +32,16 @@ it('cannot prove cleanup when every remaining PID has a different wall-clock bir
 })
 
 describe.skipIf(process.platform === 'win32')('DSH Unix guard', () => {
+  it('never confirms a clean stop when all surviving PID identities change between stop and confirmation', async () => {
+    const guard = new Guard(binding, '/', '/')
+    await guard.ready(pid)
+    const end = await guard.stop()
+    // A shifted ps birth on BSD, or a reused PID with different boot ticks on Linux.
+    snapshot.mockResolvedValue(row(shifted))
+    if (process.platform === 'linux') vi.mocked(linuxBirth).mockReturnValueOnce('999999999999999')
+    expect(await guard.confirm(end)).toEqual({ reason: 'cleanup-unconfirmed' })
+  })
+
   it('expires by elapsed time despite either direction of wall clock adjustment', async () => {
     const guard = new Guard(binding, '/', '/')
     await guard.ready(pid)
