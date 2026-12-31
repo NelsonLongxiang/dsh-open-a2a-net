@@ -256,7 +256,7 @@ import {registerReceiptCapacityFace} from './faces/receipt-capacity.ts'
 import { cut, SidebarSends, type SidebarSend } from './sidebar-sends.ts'
 import { KeptWords, type KeptWord } from './kept-words.ts'
 import { keptKey, wordsFor, type QueueDeps, type QueuedWords } from './user-session-queue.ts'
-import { SessionResets, type ModelChoice, type ResetAgent, type ResetGoals, type ResetPlugin, type SessionReset } from './user-session-reset.ts'
+import { SessionResets, type HostSchedules, type ModelChoice, type ResetAgent, type ResetGoals, type ResetPlugin, type SessionReset } from './user-session-reset.ts'
 import { SessionFile } from './session-file.ts'
 import { PI_PLATFORM, piDeliverable, piSeatAdmission } from './superagent/platforms/pi.ts'
 import { cancelAgentTurn, memberTurnFrom, personMessageFrom, selectSessionModel, stageCardFiles } from './superagent/session-reads.ts'
@@ -827,14 +827,16 @@ export function apply(ctx: Context, bootConfig: Config): void {
   const onScheduleResolve = ctx.on.bind(ctx) as (name: 'schedule/resolve-agent', handler: (id: string, next: () => Promise<Agent>) => Promise<Agent>) => unknown
   onScheduleResolve('schedule/resolve-agent', async (id, next) => {
     if (memberAcceptState(String(id)) === false) throw Error(MEMBER_ACCEPT_REFUSAL)
-    // A reminder that comes due while its session is being reset goes to it afterwards; as long as nothing may be said to the session it stays due.
-    await resets?.over(String(id))
+    // Nobody waits here: the host sees to one schedule after the other, and whoever stops some would wait as well, the reset among them.
+    // A reminder that comes due while its session is being reset is given afterwards (`SessionResets.remind`).
+    if (resets?.over(String(id)) !== undefined) throw Error('its session is being reset: a reminder that is due is given afterwards')
+    // As long as nothing may be said to the session as a reset left it, a reminder stays due.
     if (resets?.shut(String(id)) === true) await materializeOnce(String(id))
     return await next()
   })
   /** The owner's resets of sessions. */
   let resets: SessionResets | undefined
-  // A session whose schedules stay as they are may be reset: the plugin that does it takes every schedule for an obstacle.
+  // The schedules of a session stay as they are when it is reset: the plugin that does it is told of none of them (`SessionResets.unseen`).
   type Activity = { readonly kind: string; readonly items: ReadonlyArray<{ readonly label?: string }> }
   const onSessionActivity = ctx.on.bind(ctx) as (name: 'workspace/session-activity', handler: (of: { readonly sessionId: string }, next: () => Promise<readonly Activity[]>) => Promise<readonly Activity[]>, options: { readonly prepend: true }) => unknown
   onSessionActivity('workspace/session-activity', async ({ sessionId }, next) => {
@@ -2834,6 +2836,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     moving: id => wakeCoordinator.hasInFlight(id),
     mayNotLoad: id => { const admission = wakeCoordinator.check(id); return admission.allow ? undefined : refusedWake(admission.reason, admission.detail) },
     activity: async id => await (ctx.waterfall.bind(ctx) as unknown as (name: 'workspace/session-activity', of: { readonly sessionId: string }, last: () => Promise<readonly Activity[]>) => Promise<readonly Activity[]>)('workspace/session-activity', { sessionId: id }, async () => []),
+    schedules: () => { const service = ctx.get('schedule' as never) as (HostSchedules & { readonly [original: symbol]: HostSchedules | undefined }) | undefined; return service?.[cordisSymbols.original] ?? service },
     projections: async (id, opts) => {
       const liveAgent = ctx.get('agents')?.get(SessionId(id))
       if (liveAgent === undefined && opts?.allowCache === true) {

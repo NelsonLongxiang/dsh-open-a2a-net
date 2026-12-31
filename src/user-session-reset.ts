@@ -1,8 +1,8 @@
 /**
  * A session emptied in place, at its owner's word (#951): the same id goes on with a short account of its last turns.
- * The host's plugin for resets does that, and it knows of the log alone. What hangs on the session is seen to here: its schedules
- * stay as they are, what comes for it meanwhile waits, and its model, what it may do, its plan mode, its goal and the words
- * that waited for it are put back. What could not be put back is named, with what it was.
+ * The host's plugin for resets does that. What hangs on the session is seen to here: its schedules stay as they are, what comes
+ * for it meanwhile waits, and its model, what it may do, its plan mode, its goal and the words that waited for it are put back.
+ * What could not be put back is named, with what it was.
  * @module @nelsonlongxiang/dsh-open-a2a-net/user-session-reset
  */
 import { AsyncLocalStorage } from 'node:async_hooks'
@@ -40,8 +40,10 @@ export interface SessionReset {
   readonly endedAt?: number | undefined
   /** Taking the waiting words back, emptying the log, putting back what hung on it; then over, or broken off. */
   readonly step: 'words' | 'log' | 'back' | 'done' | 'failed'
-  /** The session that has the log as it was. */
+  /** The session that got the log as it was: another one than before says that the log was emptied. */
   readonly backup?: string
+  /** The host's plugin has deleted that session again (it does from 0.13.11 on): the log as it was is in the plugin's own folder alone. */
+  readonly backupDeleted?: true | undefined
   /** The log was too large for that: the backup has only its beginning, and the host's plugin keeps the whole in its own folder. */
   readonly backupCut?: true | undefined
   /** Somebody had stopped it: it rests since then, until something new is said to it. */
@@ -57,10 +59,15 @@ export interface Missing { readonly what: 'model' | 'permission' | 'plan' | 'goa
 
 export interface ResetPlugin {
   sessionResetDryRun(id: string): Promise<{ readonly canReset?: unknown; readonly blockedReason?: unknown; readonly totalTurns?: unknown; readonly messages?: unknown; readonly k?: unknown }>
-  sessionResetExecute(asked: { readonly sessionId: string; readonly confirmShortId: string }): Promise<{ readonly forkId?: unknown; readonly backupTrimmedToSeq?: unknown; readonly releaseWarning?: unknown }>
+  sessionResetExecute(asked: { readonly sessionId: string; readonly confirmShortId: string }): Promise<{ readonly forkId?: unknown; readonly backupTrimmedToSeq?: unknown; readonly backupDeleted?: unknown; readonly releaseWarning?: unknown }>
   /** The resets of a session that it did not end, and putting the log back as it was before one of them. */
   sessionResetRecoveryStatus(id: string): Unfinished | Promise<Unfinished>
   sessionResetResume(asked: { readonly sessionId: string; readonly confirmShortId: string; readonly operationId: string }): Promise<unknown>
+}
+/** The host's schedules, as far as a reset has to do with them. */
+export interface HostSchedules {
+  catalog(...asked: readonly unknown[]): Promise<ReadonlyArray<{ readonly id?: unknown; readonly title?: unknown; readonly status?: unknown; readonly scheduledAt?: unknown; readonly updatedAt?: unknown; readonly target?: { readonly sessionId?: unknown } }>>
+  edit(change: object, by: string): Promise<unknown>
 }
 interface Unfinished { readonly operations?: ReadonlyArray<{ readonly operationId: string }>; readonly issues?: readonly unknown[] }
 /** The slice of a loaded session this needs. */
@@ -92,6 +99,8 @@ export interface SessionResetDeps {
   mayNotLoad(id: string): NotWoken | undefined
   /** What the host says goes on in a session, the schedules that will wake it among it. */
   activity(id: string): Promise<ReadonlyArray<{ readonly kind: string; readonly items: ReadonlyArray<{ readonly label?: string }> }>>
+  /** The host's service of schedules, if it has one: the object itself, not what the host hands out for it. */
+  schedules(): HostSchedules | undefined
   /** What the host derives from a session's log, loaded or not, and whether somebody stopped it (`stopped`). */
   projections(id: string, opts?: { readonly allowCache?: boolean }): Promise<Readonly<Record<string, unknown>>>
   /** Called after `look` finishes so cold-read caches populated by the host or reset plugin are dropped right away. */
@@ -162,8 +171,10 @@ const LEFT = (globalThis as unknown as Record<symbol, WeakMap<ResetAgent, string
 interface Unwanted { readonly kept: readonly KeptWord[]; readonly queued: ReadonlySet<string> | undefined }
 
 export class SessionResets {
-  /** The session the plugin works on at our word, for whatever is asked in the course of it. */
-  private readonly emptying = new AsyncLocalStorage<string>()
+  /** The session the plugin works on at our word, for whatever is asked in the course of it. What it began there and left behind goes on with this: `over` says that it no longer counts. */
+  private readonly emptying = new AsyncLocalStorage<{ readonly id: string; over?: true }>()
+  /** The lists of schedules that resets pass over just now: how many do, and how each is made what it was. */
+  private readonly passed = new Map<HostSchedules, { by: number; readonly undo: () => void }>()
   private readonly running = new Map<string, Promise<void>>()
 
   constructor(private readonly d: SessionResetDeps) {
@@ -177,7 +188,7 @@ export class SessionResets {
   restsSince(id: string): number | undefined { return this.d.last.get(id)?.restsSince }
 
   /** Whether the plugin is asking what goes on in this session, for a reset of ours: its schedules stay, so they are no obstacle. */
-  asks(id: string): boolean { return this.emptying.getStore() === id }
+  asks(id: string): boolean { const part = this.emptying.getStore(); return part?.id === id && part.over !== true }
 
   /** Whether a reset left the session so that nothing is to be said to it. */
   shut(id: string): boolean { return this.d.last.get(id)?.shut === true || this.left(id) !== undefined }
@@ -268,7 +279,10 @@ export class SessionResets {
     this.running.set(id, this.run(id, words === 'drop').then(() => { this.note(id, { step: 'done' }) }, (error: unknown) => {
       this.note(id, { step: 'failed', error: reason(error) })
       d.warn(`a2a: the reset ${reset.operation} of a session failed: ${reason(error)}`)
-    }).finally(() => { this.running.delete(id) }))
+    }).finally(() => {
+      this.running.delete(id)
+      void this.remind(id).catch((error: unknown) => { d.warn(`a2a: the host was not asked for the reminders that came due during a reset: ${reason(error)}`) })
+    }))
     return reset
   }
 
@@ -293,7 +307,7 @@ export class SessionResets {
       const rests = (): Partial<SessionReset> => ({ restsSince: hangs.stopped ? Date.now() : undefined })
       // Until it is known what the session is now, nobody says anything to it: not after a stop of the host either.
       this.note(id, { step: 'log', shut: true, ...rests() }); missing()
-      const { failed, stays } = await this.emptying.run(id, () => this.empty(plugin, id, rests))
+      const { failed, stays } = await this.unseen(id, () => this.empty(plugin, id, rests))
       this.note(id, { shut: undefined })
       if (failed === undefined) {
         // It gets these from here, or they are named: nothing of before is said to it later by itself.
@@ -327,6 +341,36 @@ export class SessionResets {
     return { ...hangs, nextStep: hangs.nextStep.filter(stays), nextTurn: hangs.nextTurn.filter(stays) }
   }
 
+  /**
+   * Have the plugin do its part, told of none of the session's schedules: neither by what goes on there (`asks`) nor by the host's list of them.
+   * An older one takes any for an obstacle. From 0.13.10 on it would stop them all and start them anew: their next times would be counted from then.
+   */
+  private async unseen<T>(id: string, work: () => Promise<T>): Promise<T> {
+    const part: { readonly id: string; over?: true } = { id }, host = this.d.schedules(), list = host && (this.passed.get(host) ?? this.passOver(host))
+    if (list !== undefined) list.by++
+    try { return await this.emptying.run(part, work) } finally { part.over = true; if (list !== undefined && --list.by === 0) { this.passed.delete(host!); list.undo() } }
+  }
+
+  /** Has the host's list of schedules leave out those of a session for the plugin that resets it, and for nobody else. */
+  private passOver(host: HostSchedules): { by: number; readonly undo: () => void } {
+    const { catalog } = host, own = Object.hasOwn(host, 'catalog')
+    const passes: HostSchedules['catalog'] = async (...asked) => (await catalog.apply(host, [...asked])).filter(({ target }) => !this.asks(String(target?.sessionId)))
+    host.catalog = passes
+    // Unless somebody has laid another one over it since, which goes on with this one: that passes over nothing by then.
+    const list = { by: 0, undo: () => { if (host.catalog !== passes) return; if (own) host.catalog = catalog; else delete (host as Partial<HostSchedules>).catalog } }
+    this.passed.set(host, list)
+    return list
+  }
+
+  /**
+   * Have the host give a reminder that came due during the reset. It was refused, and is tried again when the host next looks at its schedules,
+   * which may take until another one is due: it looks at once when one is changed, here to the title it has. Whoever has changed it since did the same.
+   */
+  private async remind(id: string): Promise<void> {
+    const host = this.d.schedules(), due = (await host?.catalog())?.find(({ target, status, scheduledAt }) => target?.sessionId === id && status === 'active' && Date.parse(String(scheduledAt)) <= Date.now())
+    if (due !== undefined) await host!.edit({ id: due.id, action: 'update', expectedUpdatedAt: due.updatedAt ?? null, patch: { title: due.title } }, id)
+  }
+
   /** Have the plugin empty the log. @returns `failed` when it could not and the log is as it was; `stays` when the host did not let go of the session as it was built for this. Throws when there is no saying what the session is now. */
   private async empty(plugin: ResetPlugin, id: string, rests: () => Partial<SessionReset>): Promise<{ readonly failed?: { readonly error: unknown }; readonly stays?: string }> {
     const asked = { sessionId: id, confirmShortId: id.slice(8, 16) }
@@ -337,7 +381,7 @@ export class SessionResets {
       for (const { operationId } of operations) await plugin.sessionResetResume({ ...asked, operationId })
       return { failed: { error: operations.length > 0 ? new Error(`it did not go through, and the log was put back as it was (operation ${operations[0]!.operationId} of the reset plugin)`) : error } }
     }
-    this.d.emptied(id); this.note(id, { step: 'back', backup: String(done.forkId), backupCut: done.backupTrimmedToSeq !== undefined || undefined, ...rests() })
+    this.d.emptied(id); this.note(id, { step: 'back', backup: String(done.forkId), backupCut: done.backupTrimmedToSeq !== undefined || undefined, backupDeleted: done.backupDeleted === true || undefined, ...rests() })
     return done.releaseWarning !== undefined ? { stays: String(done.releaseWarning) } : {}
   }
 

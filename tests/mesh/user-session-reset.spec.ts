@@ -3,7 +3,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, it, onTestFinished, vi } from 'vitest'
-import { symbols, type Context } from '@deepseek-ai/cordis'
+import { Service, symbols, type Context } from '@deepseek-ai/cordis'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import { postJson, runContext, tmpHome, warned } from './harness.ts'
 import { NodeStore } from '../../src/node-store.ts'
@@ -117,7 +117,7 @@ function takesTurns({ has: { agent }, rules }: Resettable) {
 const SLEPT = 'said while it slept', REMINDED = expect.stringContaining('o/r#172')
 /** What whoever speaks to it hears as long as a reset leaves it so. */
 const SHUT = { code: 'not-live', why: 'reset', error: 'nothing is said to the session as its last reset left it; a2a/plugin.log on the host says why', next: 'have the owner look in the host whether its last reset is over: one that is not is ended in the dialog of the reset plugin there; else retry. GET /__dsh_a2a/user/session/reset?id=<id> says it too, to a delegate that may reset (session.reset)' }
-const SINCE = '2026-12-01T00:00:00.000Z', OWED = { state: 'closed', remind_pending: true }, UNFINISHED = async () => ({ operations: [{ operationId: 'o1' }], issues: [] })
+const SINCE = '2026-12-01T00:00:00.000Z', LATER = '2096-12-01T00:00:00.000Z', OWED = { state: 'closed', remind_pending: true }, UNFINISHED = async () => ({ operations: [{ operationId: 'o1' }], issues: [] })
 const file = (home: string, name: string, content: object): void => { writeFileSync(join(home, 'a2a', name), JSON.stringify(content)) }
 /** The session carries a node, which waits for this on GitHub, or has something to tell about it. */
 const onGitHub = (home: string, task: object): void => { file(home, 'node-tasks.json', { tasks: { chief: [{ ref: 'o/r#172', check: 'ok', since: SINCE, ...task }] } }) }
@@ -168,7 +168,7 @@ it('puts back a team\'s words about a ticket whatever becomes of the others: the
   await h.reset({ queue: 'drop' }); expect(await h.over()).toMatchObject({ step: 'done', missing: [] }); expect(h.has.heard()).toEqual([card])
 })
 
-it('has what comes for the session meanwhile wait, and a reminder that is due', async () => {
+it('has what comes for the session meanwhile wait, and has nobody wait who asks for it to remind it', async () => {
   const h = await resettable(), told: string[] = [], empty = h.plugin.sessionResetExecute.getMockImplementation()!
   let go = (): void => {}
   h.plugin.sessionResetExecute.mockImplementationOnce(async asked => { const done = await empty(asked); await new Promise<void>(open => { go = open }); return done })
@@ -176,14 +176,14 @@ it('has what comes for the session meanwhile wait, and a reminder that is due', 
   await until(async () => { expect(await h.look()).toEqual({ status: 200, ok: true, id: HAS, can: false, code: 'resetting', error: expect.any(String), next: expect.stringContaining('how far'), last: expect.objectContaining({ step: 'log' }) }) })
   expect(await h.reset({ queue: 'keep' })).toMatchObject({ status: 409, code: 'resetting' })
   const work = h.node.ctx.tools.get('a2a_route')!.execute({ team: 'dsh/bbbbbbbb', message: 'count the boxes', async: true }, runContext(h.asks.agent as never)) as Promise<Record<string, unknown>>
-  const waits = due(h, HAS, told); await due(h, ASKS, told); await until(() => { expect(h.plugin.sessionResetExecute).toHaveBeenCalledTimes(1) })
+  await expect(due(h, HAS, told)).rejects.toThrow('being reset'); await due(h, ASKS, told); await until(() => { expect(h.plugin.sessionResetExecute).toHaveBeenCalledTimes(1) })
   expect(told).toEqual([ASKS]); expect(h.controller.resolveAgent).not.toHaveBeenCalled(); expect(h.has.heard()).toEqual([])
   // It is loaded, and has not got back what it had: nobody gets a word in.
   h.llm.resolveCallConfig.mockImplementationOnce(() => { const open = go; return new Promise<void>(done => { go = () => { open(); done() } }) })
   go(); await until(() => { expect(h.llm.resolveCallConfig).toHaveBeenCalled() }); const late = h.node.ctx.tools.get('a2a_route')!.execute({ team: 'dsh/bbbbbbbb', message: 'and the lids', async: true }, runContext(h.asks.agent as never))
-  await new Promise(done => { setTimeout(done, 50) }); expect(h.has.heard()).toEqual([]); expect(told).toEqual([ASKS])
-  go(); expect(await h.over()).toMatchObject({ step: 'done', missing: [] }); await waits
-  expect(told).toEqual([ASKS, HAS]); expect(await work).toMatchObject({ ok: true, task_status: 'TASK_STATE_DELIVERED' }); await late
+  await new Promise(done => { setTimeout(done, 50) }); expect(h.has.heard()).toEqual([]); await expect(due(h, HAS, told)).rejects.toThrow('being reset')
+  go(); expect(await h.over()).toMatchObject({ step: 'done', missing: [] })
+  expect(await due(h, HAS, told)).toEqual([ASKS, HAS]); expect(await work).toMatchObject({ ok: true, task_status: 'TASK_STATE_DELIVERED' }); await late
   expect(h.has.heard()).toEqual(['then this', expect.stringContaining('count the boxes'), expect.stringContaining('and the lids')])
 })
 
@@ -248,6 +248,66 @@ it('leaves the schedules as they are: they hold up no reset, and nobody but the 
   expect(await h.over()).toMatchObject({ step: 'failed', error: 'something goes on in the session', missing: [] }); expect(h.has.heard()).toEqual(['then this'])
 })
 
+/**
+ * The same with a plugin that sees to the schedules itself, as it does from 0.13.10 on: it holds what goes on in the session against the
+ * host's list of them, stops each and starts it anew, and refuses a reminder while it is at work; it has its backup archived, which the host
+ * does one after the other. So it does with its schedules: it changes one and then looks which are due; one that is refused stays due until
+ * it looks again.
+ */
+async function seesToSchedules(meanwhile: () => Promise<void>) {
+  const h = await resettable(), { ctx } = h.node, edits: unknown[][] = [], told: string[] = [], [inTurn, archives] = [oneByOne(), oneByOne()]; let works = false
+  type Change = { id: string; action: 'update'; patch: { active?: boolean; title?: string }; expectedUpdatedAt?: string | null }
+  class Schedules extends Service {
+    readonly tasks = [['s1', { kind: 'session', sessionId: HAS }], ['s2', { kind: 'session', sessionId: ASKS }], ['s3', { kind: 'new' }]].map(([id, target]) => ({ id: id as string, title: 'every morning', status: 'active', scheduledAt: LATER, updatedAt: SINCE, target: target as { kind: string; sessionId?: string } }))
+    constructor(owner: Context) { super(owner, 'schedule') }
+    async catalog() { return this.tasks.map(task => ({ ...task })) }
+    async edit(...asked: [Change, string?]) { await inTurn(async () => { edits.push(asked); const [{ id, patch: { active } }] = asked, task = this.tasks.find(one => one.id === id)!; if (active !== undefined) task.status = active ? 'active' : 'paused' }); void this.look() }
+    async look() { await inTurn(async () => { for (const task of this.tasks) if (task.status === 'active' && Date.parse(task.scheduledAt) <= Date.now()) await due(h, task.target.sessionId, told).then(() => { task.scheduledAt = LATER }, () => { /* it stays due */ }) }) }
+  }
+  await ctx.plugin(Schedules)
+  const schedule = (): Schedules => ctx.get('schedule' as never) as Schedules, empty = h.plugin.sessionResetExecute.getMockImplementation()!
+  const on = ctx.on.bind(ctx) as (name: string, listener: (id: string, next: () => Promise<unknown>) => Promise<unknown>, options: { prepend: true }) => void
+  on('schedule/resolve-agent', async (id, next) => { if (works && id === HAS) throw new Error('it is being reset'); return await next() }, { prepend: true })
+  h.plugin.version = '0.13.11'
+  h.plugin.sessionResetExecute.mockImplementation(async asked => {
+    works = true; const stopped: string[] = []
+    try {
+      const told = (await h.goesOn()).flatMap(({ items }) => items.map(({ id }) => id)), listed = (await schedule().catalog()).filter(({ target }) => target.sessionId === asked.sessionId).map(({ id }) => id)
+      if (told.join() !== listed.join()) throw new Error('the schedules have changed')
+      for (const id of listed) { await schedule().edit({ id, action: 'update', patch: { active: false } }); stopped.push(id) }
+      await meanwhile(); await archives(async () => {}); return { ...await empty(asked), backupDeleted: true }
+    } finally { works = false; for (const id of stopped) await schedule().edit({ id, action: 'update', patch: { active: true } }) }
+  })
+  /** The first one, the session's own, is due; the host looks, and says when it has. */
+  const comes = async (): Promise<void> => { schedule().tasks[0]!.scheduledAt = SINCE; await schedule().look() }
+  return { ...h, edits, told, schedule, comes, archives }
+}
+/** Does what it is given one after the other. */
+function oneByOne() {
+  let queue: Promise<unknown> = Promise.resolve()
+  return async <T>(work: () => Promise<T>): Promise<T> => { const done = queue.then(work); queue = done.catch(() => {}); return await done }
+}
+
+it('leaves the schedules as they are with a plugin that would see to them itself, one time like the other; a reminder that comes due meanwhile is given afterwards', async () => {
+  let go = (): void => {}, reached = (): void => {}, there = new Promise<void>(done => { reached = done })
+  const h = await seesToSchedules(() => new Promise<void>(open => { go = open; reached() })), all = await h.schedule().catalog(); expect(all).toHaveLength(3)
+  const begins = async (): Promise<void> => { expect(await h.reset()).toMatchObject({ status: 202 }); await Promise.race([there, h.over()]); expect((await h.look()).last).toMatchObject({ step: 'log' }) }
+  const ends = async (): Promise<void> => { go(); there = new Promise<void>(done => { reached = done }); expect(await h.over()).toMatchObject({ step: 'done', missing: [], backup: 'session-backup', backupDeleted: true }) }
+  expect(await h.look()).toMatchObject({ can: true, schedules: ['every morning'] })
+  // Whoever else asks for them is told of all.
+  await begins(); expect(await h.schedule().catalog()).toEqual(all); await ends(); await pause(); expect(h.edits).toEqual([])
+  await begins(); await h.comes(); expect(h.told).toEqual([]); await ends()
+  await until(() => { expect(h.told).toEqual([HAS]) }); expect(h.edits).toEqual([[{ id: 's1', action: 'update', expectedUpdatedAt: SINCE, patch: { title: 'every morning' } }, HAS]]); expect(await h.schedule().catalog()).toEqual(all)
+  expect(Object.hasOwn((h.schedule() as unknown as Record<symbol, object>)[symbols.original]!, 'catalog')).toBe(false)
+})
+
+it('has nobody wait for a reset who sees to the schedules of another session: the plugin may wait for them in turn', async () => {
+  // A reminder is due; then somebody archives the other session, for which its schedules are stopped; then the plugin has its backup archived.
+  const h = await seesToSchedules(async () => { void h.comes(); void h.archives(() => h.schedule().edit({ id: 's2', action: 'update', patch: { active: false } }, ASKS)) })
+  await h.reset(); expect(await h.over()).toMatchObject({ step: 'done', missing: [] }); await until(() => { expect(h.told).toEqual([HAS]) })
+  expect(h.schedule().tasks.map(({ status }) => status)).toEqual(['active', 'paused', 'active'])
+})
+
 it('is for whoever may reset, and for a session of this host that has joined', async () => {
   const h = await resettable(), resets = h.token('session.reset'), other = h.token('session.list', 'session.read', 'session.prompt', 'session.stop', 'session.queue')
   for (const refused of [await h.look(HAS, other), await h.reset({}, other)]) expect(refused).toMatchObject({ status: 403, code: 'owner-delegate-scope' })
@@ -289,8 +349,8 @@ it('drops what waited when its owner said so; what comes while its log is read i
   h.observeSession.mockImplementationOnce(async () => { const found = await read(); await new Promise<void>(open => { go = open }); return found }); h.observeSession.mockClear()
   await h.reset({ queue: 'drop' }); await until(() => { expect(h.observeSession).toHaveBeenCalled() }); done(); await until(() => { expect(h.keeps()).toHaveLength(2) })
   // Nor does a reminder that is due then find the session as it was.
-  const told: string[] = [], waits = due(h, HAS, told); await pause(); expect(told).toEqual([]); go()
-  expect(await h.over()).toMatchObject({ step: 'done', missing: [] }); expect(await waits).toEqual([HAS]); await until(() => { expect([h.said(), h.keeps()]).toEqual([[REMINDED], undefined]) })
+  await expect(due(h)).rejects.toThrow('being reset'); go()
+  expect(await h.over()).toMatchObject({ step: 'done', missing: [] }); expect(await due(h)).toEqual([HAS]); await until(() => { expect([h.said(), h.keeps()]).toEqual([[REMINDED], undefined]) })
 })
 
 it('gives one that did not get its permission back nothing of what waited, and names all of it', async () => {
