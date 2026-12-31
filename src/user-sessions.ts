@@ -527,6 +527,12 @@ export function sessionGoalFrom(raw: unknown, live: boolean): SessionGoal | unde
   return undefined
 }
 
+/** What such a goal is, in the words it was set with. They are for the page of the session that the owner opens, and for no row. */
+export function objectiveFrom(raw: unknown): string | undefined {
+  const { goal = raw } = (raw ?? {}) as { readonly goal?: unknown }, { objective } = (goal ?? {}) as { readonly objective?: unknown }
+  return typeof objective === 'string' ? objective : undefined
+}
+
 /** A goal with what is known of its being taken up again. One that rests has not stopped: its next round is only not due yet. */
 export function goalWithPickup(goal: SessionGoal, pickup: Pickup | undefined): SessionGoal {
   if (pickup === undefined) return goal

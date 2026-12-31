@@ -15,7 +15,7 @@ export const place = (call: string, n: number): string => `["request_user_input_
 
 /**
  * That server, for one connection: its greeting, frames in either direction, and the few requests of ours. It knows the session, the turn it is in by its record, and
- * the words in its line, which it takes up a moment after it said so, and not when the connection is gone by then. What stands in the file `shared` can make it say nothing (`silent`), let nobody in (`refuses`), or talk in small pieces, ask something itself and
+ * the words in its line, which it takes up a moment after it said so, and not when the connection is gone by then. What stands in the file `shared` can make it say nothing (`silent`), let nobody in (`refuses`), take words out of the line and be gone before it says so (`loses`), or talk in small pieces, ask something itself and
  * answer only once its sign of life was answered (`pieces`).
  */
 const SERVER = `
@@ -31,6 +31,7 @@ const does = {
   'thread/loaded/list': () => ({ data: [thread], nextCursor: null }),
   'turn/steer': ({ expectedTurnId, input }) => { if (turn() !== expectedTurnId) throw new Error('expected active turn id'); user(input[0].text); return { turnId: expectedTurnId } },
   'turn/interrupt': ({ turnId }) => { if (turn() !== turnId) throw new Error('no active turn to interrupt'); row('event_msg', { type: 'turn_aborted', turn_id: turnId, reason: 'interrupted' }); return {} },
+  'thread/queue/delete': () => { const [first] = waits(); if (first !== undefined) rmSync(join(line, first)); if (manner === 'loses') process.exit(0); return { deleted: first !== undefined } },
   'thread/queue/start': () => { const [first] = waits(); if (first === undefined) throw new Error('queue is empty'); if (turn() !== undefined) throw new Error('thread already has an active or pending turn'); setTimeout(() => { row('event_msg', { type: 'task_started', turn_id: 't' + String(Date.now()) }); user(readFileSync(join(line, first), 'utf8')); rmSync(join(line, first)) }, 300); return { turn: { id: 't' } } },
 }
 const told = text => {
@@ -89,8 +90,10 @@ echo "Queued message ${THREAD} for thread $3."
     ends: () => event({ type: 'task_complete', turn_id: 't' }),
     /** A command runs in its turn. */
     runs: (call: string) => event({ type: 'custom_tool_call', id: 'ctc', status: 'completed', call_id: call, name: 'exec', input: 'const r = await tools.exec_command({ cmd: "sleep 60" }); text(r)' }, 'response_item'),
+    /** Somebody takes out what waits in its line, in Codex itself. */
+    drops: (): void => { for (const name of readdirSync(line)) rmSync(join(line, name)) },
     /** Whether its windows share a server that has the session open, and how that one behaves. */
-    shares: (manner: '' | 'silent' | 'refuses' | 'pieces' | false = ''): void => { if (manner === false) rmSync(join(root, 'shared'), { force: true }); else writeFileSync(join(root, 'shared'), manner) },
+    shares: (manner: '' | 'silent' | 'refuses' | 'loses' | 'pieces' | false = ''): void => { if (manner === false) rmSync(join(root, 'shared'), { force: true }); else writeFileSync(join(root, 'shared'), manner) },
     says: (text: string) => agent('m', text, { phase: 'commentary' }),
     calls, answers,
     /** From here on its record is another file. */

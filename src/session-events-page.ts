@@ -77,6 +77,8 @@ export interface Standing {
   /** How many tokens the conversation takes, and for how many the model has room. */
   readonly context?: { readonly used: number; readonly window?: number }
   readonly todos?: ReadonlyArray<{ readonly content: string; readonly status: string }>
+  /** What it is to reach, in the words that was set with, and which goal that is; `cut` when the words go on. */
+  readonly goal?: { readonly id?: string; readonly objective: string; readonly cut?: true }
 }
 export interface EventsPage {
   /** From the older to the newer. */
@@ -128,14 +130,17 @@ const blocksOf = (event: PageEvent): readonly Block[] => {
 const count = (n: unknown): n is number => Number.isSafeInteger(n) && (n as number) >= 0
 const sum = (from: Record<string, unknown>, ...names: readonly string[]): number | undefined => names.some(name => count(from[name])) ? names.reduce((all, name) => all + (count(from[name]) ? from[name] : 0), 0) : undefined
 const TODO: ReadonlySet<unknown> = new Set(['pending', 'in_progress', 'completed'])
+/** So much of a goal's own words is told. */
+const GOAL_MOST = 8000
 /** How a session stands, built anew from the fields that are known and as they should be: some of it is told by another machine. */
 export function standing(value: unknown): Standing {
-  const { state, why, since, activeAt, model, effort, context, todos } = object(value), { used, window } = object(context)
+  const { state, why, since, activeAt, model, effort, context, todos, goal } = object(value), { used, window } = object(context), { id, objective, cut } = object(goal)
   const word = (name: string, said: unknown, most: number): object => typeof said === 'string' && said !== '' ? { [name]: said.slice(0, most) } : {}
   const list = (Array.isArray(todos) ? todos : []).slice(0, 200).map(object).flatMap(({ content, status }) => typeof content === 'string' && TODO.has(status) ? [{ content: content.slice(0, 1000), status: status as string }] : [])
   return {
     ...word('state', state, 32), ...word('why', why, 32), ...(count(since) ? { since } : {}), ...(count(activeAt) ? { activeAt } : {}), ...word('model', model, 200), ...word('effort', effort, 32),
     ...(count(used) ? { context: { used, ...(count(window) ? { window } : {}) } } : {}), ...(list.length > 0 ? { todos: list } : {}),
+    ...(typeof objective === 'string' && objective.trim() !== '' ? { goal: { ...word('id', id, 128), objective: objective.slice(0, GOAL_MOST).replace(/[\uD800-\uDBFF]$/, ''), ...(cut === true || objective.length > GOAL_MOST ? { cut: true } : {}) } } : {}),
   }
 }
 const withBlocks = (event: PageEvent, content: readonly Block[]): PageEvent => ({

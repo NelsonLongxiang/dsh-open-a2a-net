@@ -319,8 +319,10 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
     }
     const found = path === undefined || typeof reader !== 'function' ? { events: [] } : reader(path, asked)
     if (state === undefined) return { ...found, ...queued }
-    return { ...found, ...queued, now: { ...found.now, state, why, ...(held === undefined ? { since } : { since: working ? since : undefined, activeAt: working ? activeAt : undefined, model, effort, context }) } }
+    return { ...found, ...queued, now: { ...found.now, state, why, ...(held === undefined ? { ...goalOf(session), since } : { since: working ? since : undefined, activeAt: working ? activeAt : undefined, model, effort, context }) } }
   }
+  /** What the goal of a session is; nothing where that cannot be read, and the page is given all the same. */
+  const goalOf = session => { try { return goals?.words(session) } catch (error) { log(`the goal of ${session} is not on its page: ${error instanceof Error ? error.message : String(error)}`); return undefined } }
   const logFor = session => {
     const [harness, own] = session.split(':')
     return resolvedReaders.get(harness)?.log?.(files, own)
@@ -335,10 +337,15 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
   const fetchImage = (image, from) => bytes(`${HERE}/asked?machine=${machine.id}&home=${home}&image=${image}&from=${String(from)}`, IMAGE_PIECE_BYTES, shutdown.signal)
   const terminals = terminalAsker(log, shutdown.signal)
   const say = speaking || hasHeldFile ? sayer(files, folder, log, { letIn, says, typing, terminals, acp: () => acp, fetchImage, native: id => routes.get(id)?.console === undefined ? routes.get(id) : undefined, consoles: id => typing() ? routes.get(id)?.console : undefined, logOf: logFor, onChanged: () => triggerChanged?.(), goesOn: id => goals?.goesOn(id) }) : undefined
+  const wordsOf = one => { const said = (one.data.message ?? one.data).content; return typeof said === 'string' ? said : (said ?? []).map(part => part.type === 'reasoning' ? '' : (part.text ?? '')).join('\n') }
+  /** What a person said to a session at a byte offset of its log. */
+  const saidAt = (session, place) => {
+    const path = logFor(session), [one] = path === undefined ? [] : eventsPageOf[session.split(':')[0]](path, { before: place + 1, limit: 1, chars: Infinity }).events
+    return one?.seq === place ? wordsOf(one) : undefined
+  }
   /** What stands in the log of a session behind a byte offset: last visible assistant answer, whether a real person spoke since, whether it was stopped by Esc, and whether an error row was recorded. */
   const after = (session, place) => {
     const { log, read } = placesOf(session), events = (log === undefined || typeof read !== 'function' ? [] : read(log, { limit: 40, chars: Infinity, said: true }).events).filter(one => one.seq > place)
-    const wordsOf = one => { const said = (one.data.message ?? one.data).content; return typeof said === 'string' ? said : (said ?? []).map(part => part.type === 'reasoning' ? '' : (part.text ?? '')).join('\n') }
     const isInterrupt = one => one.type === 'user/message' && /^\[Request interrupted by user/.test(wordsOf(one))
     const persons = events.filter(one => one.type === 'user/message' && one.data?.source?.kind !== 'host' && !isInterrupt(one))
     const answer = events.findLast(one => one.type === 'assistant/message' && wordsOf(one).trim() !== '')
@@ -361,7 +368,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
     return { answer: answer && wordsOf(answer), person: persons.length > 0, stopped, errored }
   }
   let onGoalRecheck
-  const goals = speaking && say !== undefined ? standingGoals(folder, log, { say, letIn, placeOf: say.placeOf, after, canGoal: id => goalCapable.has(id), hasHeld: id => say.hasHeld(id), recheck: () => onGoalRecheck?.() }) : undefined
+  const goals = speaking && say !== undefined ? standingGoals(folder, log, { say, letIn, placeOf: say.placeOf, saidAt, after, canGoal: id => goalCapable.has(id), hasHeld: id => say.hasHeld(id), recheck: () => onGoalRecheck?.() }) : undefined
 
   return {
     once: report,
@@ -480,13 +487,17 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
           return { ok: true, recalled: false, why: read ? 'read' : 'gone' }
         }
         const out = await route.recall(info.queueId)
+        if (out.code === 'recall-unconfirmed') goals?.doubted(id, said)
         if (!out.ok) return out
         if (out.recalled) {
           say?.markRecalled(said, id, by)
+          goals?.recalled(id, said)
           changed()
           return { ok: true, recalled: true }
         }
         const read = info.place !== undefined || say?.placeOf(id, said) !== undefined || say?.wasReadAfter(id, info.logFrom) === true
+        // They stand in its line no more. Unless they stand in its log, somebody may have taken them out there.
+        goals?.doubted(id, said)
         return { ok: true, recalled: false, why: read ? 'read' : 'gone' }
       }
       // What Codex and Antigravity ask stands in their logs: a question that has come or gone is told at once.

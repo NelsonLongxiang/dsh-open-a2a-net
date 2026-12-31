@@ -6,7 +6,7 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, truncateSync, utimesSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
@@ -313,6 +313,16 @@ describe('the program itself', () => {
     expect(await answerCall({ request_id: 'win-ask-dep2', speaker: { ...OWNER, via: { id: 'bot-1', name: 'Bot' } } }, deputyTok)).toMatchObject({ status: 403, code: 'owner-voice-required' })
     expect(await answerCall({ request_id: 'win-ask-novoice' }, b.token('session.prompt'))).toMatchObject({ status: 403, code: 'owner-voice-required' })
 
+    // A login that may speak as the owner is not enough: the question goes on standing for whoever comes with it from a browser that was not let in on this machine,
+    // also under the name of the one that was, with what this machine keeps of that one, or without a browser at all.
+    const asking = join(desk.home, '.a2a', 'asking'), answers = (): string[] => readdirSync(asking).filter(name => /\.(?:answer|given)$/.test(name)); let ended = false; void asked.over.then(() => { ended = true })
+    for (const [label, browser, status, code] of [['under its name', { ...BROWSER, id: 'z'.repeat(43) }, 409, 'browser-asks'], ['with its mark', { ...BROWSER, id: MARK }, 409, 'browser-asks'], ['with none', undefined, 400, 'browser'], ['with a mark of its own', { mark: MARK, name: BROWSER.name }, 400, 'browser']] as const) {
+      expect(await answerCall({ request_id: `win-ask-${label.replaceAll(' ', '-')}`, browser }), label).toMatchObject({ status, code }); expect(answers(), label).toEqual([])
+    }
+    // One that was turned away here is not even asked about for a while.
+    const refused = { id: 'x'.repeat(43), name: 'Chrome · away' }, before = JSON.parse(readFileSync(join(cli, 'browsers.json'), 'utf8')) as object; writeFileSync(join(cli, 'browsers.json'), JSON.stringify({ ...before, [createHash('sha256').update(refused.id).digest('hex')]: { name: refused.name, allowed: false, at: Date.now() } }))
+    expect(await answerCall({ request_id: 'win-ask-refused', browser: refused })).toMatchObject({ status: 403, code: 'browser-refused' }); expect(answers()).toEqual([]); expect(ended).toBe(false); expect((await b.of(one))?.waiting?.[0]?.key).toBe(key)
+
     // Positive: owner's own click delivers official PermissionRequest updatedInput.answers through hook.mjs
     expect(await answerCall({ request_id: 'win-ask-ok' })).toMatchObject({ status: 200, ok: true, id: one, key, taken: true, request_id: 'win-ask-ok' })
     expect(JSON.parse((await asked.over).out)).toEqual({
@@ -385,6 +395,55 @@ describe('the program itself', () => {
     expect(readFileSync(join(cli, 'said.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as object)).toEqual([{ ...over, ok: false, code: 'window', why: 'view', request_id: 's-1' }, { ...over, window: expect.any(String) }, { ...over, ok: true, stopped: true, request_id: 's-2' }, { ...over, ok: true, stopped: false, request_id: 's-3' }].map(note => ({ at: expect.any(String), ...note })))
     expect(b.audit().filter(line => line.action === 'stop' && line.request_id === 's-2')).toMatchObject([{ phase: 'accepted', target: one }])
   }, 40_000)
+
+  it('tells what the goal of a session is on its newest page, in the owner\'s own words: also while they wait in its line, until they are taken back, and out of its log once the program was started anew; the list and what is kept have none of them', async () => {
+    const GOAL = 'sort the secret list\n\nuntil nothing is left', OTHER = `只剩 secret 的一半\n\n${'and then the one after it, '.repeat(200)}`.trim(), windows = `--import data:text/javascript,${encodeURIComponent('Object.defineProperty(process, "platform", { value: "win32" })')}`
+    for (const harness of ['claude-code', 'antigravity', 'codex'] as const) {
+      const desk = deskWith(harness === 'codex' ? {} : { harness }), codex = harness === 'codex' ? codexAt(desk.home) : undefined, one = codex === undefined ? desk.id : `codex:${THREAD}`, record = codex?.path ?? desk.record
+      if (codex !== undefined) { writeFileSync(join(desk.bin, 'powershell.exe'), '#!/bin/sh\necho 4C4C4544\n', { mode: 0o755 }); codex.shares(); codex.starts(); codex.user('plan the trip'); codex.runs('call_1') }
+      const begins = async () => {
+        const at = codex === undefined ? await runsAt(desk, '--say', '--interval', '60') : await runsAt({ ...desk, env: { NODE_OPTIONS: windows, A2A_CODEX_BIN: codex.program } }, '--sources', 'codex', '--send-to', 'codex', '--interval', '60'), { b, printed } = at, soon = (is: () => Promise<void>): Promise<void> => vi.waitFor(is, { timeout: 15_000, interval: 100 })
+        const read = b.token('session.read'), page = async (query = ''): Promise<Record<string, any>> => await b.call('GET', `user/session?id=${one}&format=events&limit=10${query}`, undefined, read)
+        await soon(async () => { expect((await b.of(one))?.can, printed()).toContain('goal') })
+        const ask = async (request_id: string, text: string): Promise<void> => { expect(await b.say({ id: one, request_id, text }), harness).toMatchObject({ status: 200, delivered: 'command', result: { kind: 'success' } }) }
+        const has = async (goal: object | undefined): Promise<void> => { await soon(async () => { const { now } = await page(); expect(now?.state, harness + printed()).toEqual(expect.any(String)); expect(now.goal, harness).toEqual(goal) }) }
+        return { ...at, page, soon, ask, has, ends: async (): Promise<void> => { at.program.kill(); if (at.program.exitCode === null && at.program.signalCode === null) await once(at.program, 'close') } }
+      }
+      const first = await begins(), { b, cli } = first; await first.has(undefined)
+      const recall = async (said: string, request_id: string): Promise<unknown> => await b.call('POST', 'user/session/recall', { id: one, said, speaker: OWNER, request_id, browser: BROWSER }, b.voice)
+      if (codex !== undefined) { await first.ask('g-0', '/goal the ferries'); await first.has({ id: 'g-0', objective: 'the ferries' }); expect(await recall('g-0', 'c-0')).toMatchObject({ status: 200, recalled: true }); expect(codex.waits()).toEqual([]); await first.has(undefined); await first.soon(async () => { expect(await b.of(one)).not.toHaveProperty('goal') }) }
+      // The same number once more, late: its words were done with, and there is no goal by them.
+      if (codex !== undefined) { expect(await b.say({ id: one, request_id: 'g-0', text: '/goal the ferries' })).toMatchObject({ status: 200, delivered: 'command', result: { kind: 'success', text: 'there is no goal' } }); expect(codex.waits()).toEqual([]); await first.has(undefined); expect(await b.of(one)).not.toHaveProperty('goal') }
+      if (codex !== undefined) {
+        const TIDES = { id: 'g-9', objective: 'the tides' }, stands = async (): Promise<void> => { await first.soon(async () => { expect((await b.of(one)).goal).toMatchObject({ state: 'active' }) }) }
+        // Its server is not there: nothing was done, and the goal is what it was.
+        await first.ask('g-9', '/goal the tides'); await first.has(TIDES); await stands(); codex.shares(false); expect(await recall('g-9', 'c-8')).toMatchObject({ status: 409, code: 'no-recall', why: 'no-server' }); codex.shares(); expect(readFileSync(join(cli, 'said.jsonl'), 'utf8')).toContain('"c-8"'); await first.has(TIDES)
+        // It was gone before it said whether it took them out: nobody can tell what the goal is.
+        codex.shares('loses'); expect(await recall('g-9', 'c-9')).toMatchObject({ status: 503, code: 'recall-unconfirmed' }); codex.shares(); await first.has(undefined); await stands(); await first.ask('g-10', '/goal clear')
+        // Nor when they are in its line no more, and it has not read them: somebody took them out there.
+        for (const [said, since, why] of [['g-11', undefined, 'gone'], ['g-12', 'something else, by hand', 'read']] as const) {
+          await first.ask(said, '/goal the tides'); await first.has({ ...TIDES, id: said }); await stands(); codex.drops(); if (since !== undefined) codex.user(since)
+          expect(await recall(said, `c-${said}`)).toMatchObject({ status: 200, recalled: false, why }); await first.has(undefined); await stands(); await first.ask(`${said}-over`, '/goal clear')
+        }
+      }
+      await first.ask('g-1', `/goal ${GOAL}`); await first.has({ id: 'g-1', objective: GOAL }); expect(await first.page('&before=999999')).not.toHaveProperty('now')
+      codex?.ends(); codex?.takes(); await first.ask('g-2', `/goal edit ${OTHER}`); await first.has({ id: 'g-2', objective: OTHER }); codex?.takes()
+      await first.soon(async () => { expect((await b.of(one)).goal, harness).toMatchObject({ rounds: 2, maxRounds: 21 }) })
+      // Codex has read them by then: they are not taken back, and the goal is what it is.
+      if (codex !== undefined) { expect(await recall('g-2', 'c-2')).toMatchObject({ status: 200, recalled: false, why: 'read' }); await first.has({ id: 'g-2', objective: OTHER }) }
+      for (const told of [JSON.stringify(await b.call('GET', 'user/sessions')), readFileSync(join(cli, 'goals.json'), 'utf8'), readFileSync(join(cli, 'said.jsonl'), 'utf8'), first.printed(), JSON.stringify(b.audit())]) expect(told, harness).not.toMatch(/secret/)
+      // The folder a conversation of Antigravity works in is asked of another program, which may fail: its goal stands in its log.
+      const lsof = join(desk.bin, 'lsof'), fails = join(desk.home, 'lsof-fails'), titles = join(desk.home, '.gemini', 'antigravity-cli', 'annotations'); if (harness === 'antigravity') { mkdirSync(titles, { recursive: true }); writeFileSync(join(titles, 'one.pbtxt'), 'title: "Harbours"\n'); renameSync(lsof, `${lsof}-real`); writeFileSync(lsof, `#!/bin/sh\ncase "$*" in *cwd*) if [ -e '${fails}' ]; then kill -9 $$; fi;; esac\nexec '${lsof}-real' "$@"\n`, { mode: 0o755 }) }
+      await first.ends(); const again = await begins(); writeFileSync(fails, ''); await again.has({ id: 'g-2', objective: OTHER }); rmSync(fails)
+      // The log was cut back to where the first goal is the last thing said: that is not the one that stands.
+      const kept = (): { place?: number } => (JSON.parse(readFileSync(join(cli, 'goals.json'), 'utf8')) as Record<string, { place?: number }>)[one]!
+      await again.soon(async () => { expect(kept().place, harness).toEqual(expect.any(Number)) }); expect(readFileSync(record).subarray(0, kept().place).toString('utf8')).toContain('until nothing is left')
+      truncateSync(record, kept().place); await again.has(undefined); await again.ends()
+      // Whatever is kept there, the page is given.
+      const goals = JSON.parse(readFileSync(join(cli, 'goals.json'), 'utf8')) as Record<string, object>; writeFileSync(join(cli, 'goals.json'), JSON.stringify({ [one]: { ...goals[one], place: {} } }))
+      const last = await begins(); await last.has(undefined); expect(last.printed(), harness).toContain(`the goal of ${one} is not on its page: `); await last.ask('g-3', '/goal clear'); await last.has(undefined); await last.ends()
+    }
+  }, 120_000)
 
   it('puts words into the turn of Codex and ends it where its windows share a server; what waited is begun then', async () => {
     const one = `codex:${THREAD}`, desk = deskWith(), codex = codexAt(desk.home), stops = (b: { token: (...scopes: never[]) => string }): string => b.token('session.stop' as never); codex.shares(); codex.starts(); codex.user('plan the trip'); codex.runs('call_1')

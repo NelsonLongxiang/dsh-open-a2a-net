@@ -1,7 +1,8 @@
 /**
  * goals.mjs: a standing goal for a session of another harness. Each time the session comes to rest it is told to go on, in the way the owner's
  * own words go there, until it says that it is done or cannot go on, the owner pauses the goal, or its rounds are used up. `goals.json` keeps
- * how far each is and who set it; what the goal is stands in the session's own log alone.
+ * how far each is, who set it, where in the session's own log the words stand that did (what the goal is stands there alone), and in `unsure`,
+ * in their order, the numbers of the words that set it or were to change it since of which nobody can tell whether the session has them.
  */
 import { randomUUID } from 'node:crypto'
 import { readFileSync, renameSync, writeFileSync } from 'node:fs'
@@ -38,6 +39,21 @@ const WORDS = {
     at: (n, most) => `, round ${n}/${most}`, none: 'there is no goal', cleared: 'the goal is taken away', stands: 'an unfinished goal stands: clear it first, or change it with /goal edit', empty: 'say what the goal is',
   },
 }
+/** What comes behind a goal in the words that set it, up to the number of its rounds. */
+const BEHIND = Object.values(WORDS).map(({ first }) => first('', '\0').split('\0')[0])
+/** The goal itself as it was said, beside what is kept of it: `goals.json` never has it, a program that was started anew reads it in the session's log. */
+const GOAL = Symbol('goal')
+/** The goal itself, out of the words that set it; undefined when these are others. */
+export function goalIn(said) {
+  const end = Math.max(...BEHIND.map(words => String(said).lastIndexOf(words)))
+  return end < 0 ? undefined : said.slice(0, end)
+}
+/** The changes of a goal that nobody can tell the outcome of, and the goal with others than these. */
+const doubts = goal => goal?.unsure ?? [], doubting = (goal, unsure) => ({ ...goal, unsure: unsure.length > 0 ? unsure : undefined })
+/** Of these numbers those behind one; all, when it is not among them. */
+const behind = (numbers, one) => numbers.slice(numbers.indexOf(one) + 1)
+/** The goal with what the words `said` made of it turned into what `to` gives for that, also where it has been set or changed since. */
+const within = (goal, said, to) => goal === undefined ? undefined : goal.request === said ? to(goal) : { ...goal, before: within(goal.before, said, to) }
 /** How an answer ends the goal: by its last lines, whatever they are dressed up with. */
 export function endOf(answer) {
   for (const line of String(answer).trimEnd().split('\n').slice(-3)) {
@@ -59,10 +75,11 @@ export function turnAtRest(row) {
  * @param o.say - has words delivered to a session (`sayer`).
  * @param o.letIn - whether a browser may speak here (`browserGate`); `letIn.knows` tells it without asking anybody.
  * @param o.placeOf - where the words sent under a number stand in the session's log; undefined as long as they do not.
+ * @param o.saidAt - the words of a person that stand at such a place.
  * @param o.after - what stands behind such a place: the `answer` given last, whether a `person` has spoken since, and whether somebody `stopped` it there.
  * @param o.hasHeld - whether a session has reporter-held owner messages waiting or flushing (those go before the next goal round).
  */
-export function standingGoals(folder, log, { say, letIn, placeOf, after, canGoal = () => true, hasHeld = () => false, recheck, now: clock = () => Date.now() }) {
+export function standingGoals(folder, log, { say, letIn, placeOf, saidAt = () => undefined, after, canGoal = () => true, hasHeld = () => false, recheck, now: clock = () => Date.now() }) {
   const FILE = join(folder, 'goals.json')
   let all
   try { all = new Map(Object.entries(JSON.parse(readFileSync(FILE, 'utf8')))) } catch { all = new Map() }
@@ -71,6 +88,8 @@ export function standingGoals(folder, log, { say, letIn, placeOf, after, canGoal
   const stopped = ({ next, ...goal }, why) => ({ ...goal, state: 'stopped', why })
   /** The sessions that a step is just being taken for. */
   const busy = new Set()
+  /** By session, in their order, the numbers of the words on their way there that set its goal or change it: where no goal stands they can be written down on none. */
+  const flying = new Map()
   /** One-shot grace timers per session so expiry triggers a single recheck without waiting for the next long interval. */
   const graceTimers = new Map()
   const clearGrace = id => {
@@ -88,7 +107,7 @@ export function standingGoals(folder, log, { say, letIn, placeOf, after, canGoal
 
   /** `/goal …` as the host's own sessions take it. @returns what came of it, or why the words cannot go there. */
   const command = async ask => {
-    const { session, text, browser, speaker, request_id: id } = ask, asked = goalAsked(text), goal = all.get(session)
+    const { session, text, browser, speaker, by, request_id: id } = ask, asked = goalAsked(text), goal = all.get(session)
     const w = WORDS[(asked === '' || /^(?:pause|resume|clear)$/.test(asked) ? goal?.zh ?? true : /\p{Script=Han}/u.test(asked)) ? 'zh' : 'en']
     const told = (text, kind = 'success') => ({ delivered: 'command', result: { kind, text } })
     const who = readSpeaker(speaker)
@@ -111,11 +130,25 @@ export function standingGoals(folder, log, { say, letIn, placeOf, after, canGoal
     const edit = /^edit\s+(\S.*)$/s.exec(asked)?.[1], unfinished = goal !== undefined && goal.why !== 'complete'
     if (asked === 'edit') return told(w.empty, 'error')
     if (edit === undefined ? unfinished : !unfinished) return told(edit === undefined ? w.stands : w.none, 'error')
-    const maxRounds = edit === undefined ? ROUNDS : goal.rounds + ROUNDS
-    const { code, why, confirm } = await say({ session, text: w.first(edit ?? asked, ROUNDS), browser, speaker: who, request_id: id })
+    const maxRounds = edit === undefined ? ROUNDS : goal.rounds + ROUNDS, again = doubts(goal).includes(id), line = flying.get(session) ?? new Set()
+    flying.set(session, line.add(id))
+    // Written down first: cut off after this, or without a word of what came of it, nobody can tell what the goal is until it is set or changed anew.
+    if (goal !== undefined && !again) set(session, doubting(goal, [...doubts(goal), id]))
+    let later
+    const { code, why, confirm, delivered, replayed } = await say({ session, text: w.first(edit ?? asked, ROUNDS), browser, speaker: who, by, request_id: id }).finally(() => { later = behind([...line], id); line.delete(id) })
+    const now = all.get(session), unsure = doubts(now), at = unsure.indexOf(id)
+    // This number is done with, by a request before this one: long ago, and the goal has been set or changed since, taken back or cleared; or just now. It sets none anew. One that was cut off while it was delivered is not done with.
+    const old = replayed === true && (delivered !== undefined || (goal !== undefined && !again))
+    // Surely nothing of it got there, or it did long ago, and the goal has been set or changed since: the goal is what it was.
+    if (at >= 0 && !again && (old || (code !== undefined && why !== 'unsent'))) set(session, doubting(now, unsure.filter(one => one !== id)))
     if (code !== undefined) return { code, ...(why === undefined ? {} : { why }), ...(confirm === undefined ? {} : { confirm }) }
+    if (old) return { ...told(all.has(session) ? shown(all.get(session)) : w.none), replayed: true }
     clearGrace(session)
-    return told(shown(set(session, { state: 'active', rounds: edit === undefined ? 1 : goal.rounds + 1, maxRounds, zh: w === WORDS.zh, by: { browser, speaker: who }, request: id, asked: id, at: clock(), quiet: 0 })))
+    // What was in doubt before it no longer matters, unless this is taken back (`before`); what was said after it does. One that was cut off while it was delivered is in doubt itself.
+    return told(shown(set(session, doubting({
+      state: 'active', rounds: edit === undefined ? 1 : goal.rounds + 1, maxRounds, zh: w === WORDS.zh, by: { browser, speaker: who }, request: id, asked: id, at: clock(), quiet: 0,
+      before: now && doubting(now, unsure.slice(0, Math.max(at, 0))), [GOAL]: edit ?? asked,
+    }, [...new Set([...(delivered === undefined ? [id] : []), ...behind(unsure, id), ...later])]))))
   }
 
   /** What is to be done for a session as it stands now: nothing, the end of its goal, or the next round. */
@@ -170,12 +203,30 @@ export function standingGoals(folder, log, { say, letIn, placeOf, after, canGoal
     command,
     /** Somebody has stopped the session on the owner's page: its goal does not set it going again. */
     pause: id => { clearGrace(id); const goal = all.get(id); if (goal?.state === 'active') set(id, stopped(goal, 'paused')) },
+    /** What was said to a session was taken back before it had it. Where that set or changed its goal, what stood there before stands again, and what was in doubt since is so still; one that was stopped since stays so. */
+    recalled(id, said) {
+      const goal = all.get(id), left = within(goal, said, one => one.before && doubting(one.before, [...doubts(one.before), ...doubts(one).filter(other => other !== said)]))
+      if (goal === undefined) return
+      if (left === undefined) { all.delete(id); keep() } else set(id, left.state === 'active' && goal.state !== 'active' ? stopped(left, goal.why) : left)
+    },
+    /** Nobody can tell whether what was said to a session has been taken back: where that set or changed its goal, nobody can tell what the goal is, unless those words are found in its log. */
+    doubted(id, said) { const goal = all.get(id); if (goal !== undefined) set(id, within(goal, said, one => (one.place ?? placeOf(id, said)) === undefined ? doubting(one, [said, ...doubts(one)]) : one)) },
     /** Whether the owner has just said that the goal of a session goes on, and it has not yet. */
     goesOn: id => all.get(id)?.next === 0,
     /** How far the goal of a session is, for its row. */
     of: id => { const goal = all.get(id); return goal === undefined ? {} : { goal: { state: goal.state, ...(goal.why === undefined ? {} : { why: goal.why }), rounds: goal.rounds, maxRounds: goal.maxRounds } } },
+    /** What the goal of a session is, for its page: in the words it was set or last changed with, which each have an id of their own. Nothing as long as nobody can tell. */
+    words: id => {
+      const goal = all.get(id), objective = doubts(goal).length > 0 ? undefined : goal?.[GOAL] ?? (goal?.place === undefined ? undefined : goalIn(saidAt(id, goal.place)))
+      return objective === undefined ? {} : { goal: { id: goal.request, objective } }
+    },
     /** Take the next step for each session that is due, as the rows of a report show them. */
     look(rows) {
+      // A saying is known by its number for a while only, and a goal may take longer.
+      for (const { id } of rows) {
+        const goal = all.get(id), place = goal !== undefined && goal.place === undefined ? placeOf(id, goal.request) : undefined
+        if (place !== undefined) set(id, doubting({ ...goal, place, before: undefined }, doubts(goal).filter(one => one !== goal.request)))
+      }
       for (const row of rows) {
         const goal = all.get(row.id)
         if (goal === undefined || goal.state !== 'active' || busy.has(row.id)) { clearGrace(row.id); continue }

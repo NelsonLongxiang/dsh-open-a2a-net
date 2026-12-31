@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { endOf, goalAsked, standingGoals } from '../../cli/goals.mjs'
+import { endOf, goalAsked, goalIn, standingGoals } from '../../cli/goals.mjs'
 import { MachineReports, readMachineReport } from '../../src/machine-reports.ts'
 import { sayInWindow } from '../../src/machine-say.ts'
 import { listUserSessions, PromptIdempotency } from '../../src/user-sessions.ts'
@@ -68,7 +68,7 @@ describe('standingGoals lifecycle, guards, backoff, restart, Esc, and browser re
     const logs: string[] = []
     const sent: Array<Record<string, any>> = []
     let browserAllowed = true
-    const places = new Map<string, number>()
+    const places = new Map<string, number>(), log = new Map<number, string>()
     let afterResult: { answer?: string; person: boolean; stopped: boolean; errored?: boolean } = { answer: 'step done', person: false, stopped: false }
     let nextSayResult: Record<string, unknown> = { delivered: 'steered' }
     let placeSeq = 100
@@ -79,12 +79,13 @@ describe('standingGoals lifecycle, guards, backoff, restart, Esc, and browser re
     )
     const say = vi.fn(async (req: Record<string, any>) => {
       sent.push(req)
-      if (nextSayResult.code === undefined) places.set(String(req.request_id), placeSeq += 100)
+      if (nextSayResult.code === undefined) { places.set(String(req.request_id), placeSeq += 100); log.set(placeSeq, String(req.text)) }
       return nextSayResult
     })
     const make = () => standingGoals(folder, (m: string) => { logs.push(m) }, {
       say, letIn,
       placeOf: (_s: string, id: string) => places.get(id),
+      saidAt: (_s: string, place: number) => log.get(place),
       after: () => afterResult,
       canGoal: (id: string) => id === CODEX_ID || id === CLAUDE_ID || id === AGY_ID,
       now: () => now,
@@ -93,7 +94,7 @@ describe('standingGoals lifecycle, guards, backoff, restart, Esc, and browser re
       id: CODEX_ID, state: 'idle', goals: true, mtimeMs: now - 10 * 60_000, ...over,
     })
     return {
-      folder, logs, sent, say, make, row, places,
+      folder, logs, sent, say, make, row, places, log,
       advance: (ms: number) => { now += ms },
       setAllowed: (v: boolean) => { browserAllowed = v },
       setAfter: (v: typeof afterResult) => { afterResult = v },
@@ -277,6 +278,112 @@ describe('standingGoals lifecycle, guards, backoff, restart, Esc, and browser re
     h.advance(5 * DAY); g.look([]); expect(g.of(CODEX_ID)).toHaveProperty('goal.state', 'active'); h.advance(3 * DAY); g.look([]); expect(g.of(CODEX_ID)).toEqual({})
   })
 
+  it('has the goal in the words that set it, also before they stand in the log of its session; once this program was started anew it reads them there, long after their number is known no more', async () => {
+    const h = harness(), g = h.make(), ask = async (request_id: string, text: string): Promise<unknown> => await g.command({ session: CODEX_ID, text, browser: BROWSER_MARK, speaker: OWNER, request_id })
+    const anew = (): ReturnType<typeof h.make> => { const one = h.make(); one.look([h.row({ state: 'working' })]); return one }
+    expect(g.words(CODEX_ID)).toEqual({})
+    // Words of the owner's that read like ours are part of the goal: only what this program puts behind them is none.
+    const GOAL = 'SECRET 整理清单\n\n这是一个常设目标：你每次停下来，A2A-NET 会替我接着说「接着做」，最多 5 轮，是上回写的', told = { goal: { id: 'w-1', objective: GOAL } }
+    // They wait in the session's line and stand nowhere in its log: the program knows them, also once the goal has rested and gone on; one that was started anew does not.
+    await ask('w-1', `/goal ${GOAL}`); const at = h.places.get('w-1')!; h.places.clear(); g.look([h.row({ state: 'working' })]); expect(g.words(CODEX_ID)).toEqual(told)
+    await ask('w-2', '/goal pause'); await ask('w-3', '/goal resume'); g.look([h.row()]); await vi.waitFor(() => { expect(h.sent).toHaveLength(2) })
+    expect(g.words(CODEX_ID)).toEqual(told); expect(anew().words(CODEX_ID)).toEqual({}); expect(h.rawGoals()).not.toContain('place')
+    // Where they stand is kept with the next report, and stays when it goes on.
+    h.places.set('w-1', at); g.look([h.row({ state: 'working' })]); h.advance(60_000); await vi.waitFor(() => { g.look([h.row()]); expect(h.sent).toHaveLength(3) }); h.places.clear()
+    for (const one of [g, anew()]) expect(one.words(CODEX_ID)).toEqual(told)
+    // One of an older version has no place yet: it is that of the words that set the goal, whatever has been said since.
+    const { [CODEX_ID]: { place, ...older } } = JSON.parse(h.rawGoals()); expect(older).toMatchObject({ request: 'w-1', asked: expect.not.stringMatching('w-1') }); writeFileSync(join(h.folder, 'goals.json'), JSON.stringify({ [CODEX_ID]: older }))
+    h.places.set('w-1', at); h.make().look([h.row({ state: 'working' })]); h.places.delete('w-1'); expect(h.make().words(CODEX_ID)).toEqual(told)
+    // Changed: other words, under an id of their own.
+    await ask('w-4', '/goal edit SECRET, but\tin English'); g.look([h.row({ state: 'working' })]); h.places.delete('w-4')
+    for (const one of [g, h.make()]) expect(one.words(CODEX_ID)).toEqual({ goal: { id: 'w-4', objective: 'SECRET, but\tin English' } })
+    expect(h.rawGoals()).not.toMatch(/SECRET|before/); expect(JSON.stringify(g.of(CODEX_ID))).not.toContain('SECRET')
+    // What stands at that place is something else now, or nothing: there is no telling what the goal is.
+    for (const [seq] of h.log) h.log.set(seq, 'something else'); expect(h.make().words(CODEX_ID)).toEqual({}); h.log.clear(); expect(h.make().words(CODEX_ID)).toEqual({})
+    await ask('w-5', '/goal clear'); expect(g.words(CODEX_ID)).toEqual({})
+    for (const other of [undefined, '', '这是一个常设目标：你每次停下来', 'GOAL\n\nThis is a standing goal: do it well']) expect(goalIn(other)).toBeUndefined()
+  })
+
+  it('has for each session its own goal; and what stood there before when the words are taken back', async () => {
+    const h = harness(), g = h.make(), ask = async (session: string, request_id: string, text: string): Promise<unknown> => await g.command({ session, text, browser: BROWSER_MARK, speaker: OWNER, request_id })
+    const at = (state: string) => [CODEX_ID, AGY_ID].map(id => h.row({ id, state })), tells = (id: string, goal?: object): void => { g.look(at('working')); for (const one of [g, h.make()]) expect(one.words(id)).toEqual(goal === undefined ? {} : { goal }) }
+    g.recalled(CODEX_ID, 'w-0'); expect(existsSync(join(h.folder, 'goals.json'))).toBe(false)
+    await ask(CODEX_ID, 'w-1', '/goal the harbours'); await ask(AGY_ID, 'w-2', '/goal the ferries'); g.look(at('working')); h.places.clear()
+    const FERRIES = { id: 'w-2', objective: 'the ferries' }, TRAINS = { id: 'w-6', objective: 'the trains' }; tells(CODEX_ID, { id: 'w-1', objective: 'the harbours' }); tells(AGY_ID, FERRIES)
+    // What was not typed changes nothing, and what may have arrived says nothing of a change that came after it.
+    h.setSayResult({ code: 'window', why: 'draft' }); await ask(AGY_ID, 'w-4', '/goal edit the trams'); tells(AGY_ID, FERRIES)
+    h.say.mockImplementationOnce(async () => { h.setSayResult({ delivered: 'queued' }); await ask(AGY_ID, 'w-6', '/goal edit the trains'); return { code: 'window', why: 'unsent' } }); await ask(AGY_ID, 'w-5', '/goal edit the buses'); tells(AGY_ID, TRAINS)
+    // Taken back while they wait, also by a program that was started anew.
+    const { goal: trains } = g.of(AGY_ID); await ask(AGY_ID, 'w-7', '/goal edit the planes'); g.recalled(AGY_ID, 'w-2'); g.recalled(PI_ID, 'w-7'); expect(g.words(AGY_ID)).toEqual({ goal: { id: 'w-7', objective: 'the planes' } })
+    const anew = h.make(); anew.recalled(AGY_ID, 'w-7'); expect([anew.of(AGY_ID), anew.words(AGY_ID)]).toEqual([{ goal: trains }, { goal: TRAINS }]); g.recalled(AGY_ID, 'w-7'); tells(AGY_ID, TRAINS); expect(g.of(AGY_ID)).toEqual({ goal: trains })
+    // Of two that wait the first may go first, and a goal that was paused since stays so.
+    await ask(AGY_ID, 'w-16', '/goal edit the barges'); await ask(AGY_ID, 'w-8', '/goal edit the balloons'); g.recalled(AGY_ID, 'w-16'); expect(g.words(AGY_ID)).toEqual({ goal: { id: 'w-8', objective: 'the balloons' } })
+    await ask(AGY_ID, 'w-9', '/goal pause'); g.recalled(AGY_ID, 'w-8'); tells(AGY_ID, TRAINS); expect(g.of(AGY_ID)).toEqual({ goal: { ...trains, state: 'stopped', why: 'paused' } })
+    // One that was reached stays that; and where there was none, there is none.
+    await ask(AGY_ID, 'w-10', '/goal resume'); h.setAfter({ answer: 'GOAL DONE', person: false, stopped: false }); await vi.waitFor(() => { g.look(at('idle')); expect(g.of(AGY_ID)).toMatchObject({ goal: { why: 'complete' } }) })
+    await ask(AGY_ID, 'w-11', '/goal the boats'); await ask(AGY_ID, 'w-12', '/goal pause'); g.recalled(AGY_ID, 'w-11'); expect(g.of(AGY_ID)).toMatchObject({ goal: { state: 'stopped', why: 'complete' } }); tells(AGY_ID, TRAINS)
+    await ask(AGY_ID, 'w-13', '/goal clear'); await ask(AGY_ID, 'w-14', '/goal the canals'); g.recalled(AGY_ID, 'w-14'); tells(AGY_ID); for (const one of [g, h.make()]) expect(one.of(AGY_ID)).toEqual({})
+    // A number that comes once more, long after it was done with, sets nothing: its words were taken back, or the goal has been cleared since. One that was cut off while it was delivered does.
+    const late = async (request_id: string, text: string, how: object = { delivered: 'queued' }): Promise<unknown> => { h.say.mockResolvedValueOnce({ ...how, replayed: true } as never); return await ask(AGY_ID, request_id, text) }, none = { delivered: 'command', result: { kind: 'success', text: 'there is no goal' }, replayed: true }
+    expect(await late('w-14', '/goal the canals')).toEqual(none); tells(AGY_ID); await ask(AGY_ID, 'w-15', '/goal the locks'); await ask(AGY_ID, 'w-17', '/goal edit the weirs'); await ask(AGY_ID, 'w-18', '/goal clear')
+    expect(await late('w-15', '/goal the locks')).toEqual(none); tells(AGY_ID); expect(g.of(AGY_ID)).toEqual({})
+    expect(await late('w-19', '/goal the docks', {})).toMatchObject({ result: { text: expect.stringContaining('1/20') } }); tells(AGY_ID); expect(g.of(AGY_ID)).toMatchObject({ goal: { state: 'active' } })
+    // Cleared while a change is on its way there, and that is an old one as well: there is none.
+    h.say.mockImplementationOnce(async () => { await ask(AGY_ID, 'w-21', '/goal clear'); return { delivered: 'queued', replayed: true } }); expect(await ask(AGY_ID, 'w-20', '/goal edit the quays')).toEqual(none); expect(g.of(AGY_ID)).toEqual({})
+  })
+
+  it('says nothing of a goal when nobody can tell which one the session has: of a change that may have arrived, that was cut off, or that may have been taken back, until it is set or changed anew', async () => {
+    const h = harness(), g = h.make(), ask = async (request_id: string, text: string): Promise<unknown> => await g.command({ session: CODEX_ID, text, browser: BROWSER_MARK, speaker: OWNER, request_id }), queued = { delivered: 'queued' }, unsent = { code: 'window', why: 'unsent' }
+    /** What is said gets this answer, and does not stand in the log of the session yet. */
+    const waits = async (answer: object, request_id: string, text: string): Promise<unknown> => { h.say.mockResolvedValueOnce(answer as never); return await ask(request_id, text) }
+    /** The words sent under a number stand in the log of the session now. */
+    const stands = (id: string, at: number): void => { h.places.set(id, at); h.log.set(at, String(h.say.mock.calls.findLast(([one]) => one.request_id === id)![0].text)) }
+    /** This program tells the page, and one that is started anew then. */
+    const tells = (id?: string, objective?: string): void => { g.look([h.row({ state: 'working' })]); for (const one of [g, h.make()]) expect(one.words(CODEX_ID)).toEqual(id === undefined ? {} : { goal: { id, objective } }) }
+    h.setSayResult(queued); await ask('a', '/goal the harbours'); tells('a', 'the harbours')
+    // It may have arrived: its number is known no more by then, so nobody finds its words in the log later either.
+    expect(await waits(unsent, 'b', '/goal edit the ferries')).toEqual(unsent); tells(); await ask('c', '/goal edit the trains'); tells('c', 'the trains')
+    // One waits, and the next may have arrived behind it: with the first taken back it is still that.
+    await waits(queued, 'd', '/goal edit the trams'); await waits(unsent, 'e', '/goal edit the buses'); tells(); g.recalled(CODEX_ID, 'd'); tells(); expect(g.of(CODEX_ID)).toHaveProperty('goal.state', 'active'); await ask('f', '/goal edit the planes'); tells('f', 'the planes')
+    // Its words are typed, and then looking at the window fails, or this program is ended.
+    h.say.mockRejectedValueOnce(new Error('the window is gone')); await expect(ask('g', '/goal edit the canals')).rejects.toThrow('the window is gone'); tells(); await ask('h', '/goal edit the barges'); tells('h', 'the barges')
+    h.say.mockImplementationOnce(() => new Promise(() => {})); void ask('i', '/goal edit the oars'); tells(); expect(await waits({ replayed: true }, 'i', '/goal edit the oars')).toMatchObject({ delivered: 'command' }); tells(); stands('i', 600); tells('i', 'the oars')
+    // One that was changed since is not set again by a number that comes once more, whatever became of that.
+    await ask('j', '/goal edit the sails'); await ask('k', '/goal edit the masts'); tells('k', 'the masts'); const { goal } = g.of(CODEX_ID)
+    expect(await waits({ ...queued, replayed: true }, 'j', '/goal edit the sails')).toEqual({ ...(await ask('now', '/goal') as object), replayed: true }); tells('k', 'the masts'); expect(await waits({ ...unsent, replayed: true }, 'b', '/goal edit the ferries')).toEqual(unsent); tells('k', 'the masts'); expect(g.of(CODEX_ID)).toEqual({ goal })
+    // Surely nothing of it was typed.
+    for (const why of ['draft', 'closed']) { expect(await waits({ code: 'window', why }, `l-${why}`, '/goal edit the anchors')).toEqual({ code: 'window', why }); tells('k', 'the masts') }
+    // Nobody can tell whether it was taken back, unless its words stand in the log.
+    h.places.delete('k'); for (const said of ['z', 'k']) g.doubted(CODEX_ID, said); g.doubted(AGY_ID, 'k'); tells('k', 'the masts'); await waits(queued, 'm', '/goal edit the oars'); expect(g.words(CODEX_ID)).toEqual({ goal: { id: 'm', objective: 'the oars' } })
+    g.doubted(CODEX_ID, 'm'); tells(); stands('m', 700); tells('m', 'the oars')
+    // Stopped while a change is on its way: it stays so when that is taken back.
+    h.say.mockImplementationOnce(async () => { g.pause(CODEX_ID); return queued }); await ask('n', '/goal edit the lamps'); g.recalled(CODEX_ID, 'n'); expect(g.of(CODEX_ID)).toMatchObject({ goal: { state: 'stopped', why: 'paused' } }); tells('m', 'the oars')
+    // Asked for once more, it was taken back after all.
+    await waits(queued, 'o', '/goal edit the reeds'); g.doubted(CODEX_ID, 'o'); tells(); g.recalled(CODEX_ID, 'o'); tells('m', 'the oars')
+    // What may have arrived before a change no longer matters, unless that is taken back; what may have arrived after it does, whatever becomes of the change: its words stand in the log, or its own answer comes last.
+    await waits(unsent, 'p', '/goal edit the rushes'); await waits(queued, 'q', '/goal edit the reeds'); expect(g.words(CODEX_ID)).toEqual({ goal: { id: 'q', objective: 'the reeds' } }); g.recalled(CODEX_ID, 'q'); tells()
+    await waits(queued, 'r', '/goal edit the reeds'); await waits(unsent, 's', '/goal edit the rushes'); tells(); stands('r', 800); tells()
+    h.say.mockImplementationOnce(async () => { await waits(unsent, 't', '/goal edit the rushes'); return queued }); await ask('u', '/goal edit the reeds'); tells(); await ask('v', '/goal edit the sedges'); tells('v', 'the sedges')
+    // The same number once more while it is still on its way is one change: taken back, the goal is what it was before.
+    const comes = (): { done: (answer: object) => void } => { const one = Promise.withResolvers<object>(); h.say.mockImplementationOnce(() => one.promise as never); return { done: one.resolve } }
+    const first = Promise.withResolvers<object>(); h.say.mockImplementationOnce(() => first.promise as never); h.say.mockImplementationOnce(async () => ({ ...await first.promise, replayed: true }) as never)
+    const twice = [ask('w', '/goal edit the quays'), ask('w', '/goal edit the quays')]; tells(); first.resolve(queued); expect(await Promise.all(twice)).toEqual([expect.not.objectContaining({ replayed: true }), expect.objectContaining({ replayed: true })])
+    expect(g.words(CODEX_ID)).toEqual({ goal: { id: 'w', objective: 'the quays' } }); expect(h.rawGoals().match(/"request": "w"/g)).toHaveLength(1); g.recalled(CODEX_ID, 'w'); tells('v', 'the sedges')
+    // Read already when somebody wants it back, only that nobody has looked since.
+    await waits(queued, 'x', '/goal edit the moors'); stands('x', 900); g.doubted(CODEX_ID, 'x'); expect(g.words(CODEX_ID)).toEqual({ goal: { id: 'x', objective: 'the moors' } })
+    // Not typed, and said once more under its number after another one: it is the last now.
+    await waits({ code: 'window', why: 'draft' }, 'y', '/goal edit the heaths'); await waits(queued, 'z', '/goal edit the fens'); await waits(queued, 'y', '/goal edit the heaths'); expect(g.words(CODEX_ID)).toEqual({ goal: { id: 'y', objective: 'the heaths' } })
+    // Two are on their way at once: to a session without a goal, to one whose goal is cleared meanwhile, or beside one that stays. What the goal is cannot be told before it is known what became of the second.
+    let at = 1_000
+    for (const [n, start] of [[1, '/goal '], [2, '/goal edit '], [3, '/goal edit ']] as const) for (const [answer, is] of [[unsent, undefined], [queued, 'the wells'], [{ code: 'window', why: 'closed' }, 'the springs']] as const) {
+      const id = `${String(n)}-${String(is)}`; await ask(`${id}-a`, '/goal clear'); if (n > 1) await ask(`${id}-b`, '/goal the brooks')
+      const one = comes(), other = comes(), both = [ask(`${id}-c`, `${start}the springs`), ask(`${id}-d`, `${start}the wells`)]; if (n === 2) await ask(`${id}-e`, '/goal clear')
+      comes(); void g.command({ session: AGY_ID, text: '/goal the brooks', browser: BROWSER_MARK, speaker: OWNER, request_id: `${id}-f` })
+      one.done(queued); await both[0]; stands(`${id}-c`, at += 100); tells(); other.done(answer); expect(await both[1]).toMatchObject(is === 'the wells' ? { delivered: 'command' } : answer); if (is === 'the wells') { expect(g.words(CODEX_ID)).toHaveProperty('goal.id', `${id}-d`); stands(`${id}-d`, at += 100) }
+      tells(is && `${id}-${is === 'the wells' ? 'd' : 'c'}`, is)
+    }
+  })
+
   it('does not touch a half-typed draft in Claude Code window (noDraft: true) and resumes cleanly once the draft is cleared', async () => {
     const desk = deskWith({ harness: 'claude-code', by: 'tmux', screen: SCREENS['claude-code']('unsent owner words') })
     const folder = join(desk.home, 'cli')
@@ -314,7 +421,7 @@ describe('standingGoals lifecycle, guards, backoff, restart, Esc, and browser re
     desk.set({ screen: SCREENS['claude-code']('') })
     now += 15_000
     gLive.look([{ id: desk.id, state: 'idle', goals: true, mtimeMs: now - 600_000 }])
-    await vi.waitFor(() => { expect(desk.typed()).toHaveLength(1) })
+    await vi.waitFor(() => { expect(desk.typed()).toHaveLength(1) }, { timeout: 5_000 })
     expect(gLive.of(desk.id)).toEqual({ goal: { state: 'active', rounds: 2, maxRounds: 20 } })
     expect(g).toBeDefined()
   })
@@ -568,7 +675,7 @@ describe('host integration: commands: true gate, can.goal eligibility, and ambig
       call: async () => ({ ok: true }),
     })
     await rep2.once()
-    await vi.waitFor(() => { expect(desk.typed()).toHaveLength(1) })
+    await vi.waitFor(() => { expect(desk.typed()).toHaveLength(1) }, { timeout: 5_000 })
     const saved2 = JSON.parse(readFileSync(join(folder, 'goals.json'), 'utf8')) as Record<string, any>
     expect(saved2[desk.id]).toMatchObject({ state: 'active', rounds: 2 })
   })

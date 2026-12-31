@@ -441,6 +441,10 @@ describe('a2a-net user report --interval --open', () => {
     // What it runs below itself registers the session, as a window's program would.
     sb.installFakeClaude(['--id', 'dup-cc-1', '--registers'])
     sb.writeDelegate(host.baseUrl)
+    // It stood in a window before, with a goal: here that does not go on, and is not told.
+    const projects = join(sb.home, '.claude', 'projects', '-work'), at = Date.now(), by = { browser: ALLOWED_BROWSER, speaker: { kind: 'owner', id: 'u-1', name: 'Morgan' } }; mkdirSync(projects, { recursive: true })
+    writeFileSync(join(projects, 'dup-cc-1.jsonl'), `${JSON.stringify({ type: 'user', message: { content: 'the harbours\n\nThis is a standing goal: each time you come to rest A2A-NET says "go on" for me, for up to 20 rounds, without waiting for me.' }, timestamp: new Date(at).toISOString() })}\n`)
+    writeFileSync(join(sb.cliHome, 'goals.json'), JSON.stringify({ 'claude-code:dup-cc-1': { state: 'active', rounds: 1, maxRounds: 20, zh: false, by, request: 'g-1', asked: 'g-1', at, quiet: 0, place: 0 } }))
 
     const proc = sb.spawnReport(host.baseUrl, ['--open', sb.work])
     await waitFor(() => host.reports.length >= 1)
@@ -478,7 +482,8 @@ describe('a2a-net user report --interval --open', () => {
     })
     expect(row.asks).toHaveLength(1)
     // What waits behind the question stands on its page, under the number it was sent with.
-    const page = async (more: object = {}) => (await host.ask({ session: 'claude-code:dup-cc-1', limit: 10, chars: 5, ...more })).page as { queued?: unknown[] }
+    const page = async (more: object = {}) => (await host.ask({ session: 'claude-code:dup-cc-1', limit: 10, chars: 5, ...more })).page as { now?: object; queued?: unknown[] }
+    expect(row).not.toHaveProperty('goal'); expect((await page()).now).toMatchObject({ state: 'stopped' }); expect((await page()).now).not.toHaveProperty('goal')
     expect((await page()).queued).toEqual([{ text: 'after', at: expect.any(Number), request_id: 'r-2', cut: true, said: 'r-2' }]); expect(await page({ before: 1 })).not.toHaveProperty('queued')
     expect((await host.ask({ does: { do: 'answer', session: 'claude-code:dup-cc-1', key: row.asks![0]!.key, option: row.asks![0]!.options[0]!.key } })).did).toMatchObject({ ok: true })
     while ((await page()).queued?.length !== 0) await new Promise(done => setTimeout(done, 50))
