@@ -556,12 +556,16 @@ describe('a page that another machine brings', () => {
   })
 
   it('says how its session stands in the fields there are for it; one of another form is left out and takes nothing else with it', () => {
-    const todos = [{ content: 'the left', status: 'pending' }], now = { state: 'working', why: 'error', since: 5, activeAt: 6, model: 'm', effort: 'high', context: { used: 0, window: 2 }, todos }
+    const todos = [{ content: 'the left', status: 'pending' }], now = { state: 'working', why: 'error', since: 5, activeAt: 6, model: 'm', effort: 'high', context: { used: 0, window: 2 }, todos, goal: { id: 'g-1', objective: 'sort them\n\nall of them ', cut: true } }
     expect(brought({ events: [], now })).toStrictEqual({ events: [], now })
     for (const [odd, taken] of [[null, {}], ['x', {}], [[], {}], [{ token: 'x', state: 5, why: '', since: 'x', activeAt: 'x', model: ['m'], effort: {}, context: 'x', todos: 'x' }, {}], [{ since: 1.5, context: { used: -1, window: 5 }, todos: [] }, {}], [{ state: 'idle', context: { used: 1, window: 'x', by: 'x' } }, { state: 'idle', context: { used: 1 } }],
-      [{ todos: [null, { content: 5, status: 'pending' }, { content: 'a', status: 'lost' }, { content: 'b', status: 'pending', by: 'x' }] }, { todos: [{ content: 'b', status: 'pending' }] }]] as const) expect(brought({ events: [], now: odd }), JSON.stringify(odd)).toStrictEqual({ events: [], now: taken })
+      [{ todos: [null, { content: 5, status: 'pending' }, { content: 'a', status: 'lost' }, { content: 'b', status: 'pending', by: 'x' }] }, { todos: [{ content: 'b', status: 'pending' }] }],
+      [{ goal: 'x' }, {}], [{ goal: { id: 'g-1' } }, {}], [{ goal: { id: 'g-1', objective: ' \n' } }, {}], [{ state: 'idle', goal: { id: 5, objective: 'a', cut: 'yes', rounds: 1 } }, { state: 'idle', goal: { objective: 'a' } }]] as const) expect(brought({ events: [], now: odd }), JSON.stringify(odd)).toStrictEqual({ events: [], now: taken })
     const long = brought({ events: [], now: { state: 's'.repeat(99), why: 'w'.repeat(99), model: 'm'.repeat(999), effort: 'e'.repeat(99), todos: Array.from({ length: 300 }, () => ({ content: 'c'.repeat(9999), status: 'pending' })) } })!.now!
     expect([long.state!.length, long.why!.length, long.model!.length, long.effort!.length, long.todos!.length, long.todos![0]!.content.length]).toEqual([32, 32, 200, 32, 200, 1000])
+    // A goal that is longer than it may be says so, and does not end in half a character.
+    const goal = (objective: string): unknown => brought({ events: [], now: { goal: { id: 'g'.repeat(999), objective } } })!.now!.goal, id = 'g'.repeat(128)
+    expect([goal('o'.repeat(8000)), goal('o'.repeat(8001)), goal(`${'o'.repeat(7999)}\u{1F511}`)]).toStrictEqual([{ id, objective: 'o'.repeat(8000) }, { id, objective: 'o'.repeat(8000), cut: true }, { id, objective: 'o'.repeat(7999), cut: true }])
   })
 
   it('has what waits for its session, each saying with the number it was sent under or its said id; one of another form is left out and takes nothing else with it', () => {

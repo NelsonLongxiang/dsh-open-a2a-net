@@ -29,7 +29,7 @@ import { chooseModel, choiceIn, hostModels, modelNow, ownerModels, type HostMode
 import { cleanSessionName, hostSessionTitle, renameOwnerSession } from '../user-session-rename.ts'
 import type { OwnerDelegates } from '../superagent/host/owner-delegate.ts'
 import { isTranscriptBufferCapError, TRANSCRIPT_DEFAULT_LIMIT, TRANSCRIPT_ENTRY_TEXT_CAP, TRANSCRIPT_MAX_LIMIT, TRANSCRIPT_PAGE_CHARS_MAX } from '../session-transcript.ts'
-import { atWork, goalWithPickup, listUserSessions, newOwnerAuditRequestId, ownerOnlySpeaker, sessionGoalFrom, standsNow, OWNER_PROMPT_BODY_MAX_BYTES, OWNER_REQUEST_ID, OWNER_REQUEST_ID_HEADER, PromptIdempotency, ownerSeat, ownerLiveSeat, ownerSeatState, goalCommand, prepareOwnerPrompt, type HostAttachments, type HostCommands, type OutsideSessions, type PromptAgent, type SeatRole, type SessionGoal, type SessionWake, type UserRefusal } from '../user-sessions.ts'
+import { atWork, goalWithPickup, listUserSessions, newOwnerAuditRequestId, ownerOnlySpeaker, objectiveFrom, sessionGoalFrom, standsNow, OWNER_PROMPT_BODY_MAX_BYTES, OWNER_REQUEST_ID, OWNER_REQUEST_ID_HEADER, PromptIdempotency, ownerSeat, ownerLiveSeat, ownerSeatState, goalCommand, prepareOwnerPrompt, type HostAttachments, type HostCommands, type OutsideSessions, type PromptAgent, type SeatRole, type SessionGoal, type SessionWake, type UserRefusal } from '../user-sessions.ts'
 import type { Answered } from '../owner-asks.ts'
 import { answerOwnerAsk } from '../user-session-answer.ts'
 import { askOwnHost } from '../own-request.ts'
@@ -76,8 +76,8 @@ export interface UserSessionFaceDeps {
   readonly localMachineStats?: () => MachineStatsEntry | undefined
   readonly nameOf: (agent: unknown) => string
   readonly teamOf: (agent: unknown) => string
-  /** What is known of a session the host unloaded or has not loaded: its name and team, the model it goes on with, how its goal stands. */
-  readonly asleepRow?: (id: string) => { readonly name?: string | undefined; readonly team: string; readonly choice?: ModelChoice | null | undefined; readonly goal?: SessionGoal | undefined } | undefined
+  /** What is known of a session the host unloaded or has not loaded: its name and team, the model it goes on with, how its goal stands and what that is. */
+  readonly asleepRow?: (id: string) => { readonly name?: string | undefined; readonly team: string; readonly choice?: ModelChoice | null | undefined; readonly goal?: SessionGoal | undefined; readonly objective?: string | undefined } | undefined
   /** Reads the host's list of its stored sessions again. Until then `asleepRow` leaves out the model of one that was loaded since it was read last. */
   readonly readStored?: () => Promise<void>
   /** The sessions of this host that have not joined: how many there are, and those whose goal is not finished. */
@@ -558,16 +558,20 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       return { ok: false, status: 409, code: 'no-images', why: 'model', error: `model "${choice.model}" does not accept images; switch to a model that supports images` }
     } catch { return undefined }
   }
-  /** How the goal of a session of this host stands: a loaded one is asked, of any other the host's list says it. */
-  const goalOf = (id: string): SessionGoal | undefined => { const agent = loaded(id), goal = agent === undefined ? d.asleepRow?.(id)?.goal : sessionGoalFrom(hostSays(() => (service('goals') as { get?(of: unknown): unknown } | undefined)?.get?.(agent)), true), pickup = d.pickup?.(id); return goal === undefined ? undefined : goalWithPickup(goal, pickup) }
+  /** The goal of a session of this host, how it stands and in its own words: a loaded one is asked, of any other the host's list says it. */
+  const goalHere = (id: string): { readonly goal?: SessionGoal | undefined; readonly objective?: string | undefined } => {
+    const agent = loaded(id), told = agent === undefined ? undefined : hostSays(() => (service('goals') as { get?(of: unknown): unknown } | undefined)?.get?.(agent))
+    return agent === undefined ? d.asleepRow?.(id) ?? {} : { goal: sessionGoalFrom(told, true), objective: objectiveFrom(told) }
+  }
+  const goalOf = (id: string): SessionGoal | undefined => { const { goal } = goalHere(id), pickup = d.pickup?.(id); return goal === undefined ? undefined : goalWithPickup(goal, pickup) }
   /**
    * How a session of this host stands: as a loaded one holds it, or as the log of one that rests says, and the host's list where the newest page of it
    * names no model. A page is read of any session here, so this asks the host for the session too, not the network: one that has not joined is loaded as well.
    */
   const standsHere = (id: string, path: string, told: Standing = {}): Standing => {
     const agent = loaded(id), choice = agent !== undefined || told.model === undefined ? choiceOf(id) : undefined
-    const works = agent === undefined ? { state: 'idle' as const } : atWork(agent, d.heardAt?.(id)), from = agent === undefined ? path : sessionEventsView(agent.session)
-    const stands = { ...told, ...standsNow(works, (d.asked?.(id) ?? []).length > 0, () => dshLast(from, 0, LOG_MS).failed), ...(choice ? { model: choice.model, effort: choice.reasoningEffort } : {}) }
+    const works = agent === undefined ? { state: 'idle' as const } : atWork(agent, d.heardAt?.(id)), from = agent === undefined ? path : sessionEventsView(agent.session), { goal, objective } = goalHere(id)
+    const stands = { ...told, ...(goal === undefined ? {} : { goal: { id: goal.id, objective } }), ...standsNow(works, (d.asked?.(id) ?? []).length > 0, () => dshLast(from, 0, LOG_MS).failed), ...(choice ? { model: choice.model, effort: choice.reasoningEffort } : {}) }
     const host = service('sessionProjections') as { snapshot?(session: unknown, keys: readonly string[]): { readonly values: Readonly<Record<string, unknown>> } } | undefined
     const held = agent === undefined ? undefined : hostSays(() => host?.snapshot?.(agent.session, ['contextPressure', 'todos']).values)
     if (held === undefined) return standing(stands)

@@ -363,11 +363,12 @@ createInterface({ input: process.stdin }).on('line', l => {
     // Idle sweep queued right before a new turn begins must leave the newly working turn alone.
     clock += 100
     ;(acp as unknown as { sweepIdle: () => void }).sweepIdle()
-    await acp.say(s2, '[[delay:120]] must-finish')
-    await acp.say(s3, '[[delay:400]] busy3')
+    // Both are at work for long enough that a slow machine gets to the next line before either is done.
+    await acp.say(s2, '[[delay:1500]] must-finish')
+    await acp.say(s3, '[[delay:1500]] busy3')
     await expect(acp.say(s1, 'blocked')).rejects.toMatchObject({ code: 'busy' } satisfies Partial<AcpRefusal>)
     await vi.waitFor(() => {
-      expect(e.readLog().some(r => r.event === 'turn-done' && r.text === '[[delay:120]] must-finish' && !r.cancelled)).toBe(true)
+      expect(e.readLog().some(r => r.event === 'turn-done' && r.text === '[[delay:1500]] must-finish' && !r.cancelled)).toBe(true)
       expect(sessionOf(acp, s2)?.state).toBe('idle')
       expect(sessionOf(acp, s3)?.state).toBe('idle')
     }, WAIT)

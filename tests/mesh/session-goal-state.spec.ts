@@ -3,7 +3,10 @@
  * Mesh tests for `goal` status on `GET /__dsh_a2a/user/sessions`:
  * - Live sessions read from `ctx.goals.get(agent)` across active, disarmed, paused, blocked, round-limit, complete, and none.
  * - Sleeping sessions read from `sessionController.list()` `projections.values.goal` WITHOUT loading/materializing the session.
+ * What the goal is stands in `now.goal` of the session's newest page alone, for whoever may read the session.
  */
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { asleep, HAS, host, known } from './owner-sessions.ts'
 
@@ -57,6 +60,41 @@ describe('goal state on GET /__dsh_a2a/user/sessions', () => {
     expect(row.goal).toEqual({ id: 'g-sleep', state: 'stopped', why: 'disarmed', rounds: 6, maxRounds: 20 })
     expect(JSON.stringify(row)).not.toContain('NEVER_SHOWN')
     expect(h.controller.resolveAgent).not.toHaveBeenCalled()
+  })
+
+  it('says what the goal is on the newest page of the session alone, in its own words, whether the session is loaded or sleeps', async () => {
+    const h = await host({ home: known() }), page = async (query = '', delegate = h.token('session.read')): Promise<any> => await h.call('GET', `user/session?id=${HAS}&format=events${query}`, undefined, delegate)
+    let current: unknown = undefined
+    h.node.ctx.provide('goals' as never, { get: (agent: unknown) => agent === h.has.agent ? current : undefined } as never)
+    expect((await page()).now).toEqual({ state: 'working' })
+    const set = { id: 'g-1', revision: 1, objective: 'PRIVATE words\n\nin two parts', phase: 'active', activation: 'armed', roundsStarted: 2, maxGoalRounds: 12 }; current = set
+    for (const query of ['', '&steps=none', '&after=0']) expect((await page(query)).now, query).toEqual({ state: 'working', goal: { id: 'g-1', objective: set.objective } })
+    // Changed, stopped and reached it is the same goal; what is no goal has no words either.
+    for (const [more, objective] of [[{ revision: 2, objective: 'PRIVATE, but others' }, 'PRIVATE, but others'], [{ phase: 'paused' }, set.objective], [{ phase: 'complete' }, set.objective], [{ phase: 'lost' }, undefined]] as const) {
+      current = { ...set, ...more }; expect((await page()).now, JSON.stringify(more)).toEqual({ state: 'working', ...(objective === undefined ? {} : { goal: { id: 'g-1', objective } }) })
+    }
+    // An older page, the list, what other hosts read, and whoever may not read the session: nothing of the words.
+    current = set; const older = await page('&before=1'); expect(older).toMatchObject({ status: 200 }); expect(older).not.toHaveProperty('now')
+    expect(await page('', h.token('session.list'))).toMatchObject({ status: 403, code: 'owner-delegate-scope' })
+    for (const told of [older, await h.call('GET', 'user/sessions'), await h.state(), h.audit()]) expect(JSON.stringify(told)).not.toContain('PRIVATE')
+    // Asleep: the host's own list has it, and nothing is loaded for it.
+    const start = Date.now(); vi.spyOn(Date, 'now').mockImplementation(() => start + 61_000)
+    h.controller.list = (async () => ({ items: [{ sessionId: HAS, projections: { values: { goal: { goal: { id: 'g-1', revision: 3, objective: 'PRIVATE as it was left', phase: 'active', maxGoalRounds: 12 }, roundsStarted: 3 } } } }] })) as never
+    h.unload(); await vi.waitFor(async () => { expect((await page()).now).toEqual({ state: 'idle', goal: { id: 'g-1', objective: 'PRIVATE as it was left' } }) })
+    const listed = await h.call('GET', 'user/sessions'); expect(listed.sessions.find(({ id }: { id: string }) => id === HAS).goal).toEqual({ id: 'g-1', state: 'stopped', why: 'disarmed', rounds: 3, maxRounds: 12 })
+    for (const told of [listed, await h.state(), h.audit()]) expect(JSON.stringify(told)).not.toContain('PRIVATE')
+    expect(h.controller.resolveAgent).not.toHaveBeenCalled()
+  })
+
+  it('says what the goal of a session is that has not joined only while that is loaded', async () => {
+    const home = known(), OUTSIDE = 'session-cccccccc11112222', at = join(home, 'sessions', 'x', OUTSIDE); mkdirSync(at, { recursive: true }); writeFileSync(join(at, 'session.jsonl'), '{"type":"session/start","seq":0,"data":{}}\n')
+    const h = await host({ home }), apart = h.begin(OUTSIDE), goal = { id: 'g-9', revision: 1, objective: 'the harbours', phase: 'active', maxGoalRounds: 20 }, now = async () => (await h.call('GET', `user/session?id=${OUTSIDE}&format=events`)).now
+    h.node.ctx.provide('goals' as never, { get: (agent: unknown) => agent === apart.agent ? { ...goal, activation: 'armed', roundsStarted: 2 } : undefined } as never)
+    h.controller.list = (async () => ({ items: [{ sessionId: OUTSIDE, projections: { values: { goal: { goal, roundsStarted: 2 }, lastUserMessage: { text: 'sail' } } } }] })) as never
+    expect(await now()).toEqual({ state: 'working', goal: { id: 'g-9', objective: 'the harbours' } })
+    const start = Date.now(), { agents } = h.node, { roots, get } = agents as unknown as { roots(): Array<{ id: string }>; get(id: string): unknown }; vi.spyOn(Date, 'now').mockImplementation(() => start + 61_000)
+    Object.assign(agents, { roots: () => roots().filter(({ id }) => id !== OUTSIDE), get: (id: string) => id === OUTSIDE ? undefined : get(id) }); h.node.ctx.emit('agent/disposed', { agent: apart.agent } as never)
+    await vi.waitFor(async () => { expect((await h.call('GET', 'user/sessions')).outside.goals).toMatchObject([{ id: OUTSIDE, state: 'idle', goal: { id: 'g-9' } }]) }); expect(await now()).toEqual({ state: 'idle' })
   })
 
   it('still lists the sessions when the host fails to say how a goal stands', async () => {
