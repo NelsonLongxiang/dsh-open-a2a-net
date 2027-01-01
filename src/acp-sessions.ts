@@ -58,7 +58,7 @@ export interface AcpSession {
   readonly mtimeMs: number
 }
 export class AcpRefusal extends Error {
-  constructor(readonly code: 'harness' | 'folder' | 'name' | 'not-signed-in' | 'unknown-session' | 'busy' | 'in-window' | 'model' | 'option' | 'request-id-conflict' | 'failed', message: string) {
+  constructor(readonly code: 'harness' | 'folder' | 'name' | 'not-signed-in' | 'unknown-session' | 'busy' | 'in-window' | 'model' | 'option' | 'request-id-conflict' | 'queue-full' | 'failed', message: string) {
     super(message); this.name = 'AcpRefusal'
   }
 }
@@ -74,10 +74,15 @@ export interface AcpSessionsOptions {
   readonly validateFolder?: (folder: string) => string | undefined
   /** Read-only probe for closed native sessions and open-window checks (injectable in tests). */
   readonly closedProbe?: ClosedSessionProbe
+  /** Whether the owner still lets this agent speak to that session, for the delegate its words came with, and by the opening they were said under; undefined as long as nobody can tell. */
+  readonly lets?: (id: string, agent: string, by: string | undefined, opened: number | undefined) => boolean | undefined
 }
 
 export interface AcpImageRef { readonly path: string; readonly type: string }
-interface AcpWait { readonly key: string; readonly text: string; readonly at: number; readonly request_id?: string; readonly by?: string; readonly images?: readonly AcpImageRef[] }
+/** Whose words these are when they are not the owner's, and when that was opened which let them in. */
+interface AcpAgent { readonly id: string; readonly name: string; readonly opened?: number }
+/** `stopped`: it waited when a person stopped the session, and goes on once whoever said it says more, or the owner does. */
+interface AcpWait { readonly key: string; readonly text: string; readonly at: number; readonly request_id?: string; readonly by?: string; readonly agent?: AcpAgent; readonly images?: readonly AcpImageRef[]; stopped?: boolean }
 interface RawOpt { readonly id: string; readonly category?: string; readonly currentValue?: string; readonly options: readonly { readonly value: string; readonly name: string; readonly description?: string }[] }
 interface Stored {
   readonly harness: string; readonly folder: string; readonly cliHome: string; name: string; customName?: boolean
@@ -89,10 +94,10 @@ interface Stored {
   readonly request?: string
   /** What is said of it after a restart when it was not at rest: it failed, or was at work. */
   left?: { readonly why: 'error' | 'exited'; readonly error?: string; readonly failed?: BrokenOff }; waits: AcpWait[]
-  /** Recent `request_id`s already handed to the session, for distinguishing `read` from `gone` on recall. */
+  /** Recent `request_id`s already handed to the session ({@link readAs}), for distinguishing `read` from `gone` on recall. */
   readSaid?: string[]
   /** Recent `request_id`s already recalled (with delegate `by`), persisted so restarts/retries return `replayed: true`. */
-  recalledSaid?: Array<{ readonly said: string; readonly by?: string }>
+  recalledSaid?: Array<{ readonly said: string; readonly by?: string; readonly agent?: string }>
 }
 /** `begun` is over once the program is up and the turn goes on, or once there is no turn because it could not be started. */
 interface Turn { stopping: boolean; readonly begun: Promise<void>; readonly done: Promise<void>; readonly resolveDone: () => void }
@@ -105,13 +110,18 @@ interface Live {
   replyBuf: string; replyOpen: boolean
 }
 
-const STOP_MS = 10_000, CLOSE_MS = 5_000, SAID_CAP = 2_000, RESUME_STALE_MS = 3_600_000
+const STOP_MS = 10_000, CLOSE_MS = 5_000, SAID_CAP = 2_000, RESUME_STALE_MS = 3_600_000, MOST_OF_AGENT = 50
 const INIT = { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'a2a-net', version: '0.1.0' } }
 const endingByDir = new Map<string, Promise<void>>()
 const optOf = (opts: readonly RawOpt[] | undefined, cat: string) => opts?.find(o => o.category === cat)
 const msgOf = (err: unknown) => err instanceof Error ? err.message : String(err)
 const isDir = (p: string) => { try { return statSync(p).isDirectory() } catch { return false } }
 const rawIdOf = (id: string, harness: string) => id.slice(harness.length + 1)
+/** A number among those that were read: an agent's with who that is, as nobody is told of another's. */
+const readAs = (said: string, agent: string | undefined): string => agent === undefined ? said : `${agent} ${said}`
+
+/** What waits, in the order in which it goes in: the owner's words before those of agents, and otherwise as they came. */
+const inOrder = (waits: readonly AcpWait[]): AcpWait[] => [false, true].flatMap(agents => waits.filter(word => (word.agent !== undefined) === agents))
 
 function isStored(value: unknown): value is Stored {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
@@ -267,6 +277,8 @@ export class AcpSessions {
     reapOrphanGroups(this.store)
     for (const [id, rec] of this.store.entries()) {
       rec.config = rec.config && parseConfigOptions(rec.config)
+      // Written down by a version that kept this for the session alone.
+      if (rec.stoppedByHuman) for (const word of rec.waits) word.stopped = true
       this.live.set(id, Object.assign(this.freshLive(), rec.left && { state: 'stopped' as const, ...rec.left }))
     }
     this.sweepTimer = setInterval(() => { this.sweepIdle() }, Math.max(10, Math.min(Math.floor(this.idleMs / 2), 30_000)))
@@ -298,31 +310,47 @@ export class AcpSessions {
       else this.releaseToWindow(id)
     }
   }
-  /** What was said to it by the owner that its program has not been given yet, the oldest first (preserving 0.8.43 text/request_id plus recallable `said`). */
+  /** What was said to it that its program has not been given yet, in the order in which it goes in: by the owner (preserving 0.8.43 text/request_id plus recallable `said`), then by agents they let speak there (`from`). */
   waiting(id: string): readonly Waiting[] {
-    return (this.store.get(id)?.waits ?? []).map(({ text, at, request_id }) => ({
+    return inOrder(this.store.get(id)?.waits ?? []).map(({ text, at, request_id, agent }) => ({
       text, at,
       ...(request_id === undefined ? {} : { request_id, said: request_id }),
+      ...(agent === undefined ? {} : { from: { kind: 'agent' as const, name: agent.name } }),
     }))
   }
-  /** Atomically remove one queued owner saying before it is handed to the session. */
-  recall(id: string, said: string, by?: string): { readonly recalled: true; readonly replayed?: true } | { readonly recalled: false; readonly why: 'read' | 'gone' } {
+  /** Atomically remove one queued saying before it is handed to the session: the owner's own, or that of an `agent`, by its number. */
+  recall(id: string, said: string, by?: string, agent?: string): { readonly recalled: true; readonly replayed?: true } | { readonly recalled: false; readonly why: 'read' | 'gone' } {
     this.notEnded()
     const rec = this.store.get(id)
     if (!rec) return { recalled: false, why: 'gone' }
     const i = rec.waits.findIndex(w => w.request_id === said)
     if (i !== -1) {
       const entry = rec.waits[i]!
-      if ((entry.by ?? '') !== (by ?? '')) return { recalled: false, why: 'gone' }
+      if ((entry.by ?? '') !== (by ?? '') || entry.agent?.id !== agent) return { recalled: false, why: 'gone' }
       rec.waits.splice(i, 1)
-      rec.recalledSaid = [...(rec.recalledSaid ?? []), { said, ...(entry.by !== undefined ? { by: entry.by } : {}) }].slice(-200)
+      rec.recalledSaid = [...(rec.recalledSaid ?? []), { said, ...(entry.by !== undefined ? { by: entry.by } : {}), ...(agent !== undefined ? { agent } : {}) }].slice(-200)
       this.touch(id, rec)
       return { recalled: true }
     }
-    if (rec.recalledSaid?.some(r => r.said === said && (r.by ?? '') === (by ?? '')) === true) {
+    if (rec.recalledSaid?.some(r => r.said === said && (r.by ?? '') === (by ?? '') && r.agent === agent) === true) {
       return { recalled: true, replayed: true }
     }
-    return { recalled: false, why: rec.readSaid?.includes(said) ? 'read' : 'gone' }
+    return { recalled: false, why: rec.readSaid?.includes(readAs(said, agent)) ? 'read' : 'gone' }
+  }
+  /** Whether these words may go in still: an agent's only for as long as it may speak there; undefined as long as nobody can tell. */
+  private mayGoIn(id: string, { agent, by }: AcpWait): boolean | undefined { return agent === undefined || this.opt.lets?.(id, agent.id, by, agent.opened) }
+  /** Takes back all that agents said where they may speak no more, and the session has not been given yet. @returns each of it. */
+  takeClosed(): Array<{ readonly session: string; readonly said: string; readonly agent: string }> {
+    return [...this.store].flatMap(([session, { waits }]) => waits.filter(word => this.mayGoIn(session, word) === false).flatMap(({ request_id: said = '', by, agent: { id: agent } = { id: '' } }) => this.recall(session, said, by, agent).recalled ? [{ session, said, agent }] : []))
+  }
+  /** The next of the words that wait, off its line; those that may go in no more are off it too. Those that a stop holds back stay, and those of which nobody can tell. */
+  private next(id: string, rec: Stored): AcpWait | undefined {
+    for (const word of inOrder(rec.waits)) {
+      const may = word.stopped === true ? undefined : this.mayGoIn(id, word)
+      if (may !== undefined) rec.waits.splice(rec.waits.indexOf(word), 1)
+      if (may === true) return word
+    }
+    return undefined
   }
   logOf(id: string): string | undefined {
     const rec = this.store.get(id)
@@ -428,12 +456,14 @@ export class AcpSessions {
    * The word stands in line before this waits for anything: words said one after the other stay in that order. It `waits` for a turn that has begun: while the
    * session is only being taken up nobody knows whether there will be one, and when there is none this word tries for itself.
    */
-  async say(id: string, text: string, { images = [], ...more }: { readonly request_id?: string; readonly by?: string; readonly images?: readonly AcpImageRef[] } = {}): Promise<'said' | 'waits'> {
+  async say(id: string, text: string, { images = [], ...more }: { readonly request_id?: string; readonly by?: string; readonly agent?: AcpAgent; readonly images?: readonly AcpImageRef[] } = {}): Promise<'said' | 'waits'> {
     this.notEnded()
     const rec = this.requireRecord(id), live = this.liveFor(id)
     if (this.windowsFind(rec)) { this.reconcileNativeWindows(); this.notInWindow(id, rec.harness) }
+    if (more.agent !== undefined && rec.waits.filter(word => word.agent?.id === more.agent?.id).length >= MOST_OF_AGENT) throw new AcpRefusal('queue-full', `Too many words of that agent wait already: ${id}`)
     const entry: AcpWait = { key: randomUUID(), text, at: this.now(), ...more, ...(images.length === 0 ? {} : { images: images.map(({ path, type }) => ({ path, type })) }) }
     rec.stoppedByHuman = undefined
+    for (const word of rec.waits) if (more.agent === undefined || word.agent?.id === more.agent.id) word.stopped = undefined
     rec.waits.push(entry); this.touch(id, rec, entry.at)
     for (let turn = live.turn; turn !== undefined; turn = live.turn) {
       await (turn.stopping ? turn.done : turn.begun)
@@ -441,8 +471,7 @@ export class AcpSessions {
     }
     // It went back to its window meanwhile.
     if (this.store.get(id) !== rec) { this.notInWindow(id, rec.harness); throw new AcpRefusal('unknown-session', `Not held here any more: ${id}`) }
-    // Stopped since: what was said before that waits until somebody says more.
-    if (this.store.get(id)?.stoppedByHuman === true) return 'waits'
+    if (entry.stopped === true) return 'waits'
     if (this.ended) {
       const i = rec.waits.findIndex(w => w.key === entry.key)
       if (i !== -1) { rec.waits.splice(i, 1); this.save(id, rec) }
@@ -454,7 +483,8 @@ export class AcpSessions {
     const rec = this.store.get(id), live = this.live.get(id), turn = live?.turn
     if (!rec || !live || !turn) return false
     turn.stopping = true
-    rec.stoppedByHuman = true; this.save(id, rec)
+    rec.stoppedByHuman = true; for (const word of rec.waits) word.stopped = true
+    this.save(id, rec)
     this.dropAsks(live)
     if (live.proc?.alive) live.proc.notify('session/cancel', { sessionId: rawIdOf(id, rec.harness) })
     let timer: NodeJS.Timeout | undefined
@@ -493,12 +523,12 @@ export class AcpSessions {
     return op
   }
 
-  private resumeQueued(): void {
+  /** Goes on with what has waited since before this program began: when it begins, and again once it can be told what of an agent's may go in. */
+  resumeQueued(): void {
     const now = this.now()
     for (const [id, rec] of this.store.entries()) {
-      if (rec.waits.length === 0 || rec.stoppedByHuman) continue
-      const front = rec.waits[0]!
-      if (now - front.at >= RESUME_STALE_MS) continue
+      const front = inOrder(rec.waits).find(word => word.stopped !== true && this.mayGoIn(id, word) === true)
+      if (front === undefined || now - front.at >= RESUME_STALE_MS) continue
       const live = this.liveFor(id)
       if (live.turn) continue
       unattended(this.opt.log, `acp ${id} resume queued`, async () => {
@@ -529,17 +559,17 @@ export class AcpSessions {
       else { const at = this.now(); live.state = 'stopped'; live.why = 'error'; live.error = msgOf(error); live.failed = { code: failureCodeOf(error), at } }
       this.touch(id, rec); resolveDone(); throw error
     } finally { resolveBegun() }
-    const first = !turn.stopping && !this.ended ? rec.waits.shift() : undefined
+    const first = !turn.stopping && !this.ended ? this.next(id, rec) : undefined
     if (!first) { live.turn = undefined; this.setIdle(id, rec, live); resolveDone(); return 'waits' }
-    this.noteRead(rec, first.request_id)
+    this.noteRead(rec, first)
     this.touch(id, rec)
     unattended(this.opt.log, `acp ${id} turn`, () => this.runTurn(id, rec, live, turn, proc, first))
     return first.key === myKey ? 'said' : 'waits'
   }
 
-  private noteRead(rec: Stored, said: string | undefined): void {
-    if (typeof said !== 'string' || said === '') return
-    const list = rec.readSaid ?? []
+  private noteRead(rec: Stored, { request_id, agent }: AcpWait): void {
+    if (typeof request_id !== 'string' || request_id === '') return
+    const list = rec.readSaid ?? [], said = readAs(request_id, agent?.id)
     if (!list.includes(said)) list.push(said)
     if (list.length > 200) list.splice(0, list.length - 200)
     rec.readSaid = list
@@ -585,8 +615,8 @@ export class AcpSessions {
         try { ended = ((await proc.request('session/prompt', { sessionId: rawId, prompt: this.buildPrompt(given) })) as { stopReason?: unknown } | undefined)?.stopReason } finally { heard(() => answered?.()) }
         this.dropAsks(live)
         if (turn.stopping || live.proc !== proc) { handedOff = shouldYield(); break }
-        const next = rec.waits.shift(); if (!next) { handedOff = shouldYield(); break }
-        this.noteRead(rec, next.request_id)
+        const next = this.next(id, rec); if (!next) { handedOff = shouldYield(); break }
+        this.noteRead(rec, next)
         word = next; ended = undefined; this.touch(id, rec)
       }
       if (live.turn === turn) {

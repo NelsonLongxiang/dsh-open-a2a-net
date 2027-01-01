@@ -4,9 +4,10 @@
  */
 import { posix, win32 } from 'node:path'
 import { AcpRefusal, type AcpSession, type AcpSessions } from './acp-sessions.ts'
-import { REPORTED_ID_SHAPE } from './machine-reports.ts'
+import { letIn, REPORTED_ID_SHAPE, type LetIn } from './machine-reports.ts'
+import type { BrowserMark } from './machine-say.ts'
 import type { Answered } from './owner-asks.ts'
-import { OWNER_REQUEST_ID, readSpeaker, type Speaker } from './superagent/host/owner-delegate-scope.ts'
+import { agentIn, OWNER_REQUEST_ID, readSpeaker, type OnBehalfOf, type Speaker } from './superagent/host/owner-delegate-scope.ts'
 import { cleanSessionName } from './session-name.ts'
 import { readModelNow, readModels, type ModelNow, type ModelRow } from './user-session-model.ts'
 
@@ -24,6 +25,9 @@ export type HarnessDoes =
   /** What it can run on, and what it runs on now. */
   | { readonly do: 'models'; readonly session: string }
   | { readonly do: 'model'; readonly session: string; readonly model: string; readonly effort?: string; readonly speaker: Speaker }
+  /** Opens it to an agent of the owner's, whose words go in there from then on with the same delegate (`by`); `browser`, the one that was done from, stands beside the question. Or closes it, whoever opened it. */
+  | { readonly do: 'lets'; readonly session: string; readonly agent: OnBehalfOf; readonly on: true; readonly by: string; readonly speaker: Speaker; readonly browser?: BrowserMark }
+  | { readonly do: 'lets'; readonly session: string; readonly agent: Pick<OnBehalfOf, 'id'>; readonly on: false }
 
 export type HarnessDid =
   | { readonly ok: false; readonly code: string; readonly confirm?: string; readonly why?: string; readonly models?: readonly ModelRow[] }
@@ -41,7 +45,9 @@ export type HarnessDid =
       /** Whether the queued owner message was recalled before the session read it, and whether it was already recalled earlier. */
       readonly recalled?: boolean; readonly replayed?: true
       /** The model it had and the one it has, and those it can have; and where it is at work, from when on what was chosen counts: a model from its next step on, a level with the next words at the latest. */
-      readonly was?: ModelNow; readonly current?: ModelNow; readonly models?: readonly ModelRow[]; readonly from?: typeof FROM }
+      readonly was?: ModelNow; readonly current?: ModelNow; readonly models?: readonly ModelRow[]; readonly from?: typeof FROM
+      /** The agents it is open to now; and of what one said that it is closed to, the numbers of what came `back`, and of what was on its way in already, or nobody can tell of. */
+      readonly opened?: readonly LetIn[]; readonly back?: readonly string[]; readonly going?: readonly string[] }
 
 /** What the owner's list says of such a session beside what it says of every other. */
 export interface HeldRow {
@@ -92,6 +98,7 @@ export class SessionsDoer {
    * @param asked - hands over an answer to what a session in a window asks its user.
    * @param stops - ends the turn of a session that A2A-NET did not open.
    * @param models - says what a session can run on, or gives it the model that is `asked` for.
+   * @param lets - opens a session to an agent, or without `opens` closes it to that one.
    */
   constructor(
     private readonly sessions: AcpSessions | undefined, private readonly log: { warn(format: string, ...args: unknown[]): void },
@@ -100,10 +107,11 @@ export class SessionsDoer {
     private readonly renames?: (session: string, name: string, speaker: Speaker, request?: string) => Promise<HarnessDid>,
     private readonly recalls?: (session: string, said: string, speaker: Speaker, by?: string, request?: string) => Promise<HarnessDid>,
     private readonly models?: (session: string, asked?: { readonly model: string; readonly effort?: string }, speaker?: Speaker, request?: string) => Promise<HarnessDid>,
+    private readonly lets?: (session: string, agent: Pick<OnBehalfOf, 'id'>, opens?: { readonly by: string; readonly browser: BrowserMark | undefined }) => Promise<HarnessDid>,
   ) {}
 
   do(what: HarnessDoes, request?: string): Promise<HarnessDid> {
-    if (what.do === 'recall' || what.do === 'models') return this.exec(what, request)
+    if (what.do === 'recall' || what.do === 'models' || (what.do === 'lets' && !what.on)) return this.exec(what, request)
     const fingerprint = request !== undefined ? JSON.stringify(what) : ''
     if (request !== undefined) {
       const hit = this.seen.get(request)
@@ -147,6 +155,7 @@ export class SessionsDoer {
       if (what.do === 'recall') return this.recalls?.(what.session, what.said, what.speaker, what.by, request).catch(fail) ?? Promise.resolve({ ok: false, code: 'no-recall', why: 'older' })
       if (what.do === 'models') return this.models?.(what.session).catch(fail) ?? Promise.resolve({ ok: false, code: 'older' })
       if (what.do === 'model') return this.models?.(what.session, { model: what.model, ...(what.effort !== undefined ? { effort: what.effort } : {}) }, what.speaker, request).catch(fail) ?? Promise.resolve({ ok: false, code: 'older' })
+      if (what.do === 'lets') return this.lets?.(what.session, what.agent, what.on ? { by: what.by, browser: what.browser } : undefined).catch(fail) ?? Promise.resolve({ ok: false, code: 'older' })
       if (what.do === 'stop' && this.stops !== undefined && sessions?.list().some(({ id }) => id === what.session) !== true) return this.stops(what.session, request).catch(fail)
       if (sessions === undefined) return Promise.resolve({ ok: false, code: 'unknown-session' })
       switch (what.do) {
@@ -215,10 +224,16 @@ export function readDoes(value: unknown): HarnessDoes | undefined {
     case 'recall': {
       if (typeof value.session !== 'string' || !REPORTED_ID_SHAPE.test(value.session)) return undefined
       const said = typeof value.said === 'string' && OWNER_REQUEST_ID.test(value.said) ? value.said : undefined
-      const speaker = readSpeaker(value.speaker)
-      if (said === undefined || speaker?.kind !== 'owner' || speaker.via !== undefined) return undefined
+      const speaker = readSpeaker(value.speaker), one = speaker?.kind === 'owner' ? speaker.via === undefined : speaker?.kind === 'agent' && speaker.id !== undefined
+      if (said === undefined || !speaker || !one) return undefined
       const by = typeof value.by === 'string' && value.by.length <= 128 ? value.by : undefined
       return { do: 'recall', session: value.session, said, speaker, ...(by !== undefined ? { by } : {}) }
+    }
+    case 'lets': {
+      const { session, on, by } = value, asked = isRecord(value.agent) ? value.agent : {}, agent = agentIn(on === true ? asked : { id: asked.id, name: '-' }), speaker = readSpeaker(value.speaker)
+      if (typeof session !== 'string' || !REPORTED_ID_SHAPE.test(session) || agent === null) return undefined
+      if (on === false) return { do: 'lets', session, agent: { id: agent.id }, on }
+      return on === true && isShort(by) && speaker?.kind === 'owner' && speaker.via === undefined ? { do: 'lets', session, agent, on, by, speaker } : undefined
     }
     case 'answer': {
       if (typeof value.session !== 'string' || !REPORTED_ID_SHAPE.test(value.session) || !isShort(value.key)) return undefined
@@ -269,6 +284,10 @@ export function readDid(what: HarnessDoes, value: unknown): HarnessDid | undefin
     case 'model': {
       const was = readModelNow(value.was), current = readModelNow(value.current)
       return current === undefined ? undefined : { ok: true, ...(was !== undefined ? { was } : {}), current, ...(isRecord(value.from) ? { from: FROM } : {}) }
+    }
+    case 'lets': {
+      const words = (list: unknown): string[] => (Array.isArray(list) ? list : []).filter((one): one is string => typeof one === 'string' && OWNER_REQUEST_ID.test(one))
+      return Array.isArray(value.opened) ? { ok: true, opened: value.opened.flatMap(one => letIn(one) ?? []), back: words(value.back), going: words(value.going) } : undefined
     }
   }
 }

@@ -45,7 +45,7 @@ describe('userSessionRefusalNext (#282 S1)', () => {
       'no-idle-signal', 'state-unavailable', 'no-cancel-api', 'stop-unconfirmed', 'no-stop', 'deliver-failed',
       'report', 'machines-full', 'machine', 'not-readable', 'machine-silent',
       'skip', 'key', 'taken', 'ticket', 'no-queue-api', 'withdraw-failed',
-      'speaker', 'speaker-not-open', 'owner-voice-required', 'owner-deputy-required', 'owner-deputy-not-open', 'deputy-goal', 'time-zone',
+      'queue-full', 'speaker', 'speaker-not-open', 'owner-voice-required', 'owner-deputy-required', 'owner-deputy-not-open', 'deputy-goal', 'time-zone',
       'queue', 'queued', 'resetting', 'unfinished', 'not-resettable', 'no-reset-plugin',
       'session', 'name', 'in-window',
       'path', 'at', 'no-folder', 'not-found', 'outside', 'sealed', 'not-a-file', 'range',

@@ -401,7 +401,7 @@ describe('mesh HTTP session images', () => {
       body: JSON.stringify({ id: piNew, mode: 'steer', text: 'pic from agent', images: [image], speaker: { kind: 'agent', id: 'a-1', name: 'OtherAgent' }, browser: BROWSER, request_id: 'pi-img-agent' }),
     })
     expect(rOther.status).toBe(403)
-    expect(await rOther.json()).toMatchObject({ code: 'owner-delegate-scope' })
+    expect(await rOther.json()).toMatchObject({ code: 'owner-voice-required' })
 
     // Reporter started with ONLY `--send-to pi-web` (without `--say` or `--open`) sweeps >24h stale pictures on startup.
     const piCliDir = mkdtempSync(join(tmpdir(), 'a2a-pi-sweep-cli-'))

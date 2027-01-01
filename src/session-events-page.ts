@@ -61,7 +61,7 @@ interface Lined { readonly lined?: boolean }
 export const QUEUED_FROM_KINDS = ['deputy', 'agent', 'a2a', 'schedule', 'goal', 'plugin'] as const
 export type QueuedFromKind = typeof QUEUED_FROM_KINDS[number]
 export interface QueuedFrom { readonly kind: QueuedFromKind; readonly name?: string }
-/** What waits for a session that it has not read yet: owner entries carry `said` (+ optional `text`/`request_id`/`cut`/`lost`); non-owner entries carry `from` + `text` (never `said`). */
+/** What waits for a session that it has not read yet: owner entries carry `said` (+ optional `text`/`request_id`/`cut`/`lost`); non-owner entries carry `from` (+ `text` where it is kept, + `lost`), never `said`. */
 export interface Waiting { readonly text?: string; readonly at: number; readonly request_id?: string; readonly cut?: true; readonly said?: string; readonly lost?: string; readonly why?: string; readonly from?: QueuedFrom }
 /** How a session stands at the moment its newest page is read. What is not known is left out. */
 export interface Standing {
@@ -366,9 +366,9 @@ const waiting = ({ text, at, request_id: number, cut, said, lost, why, from }: R
       ...validLost,
     }]
   }
-  return validSaid === undefined ? [] : [{ said: validSaid, at, ...validLost }]
+  return validSaid !== undefined ? [{ said: validSaid, at, ...validLost }] : validFrom !== undefined ? [{ at, from: validFrom, ...validLost }] : []
 }
-/** What waits as a page has it: window-typed / owner / non-owner entries keep text (cut to `asked.chars` when given, stripped of window pictures); recallable owner entries keep `said` + `at` (+ optional `lost`, or `why` they still wait), non-owner entries carry `from` without `said`, deduplicated in read order. */
+/** What waits as a page has it: window-typed / owner / non-owner entries keep text (cut to `asked.chars` when given, stripped of window pictures); recallable owner entries keep `said` + `at` (+ optional `lost`, or `why` they still wait), non-owner entries carry `from` without `said`. What stands there twice under one number is there once, in read order. */
 export const queuedOn = (
   waits: ReadonlyArray<Readonly<{ readonly text?: unknown; readonly lined?: unknown; readonly cut?: unknown; readonly said?: unknown; readonly request_id?: unknown; readonly at?: unknown; readonly lost?: unknown; readonly why?: unknown; readonly from?: unknown }>>,
   asked?: Pick<EventsAsked, 'chars'>,
@@ -376,6 +376,8 @@ export const queuedOn = (
   const seen = new Set<string>(), out: Waiting[] = []
   for (const item of waits) {
     if (out.length >= QUEUED_MOST) break
+    const said = typeof item.said === 'string' ? item.said : typeof item.request_id === 'string' ? item.request_id : undefined
+    if (said !== undefined && seen.has(said)) continue
     if (typeof item.text === 'string') {
       const stripped = stripWindowPictures(item.text, item.lined === true).text
       const cut = asked !== undefined
@@ -383,15 +385,12 @@ export const queuedOn = (
         : { text: stripped, ...(item.cut === true ? { cut: true as const } : {}) }
       const [valid] = waiting({ ...cut, at: item.at, request_id: item.request_id, said: item.said, lost: item.lost, why: item.why, from: item.from })
       if (valid === undefined) continue
-      const key = valid.said ?? valid.request_id
-      if (key !== undefined) { if (seen.has(key)) continue; seen.add(key) }
+      if (said !== undefined) seen.add(said)
       out.push(valid)
       continue
     }
-    const said = typeof item.said === 'string' ? item.said : typeof item.request_id === 'string' ? item.request_id : undefined
-    if (said === undefined || seen.has(said)) continue
-    const [valid] = waiting({ said, at: item.at, lost: item.lost })
-    if (valid !== undefined) { seen.add(said); out.push(valid) }
+    const [valid] = waiting({ said, at: item.at, lost: item.lost, from: item.from })
+    if (valid !== undefined) { if (said !== undefined) seen.add(said); out.push(valid) }
   }
   return out
 }

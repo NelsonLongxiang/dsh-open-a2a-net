@@ -652,7 +652,6 @@ describe('reporter daemon mode never blocks first report or asked pollers on sta
       how: 'shared',
       group: `pi-web:${ID_A}:${HOME_1}`,
     })
-    expect(piRow?.memory?.group).not.toContain(String(process.pid))
     } finally {
       piApi.closeAllConnections()
       await new Promise<void>(go => piApi.close(() => go()))

@@ -21,6 +21,7 @@ import { answerCodex } from './asked-codex.mjs'
 import { closedWindows } from './closed-windows.mjs'
 import { filesHere } from './files.mjs'
 import { goalAsked, standingGoals } from './goals.mjs'
+import { sessionLets } from './lets.mjs'
 import { windowModels } from './model.mjs'
 import { HARNESSES, recentSessionFolders, reportSources, startedIn } from './report.mjs'
 import { collectFolders, heldSessionRow, insideAnyRoot } from './report-open.mjs'
@@ -55,6 +56,8 @@ const CLOSED_AGAIN_MS = 30_000
 export function reporter({ call, bytes, fails, homeName, machine, home, files, folder, says, shows = false, openRoots, skip = [], sources = reportSources(), sendTo = [], detectOs = detectSystem, makeSampler = createMachineSampler }) {
   const log = text => { console.log(`${new Date().toISOString()} ${text}`) }
   let told = new Set(), packs = true, stopping = false, lastStatus
+  /** Whether the home has answered a report of this program: until then it cannot be told what was closed to an agent while none ran here. */
+  let isHeard = false
   let acp, doer, heldRowFn, readDoesFn, questions, statsSampler, statsInit, daemonMode = false
   const shutdown = new AbortController()
   const ensureSampler = async () => {
@@ -87,7 +90,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
   const speaking = says || openOn || sendTo.length > 0
   const letIn = speaking || hasHeldFile ? browserGate(folder, log, openOn, sendTo, says, shows) : undefined
   let routes = new Map(), works = new Map(), goalCapable = new Set(), triggerChanged
-  const agy = agyAsks(files), shut = closedWindows(files, folder, skip)
+  const agy = agyAsks(files), shut = closedWindows(files, folder, skip), lets = sessionLets(folder)
   /** Nothing is typed into a console of Windows any more as soon as somebody has put this file here. */
   const typing = () => !existsSync(join(folder, 'no-typing'))
   /** How many of them go into a console window. */
@@ -261,8 +264,8 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
     const images = speaking ? { images: true } : {}
     const statsField = sample?.stats !== undefined ? { stats: sample.stats } : {}
     const payload = acp === undefined
-      ? { machine, home, sessions, ...images, renames: true, ...statsField }
-      : { machine, home, sessions, ...images, renames: true, ...statsField, opens: acp.installed(), folders: collectFolders(openRoots, held, recentSessionFolders(files, skip), { homeDir: files }), closed: closedNow(new Set([...held, ...rows.filter(row => row.why !== 'exited')].map(row => row.id))) }
+      ? { machine, home, sessions, ...images, renames: true, lets: lets.list(), ...statsField }
+      : { machine, home, sessions, ...images, renames: true, lets: lets.list(), ...statsField, opens: acp.installed(), folders: collectFolders(openRoots, held, recentSessionFolders(files, skip), { homeDir: files }), closed: closedNow(new Set([...held, ...rows.filter(row => row.why !== 'exited')].map(row => row.id))) }
     const included = additionalSessions(payload, extraWithMem)
     sessions.push(...included)
     const omitted = extraWithMem.reduce((n, list) => n + list.length, 0) - included.length
@@ -283,11 +286,21 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
       told = candidates
       routes = new Map([...next].filter(([id]) => told.has(id)))
       goalCapable = new Set(sessions.filter(row => row.goals === true && told.has(row.id)).map(row => row.id))
+      // What the owner has closed to an agent while this machine could not be reached is closed before anything else goes in.
+      for (const one of Array.isArray(out.close) ? out.close : []) close(one)
+      if (!isHeard) { isHeard = true; acp?.resumeQueued() }
+      try { lets.seen(told) } catch (error) { log(`which sessions are open to an agent could not be written down: ${error instanceof Error ? error.message : String(error)}`) }
       // Held owner words flush strictly before standing goals when a session comes to rest.
       say?.flushHeld(sessions)
       goals?.look(sessions.filter(row => told.has(row.id)))
     } else { routes.clear(); goalCapable.clear() }
     return { out, except }
+  }
+
+  /** Closes a session to an agent, as the home says: not one that has been opened anew since `at`. What waits there of its words comes back with `flushHeld`. */
+  const close = ({ session, agent, at }) => {
+    if (typeof session !== 'string' || typeof agent !== 'string' || !Number.isSafeInteger(at)) return
+    try { lets.close(session, agent, at) } catch (error) { log(`${session} could not be closed to an agent: ${error instanceof Error ? error.message : String(error)}`) }
   }
 
   /** The page of a session that is asked for. The newest says how the session stands at this moment, and what waits for it. Where that cannot be read, what the home was told last stands. */
@@ -341,7 +354,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
   const fileOf = shows ? filesHere({ home: files, folder, of: placesOf }) : undefined
   const fetchImage = (image, from) => bytes(`${HERE}/asked?machine=${machine.id}&home=${home}&image=${image}&from=${String(from)}`, IMAGE_PIECE_BYTES, shutdown.signal)
   const terminals = terminalAsker(log, shutdown.signal)
-  const say = speaking || hasHeldFile ? sayer(files, folder, log, { letIn, says, typing, terminals, acp: () => acp, fetchImage, native: id => routes.get(id)?.console === undefined ? routes.get(id) : undefined, consoles: id => typing() ? routes.get(id)?.console : undefined, logOf: logFor, onChanged: () => triggerChanged?.(), goesOn: id => goals?.goesOn(id) }) : undefined
+  const say = speaking || hasHeldFile ? sayer(files, folder, log, { letIn, lets, says, typing, terminals, acp: () => acp, fetchImage, native: id => routes.get(id)?.console === undefined ? routes.get(id) : undefined, consoles: id => typing() ? routes.get(id)?.console : undefined, logOf: logFor, onChanged: () => triggerChanged?.(), goesOn: id => goals?.goesOn(id) }) : undefined
   const wordsOf = one => { const said = (one.data.message ?? one.data).content; return typeof said === 'string' ? said : (said ?? []).map(part => part.type === 'reasoning' ? '' : (part.text ?? '')).join('\n') }
   /** What a person said to a session at a byte offset of its log. */
   const saidAt = (session, place) => {
@@ -448,29 +461,31 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
         }
         return await say.rename(id, name, speaker, reqKey)
       }
-      /** Recalls one queued owner message (`held` ACP, `codex`, or reporter-held Claude Code / Antigravity window), strictly matching owner-only speaker and delegate `by`. */
+      /** Recalls one queued message (`held` ACP, `codex`, or reporter-held Claude Code / Antigravity window) of the owner's, or of an agent the session is open to, strictly matching whose it is and the delegate `by`. */
       const recallSession = async (id, said, speaker, by) => {
         if (!told.has(id)) return { ok: false, code: 'unknown-session' }
-        if (speaker?.kind !== 'owner' || speaker.via !== undefined) return { ok: false, code: 'owner-voice-required' }
+        const agent = speaker?.kind === 'agent' ? speaker.id : undefined
+        if (agent === undefined && (speaker?.kind !== 'owner' || speaker.via !== undefined)) return { ok: false, code: 'owner-voice-required' }
+        if (agent !== undefined && lets.one(id, agent, by) === undefined) return { ok: false, code: 'speaker-not-open' }
         if (acp?.list().some(row => row.id === id) === true) {
-          const out = acp.recall(id, said, by)
+          const out = acp.recall(id, said, by, agent)
           if (out.recalled) {
-            if (!out.replayed) { say?.markRecalled(said, id, by); changed() }
+            if (!out.replayed) { say?.markRecalled(said, id, by, agent); changed() }
             return { ok: true, recalled: true, ...(out.replayed ? { replayed: true } : {}) }
           }
-          if (say?.wasRecalled(id, said, by) === true) return { ok: true, recalled: true, replayed: true }
-          const read = out.why === 'read' || say?.placeOf(id, said) !== undefined
+          if (say?.wasRecalled(id, said, by, agent) === true) return { ok: true, recalled: true, replayed: true }
+          const read = out.why === 'read' || (agent === undefined ? say?.placeOf(id, said) : say?.lookupQueued(id, said, by, agent)?.place) !== undefined
           return { ok: true, recalled: false, why: read ? 'read' : 'gone' }
         }
         const route = routes.get(id)
         const usesHeld = id.startsWith('pi-web:')
           || ((id.startsWith('claude-code:') || id.startsWith('antigravity:')) && route?.recall === undefined
-            && (route === undefined || route.console !== undefined || (say?.heldQueued(id).length ?? 0) > 0 || say?.wasRecalled(id, said, by) === true))
+            && (route === undefined || route.console !== undefined || (say?.heldQueued(id).length ?? 0) > 0 || say?.wasRecalled(id, said, by, agent) === true))
         if (usesHeld) {
-          const heldOut = await say?.recallHeld(id, said, by)
+          const heldOut = await say?.recallHeld(id, said, by, agent)
           if (heldOut !== undefined) return heldOut
-          const info = say?.lookupQueued(id, said, by)
-          if (info?.recalled === true || (info === undefined && say?.wasRecalled(id, said, by) === true)) {
+          const info = say?.lookupQueued(id, said, by, agent)
+          if (info?.recalled === true || (info === undefined && say?.wasRecalled(id, said, by, agent) === true)) {
             return { ok: true, recalled: true, replayed: true }
           }
           if (info === undefined) return { ok: true, recalled: false, why: 'gone' }
@@ -481,8 +496,8 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
           const why = route?.ways?.recall
           return { ok: false, code: 'no-recall', why: typeof why === 'string' ? why : 'no-entry' }
         }
-        const info = say?.lookupQueued(id, said, by)
-        if (info?.recalled === true || (info === undefined && say?.wasRecalled(id, said, by) === true)) {
+        const info = say?.lookupQueued(id, said, by, agent)
+        if (info?.recalled === true || (info === undefined && say?.wasRecalled(id, said, by, agent) === true)) {
           return { ok: true, recalled: true, replayed: true }
         }
         if (info === undefined) {
@@ -496,7 +511,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
         if (out.code === 'recall-unconfirmed') goals?.doubted(id, said)
         if (!out.ok) return out
         if (out.recalled) {
-          say?.markRecalled(said, id, by)
+          say?.markRecalled(said, id, by, agent)
           goals?.recalled(id, said)
           changed()
           return { ok: true, recalled: true }
@@ -505,6 +520,17 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
         // They stand in its line no more. Unless they stand in its log, somebody may have taken them out there.
         goals?.doubted(id, said)
         return { ok: true, recalled: false, why: read ? 'read' : 'gone' }
+      }
+      /** Opens a session to an agent, with the delegate of the owner's and from the browser that this was asked with; or closes it to that one, and takes back what it said there and the session does not have yet. */
+      const openTo = async (id, agent, opens) => {
+        if (opens === undefined) {
+          const { back, going } = say === undefined ? (lets.close(id, agent.id), { back: [], going: [] }) : await say.shut(id, agent.id)
+          changed()
+          return { ok: true, opened: lets.of(id), back, going }
+        }
+        if (!told.has(id)) return { ok: false, code: 'unknown-session' }
+        lets.open(id, agent, opens.by, opens.browser)
+        return { ok: true, opened: lets.of(id), back: [], going: [] }
       }
       /** What a session can run on, or the switch to what was `asked`: of Claude Code in a window of its own. */
       const modelsOf = async (id, asked, speaker, reqKey) => {
@@ -536,11 +562,12 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
           log: acpLog,
           changed,
           handed: (id, word) => say.handed(id, word),
+          lets: (id, agent, by, opened) => isHeard ? lets.one(id, agent, by, opened) !== undefined : undefined,
           validateFolder: f => insideAnyRoot(f, openRoots, { homeDir: files }),
         })
         doer = new harnessMod.SessionsDoer(acp, acpLog, (id, key, answers) => id.startsWith('codex:')
           ? (!typing() ? Promise.resolve({ ok: false, code: 'window', why: 'off' }) : answerCodex(resolvedReaders.get('codex')?.asks(id.slice('codex:'.length)), routes.get(id), key, answers))
-          : id.startsWith('antigravity:') && told.has(id) ? answerAntigravity(say, id, key, answers) : questions?.answer(id, key, answers) ?? Promise.resolve({ ok: false, code: 'gone' }), endTurn, renameSession, recallSession, modelsOf)
+          : id.startsWith('antigravity:') && told.has(id) ? answerAntigravity(say, id, key, answers) : questions?.answer(id, key, answers) ?? Promise.resolve({ ok: false, code: 'gone' }), endTurn, renameSession, recallSession, modelsOf, openTo)
       }
       if (says || openOn || sendTo.length > 0 || process.platform === 'win32') {
         // What it has begun ends with it: the sessions it opened, the resident helper, and a question to the Terminal that still stands open.
@@ -590,7 +617,8 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
           await bring(ask, { did: { ok: false, code: 'failed' } }).catch(() => undefined)
           return
         }
-        if (what.do !== 'stop' && what.do !== 'models') {
+        // To close one to an agent is never in the way, and an agent takes back its own words with the right to speak there.
+        if (what.do !== 'stop' && what.do !== 'models' && !(what.do === 'lets' && !what.on) && !(what.do === 'recall' && what.speaker.kind === 'agent')) {
           const isHeldAcp = what.do === 'open' || what.do === 'permit' || (typeof what.session === 'string' && acp?.list().some(row => row.id === what.session) === true)
           const ccWay = typeof what.session === 'string' && what.session.startsWith('claude-code:') ? routes.get(what.session) : undefined
           const need = isHeldAcp
@@ -615,7 +643,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
           }
         }
         const reqKey = typeof ask.request === 'string' ? ask.request : undefined
-        const did = await doer.do(what, reqKey)
+        const did = await doer.do(what.do === 'lets' && what.on ? { ...what, browser: ask.browser } : what, reqKey)
         if (what.do === 'stop' && did.ok) goals?.pause(what.session)
         // Nothing was done for a look.
         if (what.do !== 'models') noteSaid(folder, {
@@ -624,14 +652,15 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
           do: what.do,
           ...(what.do === 'open' ? (did.ok && did.id !== undefined ? { session: did.id } : {}) : { session: what.session }),
           ...(what.do === 'rename' ? { characters: [...what.name].length } : {}),
-          ...(what.do === 'recall' ? { said: what.said, ...(what.by !== undefined ? { by: what.by } : {}) } : {}),
+          ...(what.do === 'recall' ? { said: what.said, ...(what.by !== undefined ? { by: what.by } : {}), ...(what.speaker.kind === 'agent' ? { agent: what.speaker.id } : {}) } : {}),
+          ...(what.do === 'lets' ? { agent: what.agent.id, on: what.on, ...(what.on ? { by: what.by } : {}) } : {}),
           ...(what.do === 'model' ? { model: what.model, ...(what.effort !== undefined ? { effort: what.effort } : {}) } : {}),
           ok: did.ok,
           ...(did.ok ? {} : { code: did.code, ...(did.why === undefined ? {} : { why: did.why }) }),
           ...(what.do === 'stop' && did.ok ? { stopped: did.stopped } : {}),
           ...(what.do === 'recall' && did.ok ? { recalled: did.recalled, ...(did.replayed === true ? { replayed: true } : {}), ...(did.why !== undefined ? { why: did.why } : {}) } : {}),
         })
-        if ((what.do === 'open' || what.do === 'rename') && did.ok) await tell()
+        if ((what.do === 'open' || what.do === 'rename' || (what.do === 'lets' && what.on)) && did.ok) await tell()
         try { await bring(ask, { did }) } catch (error) {
           if (!stopping) log(`answer for ${what.do} not sent: ${error.message}`)
         }

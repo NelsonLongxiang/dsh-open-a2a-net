@@ -18,7 +18,7 @@ import { dshEventsPage, dshLast, dshShift, readEventsPage, readsOn, standing, ty
 import { ANSWER_BODY_MAX_BYTES, askedFor, MachineAsks } from '../machine-asks.ts'
 import { AWAY_BYTES_MOST, lookAway, openAway, type Away } from '../machine-files.ts'
 import { dshOpenInfo, type DshOpenDeps } from '../dsh-open.ts'
-import { heldAnswer, heldModel, heldModels, heldOpen, heldRecall, heldRename, heldStop, type HeldDeps, type HeldOutcome } from '../held-session-control.ts'
+import { heldAnswer, heldLets, heldModel, heldModels, heldOpen, heldRecall, heldRename, heldStop, type HeldDeps, type HeldOutcome } from '../held-session-control.ts'
 import { sayInWindow, SayFlights } from '../machine-say.ts'
 import { IMAGE_MAX_BYTES, SessionImages } from '../session-images.ts'
 import { OwnerReleases, releaseFile, RELEASE_POLL_MS } from '../user-session-release.ts'
@@ -266,10 +266,18 @@ export function userSessionRefusalNext(code: string, why?: unknown): string {
       return 'pass time_zone as the browser has it (Intl.DateTimeFormat().resolvedOptions().timeZone), or leave it out, and retry'
     case 'speaker':
       return 'leave speaker out; or, with words sent now (POST /__dsh_a2a/user/session/prompt), pass speaker: { kind: "owner" or "agent", id, name } (with optional via: { id, name } on "owner")'
+    case 'queue-full':
+      return 'send it again once some of them have gone in, or take one back (POST /__dsh_a2a/user/session/recall)'
     case 'speaker-not-open':
-      return 'have an agent say it for the colleague (speaker.kind "agent", or no speaker); the seat then sees that an agent speaks'
+      return 'have an agent say it for the colleague (speaker.kind "agent", or no speaker); the seat then sees that an agent speaks. To a session on another machine an agent speaks once the owner has opened it to that one (POST /__dsh_a2a/user/session/lets), with the same delegate'
     case 'owner-voice-required':
       return 'leave speaker out unless the owner typed these words on your page; such a page sends them with a delegate for that alone (a2a-net user pair --scope session.owner-voice, which the owner allows in the workbench) or from the owner\'s own browser login'
+    case 'owner-delegate-required':
+      return 'open it with a delegate whose scope names session.owner-voice (a2a-net user pair --scope session.owner-voice, which the owner allows in the workbench); closing it needs none'
+    case 'on':
+      return 'pass on: true to open the session to this agent, or on: false to close it'
+    case 'agent':
+      return 'pass agent: { id, name }: the number the agent has where its words come from, and the name its words are led by'
     case 'owner-deputy-required':
       return 'send speaker.via only with a delegate whose scope names session.owner-deputy (a2a-net user pair --scope session.owner-deputy, which the owner allows in the workbench)'
     case 'owner-deputy-not-open':
@@ -298,6 +306,8 @@ export function userSessionRefusalNext(code: string, why?: unknown): string {
       return why === 'older' ? 'install this release of a2a-net on that machine and start its a2a-net user report again'
         : why === 'no-server' ? 'check that Codex is reachable on that machine and retry'
           : 'this session does not support recalling queued messages from here'
+    case 'no-lets':
+      return why === 'older' ? 'install this release of a2a-net on that machine and start its a2a-net user report again' : 'this session takes no words from here, so there is nothing to open'
     case 'recall-unconfirmed':
       return 'read GET /__dsh_a2a/user/session?id=<id>&format=events to check whether the message is still in queued before deciding'
     case 'said':
@@ -498,7 +508,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
   /** A turn is stopped wherever the host runs it: also in a session that a reset left so that nothing is said to it. */
   const atWorkHere = (id: string): PromptAgent | undefined => hostDeps.agent(id) ?? loaded(id) as PromptAgent | undefined
   const stopDeps = { ...hostDeps, live: (id: string) => atWorkHere(id) !== undefined, agent: atWorkHere, idem: new PromptIdempotency() }
-  const answerIdem = new PromptIdempotency(), openIdem = new PromptIdempotency(), renameIdem = new PromptIdempotency(), recallIdem = new PromptIdempotency()
+  const answerIdem = new PromptIdempotency(), openIdem = new PromptIdempotency(), renameIdem = new PromptIdempotency(), recallIdem = new PromptIdempotency(), letsIdem = new PromptIdempotency()
   const queue: QueueDeps | undefined = d.queue === undefined ? undefined : { ...d.queue, agent: hostDeps.agent, joined: hostDeps.joined }, takenBack = new PromptIdempotency()
   /** One of the host's services; undefined also while its provider is inactive. */
   const service = (name: string): unknown => { try { return d.ctx.get(name as never) } catch { return undefined } }
@@ -591,7 +601,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
     has: id => loaded(id) !== undefined || d.scanSessionLogList().some(row => row.id === id),
     warn: message => d.warn?.(message),
   }
-  const heldDeps: HeldDeps = { reports: d.machineReports, asks, stopIdem: stopDeps.idem, answerIdem, openIdem, renameIdem, recallIdem, modelIdem: chosen, ...(dshOpen !== undefined ? { dshOpen } : {}), warn: message => d.warn?.(message), auditRefusal }
+  const heldDeps: HeldDeps = { reports: d.machineReports, asks, stopIdem: stopDeps.idem, answerIdem, openIdem, renameIdem, recallIdem, modelIdem: chosen, letsIdem, ...(dshOpen !== undefined ? { dshOpen } : {}), warn: message => d.warn?.(message), auditRefusal }
   const sendHeld = (res: ServerResponse, out: HeldOutcome, reqId: string): void => { if (out.auditRefused) auditRefused(res); else sendJson(res, out.status, out.response, { 'X-DSH-Request-Id': reqId }) }
   /** A page of what a session did: from its log here, or from the machine that tells of it. The newest says how it stands. */
   const eventsOf = async (id: string, asked: EventsAsked): Promise<EventsPage | { readonly status: number; readonly code: string; readonly error: string }> => {
@@ -651,7 +661,9 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
           if (reports.hears(reporterOf(report.machine.id, report.home), by)) keepNoLine(req)
           else if (!proof.commit({ action: 'session.report', machine: report.machine.id })) { auditRefused(res); return }
           if (!reports.take(report, by)) { sendJson(res, 409, { ok: false, code: 'machines-full', error: 'too many machines report here' }); return }
-          sendJson(res, 200, { ok: true, machine: report.machine, count: report.sessions.length, ...(left.length > 0 ? { left } : {}) })
+          // What the owner has closed to an agent while the machine was away, and what was opened with a delegate that has ended since.
+          const close = reports.closes(reporterOf(report.machine.id, report.home))
+          sendJson(res, 200, { ok: true, machine: report.machine, count: report.sessions.length, ...(left.length > 0 ? { left } : {}), ...(close.length > 0 ? { close } : {}) })
         }, REPORT_BODY_MAX_BYTES, true)
         return
       }
@@ -679,12 +691,12 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
         reads: reporter => asks.hears(reporter), says: reporter => asks.hears(reporter, 'say'), does: reporter => asks.hears(reporter, 'does'), files: reporter => asks.hears(reporter, 'file'),
       }, team === undefined ? {} : { team })
       if (!proof.commit({ action: 'sessions', ...(team !== undefined ? { target: team } : {}) })) { auditRefused(res); return }
-      // What a session said, what it asks of its owner, which sessions stand outside the network, and what waits for the owner's press is for whoever may read them. Who may only list sees which have joined and how they stand.
+      // What a session said, what it asks of its owner, to which agents it is open, which sessions stand outside the network, and what waits for the owner's press is for whoever may read them. Who may only list sees which have joined and how they stand.
       const reads = proof.scope?.includes('session.read') !== false
       const outside = reads && team === undefined ? d.outside?.() : undefined
       const localStats = reads && team === undefined ? d.localMachineStats?.() : undefined
       const machineStats = reads && team === undefined ? mergeMachineStats([...(localStats !== undefined ? [localStats] : []), ...(reports?.statsEntries?.() ?? [])]) : []
-      sendJson(res, 200, { ok: true, ...(machine === undefined ? {} : { machine }), count: listed.sessions.length, truncated: listed.truncated, ...(outside !== undefined ? { outside } : {}), ...(reads && team === undefined && d.clicks !== undefined ? { clicks: d.clicks.flatMap(ask => ask()) } : {}), ...(machineStats.length > 0 ? { machineStats } : {}), sessions: reads ? listed.sessions : listed.sessions.map(({ said, waiting, unanswered, asks: _asks, folder: _folder, memory: _memory, ...row }) => row) })
+      sendJson(res, 200, { ok: true, ...(machine === undefined ? {} : { machine }), count: listed.sessions.length, truncated: listed.truncated, ...(outside !== undefined ? { outside } : {}), ...(reads && team === undefined && d.clicks !== undefined ? { clicks: d.clicks.flatMap(ask => ask()) } : {}), ...(machineStats.length > 0 ? { machineStats } : {}), sessions: reads ? listed.sessions : listed.sessions.map(({ said, waiting, unanswered, asks: _asks, folder: _folder, memory: _memory, opened: _opened, ...row }) => row) })
     }),
   }), 'a2a: user sessions route')
 
@@ -939,6 +951,22 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       })
     }),
   }), 'a2a: user session rename route')
+
+  d.ctx.effect(() => registerFace(webServer, {
+    kind: 'exact',
+    path: '/__dsh_a2a/user/session/lets',
+    handler: d.controlRoute((req, res) => {
+      if (req.method !== 'POST') { sendJson(res, 405, { ok: false, code: 'method', error: 'POST only' }); return }
+      const proof = prove(req, res); if (proof === undefined) return
+      const read = unlessRead(req, res, proof, 'lets')
+      d.readJsonBody(req, res, async body => {
+        read()
+        const f = body as Record<string, unknown>, asked = resolveRequestIdForAction(f.request_id, req.headers[OWNER_REQUEST_ID_HEADER])
+        if (!asked.ok) { answer(res, proof, 'lets', f.id, NO_REQUEST_ID, asked.auditRequestId, false); return }
+        sendHeld(res, await heldLets(heldDeps, proof, f, asked), asked.auditRequestId)
+      }, 10_000)
+    }),
+  }), 'a2a: user session lets route')
 
   d.ctx.effect(() => registerFace(webServer, {
     kind: 'exact',

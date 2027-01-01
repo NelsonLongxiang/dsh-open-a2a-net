@@ -107,8 +107,8 @@ describe('standingGoals lifecycle, guards, backoff, restart, Esc, and browser re
     const h = harness(), g = h.make(), SECRET = 'SECRET_GOAL_OBJECTIVE_9921'
     // Ineligible session (Pi Web) refused as command
     expect(await g.command({ session: PI_ID, text: `/goal ${SECRET}`, browser: BROWSER_MARK, speaker: OWNER, request_id: 'r-pi' })).toEqual({ code: 'command' })
-    // Deputy cannot set a goal
-    expect(await g.command({ session: CODEX_ID, text: `/goal ${SECRET}`, browser: BROWSER_MARK, speaker: DEPUTY, request_id: 'r-dep' })).toEqual({ code: 'owner-voice-required' })
+    // Neither a deputy nor an agent can set a goal
+    for (const speaker of [DEPUTY, { kind: 'agent', id: 'mcp:helper', name: 'Helper' }]) expect(await g.command({ session: CODEX_ID, text: `/goal ${SECRET}`, browser: BROWSER_MARK, speaker, request_id: 'r-dep' })).toEqual({ code: 'owner-voice-required' })
     // Unapproved browser asks
     h.setAllowed(false)
     expect(await g.command({ session: CODEX_ID, text: `/goal ${SECRET}`, browser: BROWSER_MARK, speaker: OWNER, request_id: 'r-br' })).toEqual({ code: 'browser-asks', confirm: 'ABCD' })

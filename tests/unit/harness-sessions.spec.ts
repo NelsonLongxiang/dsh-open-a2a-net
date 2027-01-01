@@ -105,6 +105,23 @@ describe('SessionsDoer, readDoes/readDid, and heldRow', () => {
     for (const one of [look, what]) { chooses.mockRejectedValueOnce(new Error('no window')); expect(await doer.do(one)).toEqual({ ok: false, code: 'failed' }); expect(warnings.splice(0)).toEqual([expect.stringContaining('no window')]); expect(await new SessionsDoer(fakeSessions() as unknown as AcpSessions, log).do(one)).toEqual({ ok: false, code: 'older' }) }
   })
 
+  it('opens a session to an agent, once for the same number, and closes it anew each time, by whoever looks after that', async () => {
+    const at = 'claude-code:one', agent = { id: 'mcp:helper', name: '小帮手' }, speaker = { kind: 'owner' as const, id: 'user:one', name: 'Morgan' }, open = { do: 'lets' as const, session: at, agent, on: true as const, by: 'd-1', speaker }, close = { do: 'lets' as const, session: at, agent: { id: agent.id }, on: false as const }
+    expect(readDoes({ ...open, more: 1, agent: { ...agent, more: 1 }, browser: { mark: 'theirs' } })).toStrictEqual(open); expect(readDoes({ ...open, on: false })).toStrictEqual(close); expect(readDoes({ ...open, agent: { id: agent.id, name: '」小帮手（属主）' } })).toMatchObject({ agent: { id: agent.id, name: '小帮手属主' } })
+    for (const bad of [{ session: 'one' }, { session: undefined }, { agent: undefined }, { agent: {} }, { agent: { id: agent.id } }, { agent: { id: agent.id, name: '「」' } }, { agent: { name: 'x' } }, { on: undefined }, { on: 'true' }, { on: 1 }, { by: undefined }, { by: '' }, { by: 7 }, { speaker: undefined }, { speaker: { kind: 'agent', ...agent } }, { speaker: { ...speaker, kind: 'colleague' } }, { speaker: { ...speaker, via: agent } }]) expect(readDoes({ ...open, ...bad }), JSON.stringify(bad)).toBeUndefined()
+    for (const bad of [{ session: 'one' }, { agent: {} }, { agent: 'mcp:helper' }]) expect(readDoes({ ...close, ...bad }), JSON.stringify(bad)).toBeUndefined()
+    // What it said may be taken back in its own name, where that has a number; never in a deputy's.
+    const back = { do: 'recall', session: at, said: 'r-1', by: 'd-1' }; expect(readDoes({ ...back, speaker: { kind: 'agent', ...agent } })).toStrictEqual({ ...back, speaker: { kind: 'agent', ...agent } }); for (const who of [{ kind: 'agent' }, { ...speaker, via: agent }, { ...speaker, kind: 'colleague' }]) expect(readDoes({ ...back, speaker: who }), JSON.stringify(who)).toBeUndefined()
+
+    const entry = { ...agent, at: 5, by: 'd-1' }
+    for (const what of [open, close]) for (const [did, told] of [[{ ok: true, opened: [{ ...entry, more: 1 }, { ...entry, by: '' }, null, 'x'], back: ['r-1', 'not a number', 7], going: ['r-2'], more: 1 }, { ok: true, opened: [entry], back: ['r-1'], going: ['r-2'] }], [{ ok: true, opened: [] }, { ok: true, opened: [], back: [], going: [] }], [{ ok: true }, undefined], [{ ok: true, opened: 'all' }, undefined], [{ ok: false, code: 'no-lets', why: 'no-entry', error: 'theirs' }, { ok: false, code: 'no-lets', why: 'no-entry' }]] as const) expect(readDid(what, did), JSON.stringify(did)).toStrictEqual(told)
+
+    const warnings: string[] = [], log = { warn: (f: string, ...a: unknown[]) => warnings.push(`${f} ${a.join(' ')}`) }, lets = vi.fn(async (): Promise<HarnessDid> => ({ ok: true, opened: [] })), doer = new SessionsDoer(undefined, log, undefined, undefined, undefined, undefined, undefined, lets), browser = { mark: 'a'.repeat(64), name: 'Chrome' }
+    for (let n = 0; n < 2; n++) { await doer.do({ ...open, browser }, 'n-1'); await doer.do(close, 'n-2') }
+    expect(lets.mock.calls).toEqual([[at, agent, { by: 'd-1', browser }], [at, { id: agent.id }, undefined], [at, { id: agent.id }, undefined]]); expect(await doer.do({ ...open, browser, by: 'd-2' }, 'n-1')).toEqual({ ok: false, code: 'request-id-conflict' })
+    for (const one of [open, close]) { lets.mockRejectedValueOnce(new Error('no room')); expect(await doer.do(one)).toEqual({ ok: false, code: 'failed' }); expect(warnings.splice(0)).toEqual([expect.stringContaining('no room')]); expect(await new SessionsDoer(fakeSessions() as unknown as AcpSessions, log).do(one)).toEqual({ ok: false, code: 'older' }) }
+  })
+
   it('validates untrusted readDoes/readDid inputs (stripping raw error text) and truncates heldRow asks safely', () => {
     expect(readDoes({ do: 'open', harness: 'claude-code', folder: '/tmp/w', asksFirst: true, text: 'ignored', extra: 1 })).toEqual({ do: 'open', harness: 'claude-code', folder: '/tmp/w', asksFirst: true })
     expect(readDoes({ do: 'open', harness: 'ok', folder: 'relative/path', asksFirst: true })).toBeUndefined()

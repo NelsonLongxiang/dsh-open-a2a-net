@@ -23,7 +23,7 @@ import { sessionEventsView, turnBegan, type IndexedEvents, type SessionEventSour
 import { OWNER_REQUEST_ID, readSpeaker, scopeRefusal, type OnBehalfOf, type OwnerAction, type Speaker } from './superagent/host/owner-delegate-scope.ts'
 import type { Machine } from './machine.ts'
 import type { SessionMemory } from './machine-stats.ts'
-import { isHeldSession, turnWays, type OwnerMatter, type ReportedSession, type SessionElsewhere } from './machine-reports.ts'
+import { isHeldSession, turnWays, type LetIn, type OwnerMatter, type ReportedSession, type SessionElsewhere } from './machine-reports.ts'
 import type { BrokenOff } from './session-events-page.ts'
 import { rests, type Pickup } from './goal-pickup.ts'
 import { imageAuditFields, validateImagesField, type SessionImages } from './session-images.ts'
@@ -577,11 +577,13 @@ export interface UserSessionRow extends Omit<ReportedSession, 'state'> {
   readonly machine?: Machine & { readonly seenAt?: number }
   /**
    * What the owner can do with it from here: `read` a page of it, `say` something to it, `via` speak as a deputy, `stop` its turn, choose its `model`. Of a session on another
-   * machine also whether words can go into the turn at hand (`steer`) and wait for its end (`queue`): a session of this host takes both.
+   * machine also whether words can go into the turn at hand (`steer`) and wait for its end (`queue`): a session of this host takes both; and whether it can be opened to an agent (`lets`).
    */
   readonly can: readonly string[]
-  /** Of a session on another machine (or a DSH host without queue support): why words cannot be steered, stopped, or recalled, or its model be chosen. */
-  readonly cannot?: { readonly steer?: string; readonly stop?: string; readonly recall?: string; readonly model?: string }
+  /** Of a session on another machine (or a DSH host without queue support): why words cannot be steered, stopped, or recalled, its model not be chosen, or it not be opened to an agent. */
+  readonly cannot?: { readonly steer?: string; readonly stop?: string; readonly recall?: string; readonly model?: string; readonly lets?: string }
+  /** Of a session on another machine: the agents the owner lets speak to it (`POST /__dsh_a2a/user/session/lets`). */
+  readonly opened?: readonly LetIn[]
 }
 
 /** What the list needs beyond UserSessionsDeps. */
@@ -660,7 +662,7 @@ export function listUserSessions(deps: UserSessionListDeps, filter: { team?: str
     })
   }
   const told = (filter.team === undefined ? deps.reported?.() ?? [] : []).map((all): UserSessionRow => {
-    const { reporter, say, images, nativeImages, files, rename, renames: _, goals, ways: __, ...row } = all, says = deps.says?.(reporter) === true, does = deps.does?.(reporter) === true, canSay = !row.ambiguous && row.state !== 'lost' && say === true && says
+    const { reporter, say, images, nativeImages, files, rename, renames: _, goals, ways: __, lets: ___, ...row } = all, says = deps.says?.(reporter) === true, does = deps.does?.(reporter) === true, canSay = !row.ambiguous && row.state !== 'lost' && say === true && says
     const canRename = !row.ambiguous && row.state !== 'lost' && rename === true && !isHeldSession(all) && does
     const canImage = row.delivery === 'native' ? nativeImages === true : images === true
     const ways = Object.entries(turnWays(all, says, does)), cannot = ways.filter(([way, can]) => way !== 'queue' && can !== true)

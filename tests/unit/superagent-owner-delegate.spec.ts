@@ -44,6 +44,13 @@ describe('owner delegate', () => {
     expect(revokeOwnerDelegate(store, record.id, io())).toBe(true); expect(rows()[0]).toEqual({ ...newer, revokedAt: expect.any(String) })
   })
 
+  it('is known to be over when it was taken back, ran out, or stands in the book no more; while the book cannot be read nobody knows', () => {
+    const at = { now: new Date('2026-11-25T00:00:00Z') }, book = new OwnerDelegates(store, audit, () => at.now); expect(book.ended('x')).toBe(true)
+    const [runs, out] = [issueOwnerDelegate(store, 'a', 30, io()).record, issueOwnerDelegate(store, 'b', 1, io()).record], ever = issueOwnerDelegate(store, 'c', 0, io()).record; expect([runs, out, ever].map(({ id }) => book.ended(id))).toEqual([false, true, false]); expect(book.ended('x')).toBe(true)
+    at.now = new Date('2026-11-24T23:59:59Z'); expect(book.ended(out.id)).toBe(false); revokeOwnerDelegate(store, runs.id, io()); expect(book.ended(runs.id)).toBe(true); expect(book.ended(ever.id)).toBe(false)
+    for (const bad of ['', '{ "delegates": [', '{}', '{ "delegates": 7 }']) { writeFileSync(store, bad); expect(book.ended(ever.id), bad).toBe(false) }
+  })
+
   it('the store keeps no token, only its digest', () => {
     const { token } = issueOwnerDelegate(store, 'coordinator', 30, io())
     expect(readFileSync(store, 'utf8')).not.toContain(token)

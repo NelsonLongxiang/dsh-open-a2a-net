@@ -31,7 +31,8 @@ const does = {
   'thread/loaded/list': () => ({ data: [thread], nextCursor: null }),
   'turn/steer': ({ expectedTurnId, input }) => { if (turn() !== expectedTurnId) throw new Error('expected active turn id'); user(input[0].text); return { turnId: expectedTurnId } },
   'turn/interrupt': ({ turnId }) => { if (turn() !== turnId) throw new Error('no active turn to interrupt'); row('event_msg', { type: 'turn_aborted', turn_id: turnId, reason: 'interrupted' }); return {} },
-  'thread/queue/delete': () => { const [first] = waits(); if (first !== undefined) rmSync(join(line, first)); if (manner === 'loses') process.exit(0); return { deleted: first !== undefined } },
+  'thread/queue/list': ({ cursor, limit }) => { const all = waits(), from = Number(cursor ?? 0), to = from + limit; return { data: all.slice(from, to).map(id => ({ id })), nextCursor: to < all.length ? String(to) : null } },
+  'thread/queue/delete': ({ queuedSubmissionId: id }) => { const waited = waits().includes(id); if (waited) rmSync(join(line, id)); if (manner === 'loses') process.exit(0); return { deleted: waited } },
   'thread/queue/start': () => { const [first] = waits(); if (first === undefined) throw new Error('queue is empty'); if (turn() !== undefined) throw new Error('thread already has an active or pending turn'); setTimeout(() => { row('event_msg', { type: 'task_started', turn_id: 't' + String(Date.now()) }); user(readFileSync(join(line, first), 'utf8')); rmSync(join(line, first)) }, 300); return { turn: { id: 't' } } },
 }
 const told = text => {
@@ -80,8 +81,9 @@ export function codexAt(home: string, { legacy = false, cwd = '/demo', name = 'c
 if [ "$1" = login ]; then exit 0; fi
 if [ "$1" = app-server ]; then exec "${process.execPath}" "${server}" "$CODEX_HOME" "${path}" ${THREAD}; fi
 if [ "$2" = --help ]; then echo 'Usage: codex queue --thread <THREAD> --message <TEXT> [--resume]'; exit; fi
-printf %s "\${4#--message=}" > "$CODEX_HOME/line/$$.new" && mv "$CODEX_HOME/line/$$.new" "$CODEX_HOME/line/$$"
-echo "Queued message ${THREAD} for thread $3."
+id=$(printf '00000000-0000-4000-8000-%012d' $$)
+printf %s "\${4#--message=}" > "$CODEX_HOME/line/$id.new" && mv "$CODEX_HOME/line/$id.new" "$CODEX_HOME/line/$id"
+echo "Queued message $id for thread $3."
 `)
   chmodSync(program, 0o755)
   return {

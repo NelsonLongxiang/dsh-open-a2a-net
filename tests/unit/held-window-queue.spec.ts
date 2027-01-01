@@ -20,7 +20,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { standingGoals, turnAtRest } from '../../cli/goals.mjs'
 import { HOLD_MS, LATE_LOOKS_MS, LOST_KEEP_MS, STUCK_MS } from '../../cli/held-queue.mjs'
 import { readMachineReport, turnWays } from '../../src/machine-reports.ts'
-import { formatWindowWithPictures } from '../../src/session-pictures.ts'
+import { formatWindowWithPictures, FROM_PAGE } from '../../src/session-pictures.ts'
 import { browserGate, sayer } from '../../cli/say.mjs'
 
 const OWNER = { kind: 'owner', id: 'u-1', name: 'Owner' } as const
@@ -409,7 +409,7 @@ describe('reporter-held window queue (TASK-172 Step 2)', () => {
     expect(turnWays({
       id: CC, name: 'CC', harness: 'claude-code', state: 'idle', mute: 'off',
       ways: { recall: true }, machine: { id: 'm1', name: 'Mac', seenAt: Date.now() }, reporter: 'm1-h1',
-    }, false, true)).toEqual({ steer: 'off', stop: 'off', recall: true, model: 'off' })
+    }, false, true)).toEqual({ steer: 'off', stop: 'off', recall: true, model: 'off', lets: 'off' })
   })
 
   it('holds Pi Web mode=queue in the same shared heldWindowQueue (even when says=false), recalls #1, flushes #2 with mode=queue & ifIdle=true, persists native across restart, and reconciles array message.content on crash', async () => {
@@ -623,12 +623,12 @@ describe('reporter-held window queue (TASK-172 Step 2)', () => {
     expect(s.heldQueued(ONE)).toEqual([{ said: 'n-1', at: now, lost: 'unsure' }]); expect(s.heldQueued(TWO)).toEqual([])
   })
   it.each([['by an earlier version, cut off meanwhile', true], ['now', false]])('knows what went into a window by all that was typed there, with the note of its picture, and by who said it: %s', async (_when, cutOff) => {
-    const { home, folder, logPath } = setupFolder(), at = 1_700_000_000_000, path = join(folder, 'pictures', 'red.png'), whole = formatWindowWithPictures('the\tred one', [path], true)
+    const { home, folder, logPath } = setupFolder(), at = 1_700_000_000_000, path = join(folder, 'pictures', 'red.png'), whole = formatWindowWithPictures('the\tred one', [path], FROM_PAGE)
     writeFileSync(join(folder, 'held-queue.json'), JSON.stringify([{ said: 'c-1', session: CC, at, words: 'w1', text: 'the\tred one', files: [{ path, type: 'image/png' }], browser: BROWSER, speaker: OWNER, atConsole: true, ...(cutOff ? { typing: { at, logFrom: statSync(logPath).size } } : {}) }]), { mode: 0o600 })
     writeFileSync(join(folder, 'browsers.json'), JSON.stringify({ [MARK]: { name: 'Chrome', allowed: true, destinations: ['window'], at } }), { mode: 0o600 })
     const s = sayer(home, folder, () => undefined, { says: true, now: () => at, logOf: () => logPath, typeHeldOverride: async (_entry: object, { markTyping }: { markTyping: (from: number) => void }) => { markTyping(statSync(logPath).size); return { touched: true } } }), row = (content: string, more: object = { promptSource: 'typed' }): void => { appendFileSync(logPath, `${JSON.stringify({ type: 'user', message: { role: 'user', content }, timestamp: '2026-01-05T08:00:00.000Z', ...more })}\n`) }
     // Without its picture, without the line that a console of Windows gets, and all of it from another session. A tab is written down as four spaces.
-    await Promise.all(s.flushHeld([{ id: CC, state: 'idle' }])); const logged = whole.replaceAll('\t', '    '); row('the    red one'); row(formatWindowWithPictures('the    red one', [path], false)); row(logged, { origin: { kind: 'peer' } }); s.flushHeld([]); expect(s.heldQueued(CC)).toEqual([{ said: 'c-1', at, lost: 'unsure' }])
+    await Promise.all(s.flushHeld([{ id: CC, state: 'idle' }])); const logged = whole.replaceAll('\t', '    '); row('the    red one'); row(formatWindowWithPictures('the    red one', [path])); row(logged, { origin: { kind: 'peer' } }); s.flushHeld([]); expect(s.heldQueued(CC)).toEqual([{ said: 'c-1', at, lost: 'unsure' }])
     row(logged); s.flushHeld([]); expect(s.heldQueued(CC)).toEqual([])
   })
   it('does not count for the same words what their window would not take after all: the row that comes then is that of those said before', async () => {

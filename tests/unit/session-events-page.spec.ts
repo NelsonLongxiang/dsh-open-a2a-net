@@ -701,6 +701,15 @@ describe('what waits for a Claude Code session that is at work', () => {
     const held = { text: 'go', at: 6, request_id: 'r-1', said: 'r-1' }; expect(queuedOn([{ ...held, why: 'draft' }], ALL)).toStrictEqual([{ ...held, why: 'draft' }]); for (const why of ['no such word', 5, '']) expect(queuedOn([{ ...held, why }], ALL)).toStrictEqual([held]); expect(queuedOn([{ said: 'r-2', at: 8, lost: 'busy', why: 'draft' }])).toStrictEqual([{ said: 'r-2', at: 8, lost: 'busy' }])
     expect(queuedOn(Array.from({ length: 60 }, (_, at) => ({ said: `s-${at}`, at })))).toHaveLength(50)
   })
+
+  it('is told of as an agent\'s where the owner has opened the session to it: by the name that goes with it, without its number, once, and also when its words are not kept any more', () => {
+    const helper = { kind: 'agent', name: '小帮手' } as const, its = { said: 'a-1', request_id: 'a-1', from: { ...helper, id: 'mcp:helper', more: 1 } }
+    expect(queuedOn([{ ...its, text: 'go on', at: 5 }, { ...its, at: 6, lost: 'busy' }, { said: 'a-2', at: 7, lost: 'draft', from: helper }, { at: 8, from: helper }, { at: 9, from: { kind: 'nobody' } }], ALL)).toStrictEqual([{ text: 'go on', at: 5, from: helper }, { at: 7, from: helper, lost: 'draft' }, { at: 8, from: helper }])
+    // So it comes through to the page on another machine as well; and there what has been said stands under the one who said it.
+    const speaker = { kind: 'agent', id: 'mcp:helper', name: '小帮手' } as const, path = file('of-an-agent.jsonl', jsonl([row('user', 'go on', { origin: { kind: 'human' } })]))
+    const page = { ...eventsPageOf['claude-code']!(path, { ...ALL, whose: () => ({ speaker, request_id: 'a-1' }) }), queued: queuedOn([{ ...its, at: 6, lost: 'busy' }], ALL) }, read = readEventsPage(JSON.parse(JSON.stringify(page)))!
+    expect(read.events[0]!.data.source).toStrictEqual({ kind: 'user', speaker, request_id: 'a-1' }); expect(read.queued).toStrictEqual([{ at: 6, from: helper, lost: 'busy' }])
+  })
 })
 
 describe('what a log tells of words on their way to a session, from a place in it on', () => {

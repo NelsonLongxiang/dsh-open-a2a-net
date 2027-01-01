@@ -66,6 +66,8 @@ interface MockHost {
   events: Array<{ at: number; kind: 'report' | 'answer'; detail: Record<string, any> }>
   setDown(down: boolean): void
   setReportDelay(ms: number): void
+  /** What stands in the answer to each report besides. */
+  setAnswer(more: object): void
   setFailNextReport(fail: boolean): void
   /** What comes of each fetch of a picture, one after the other, by its number; without any it is gone. */
   pictures: Map<string, Array<(res: ServerResponse) => void>>
@@ -89,7 +91,7 @@ async function createMockHost({ older = false } = {}): Promise<MockHost> {
   const pendingAnswers = new Map<string, (ans: Record<string, any>) => void>()
   const pictures: MockHost['pictures'] = new Map(), fetched: string[] = [], froms: number[] = []
   let down = false
-  let reportDelay = 0
+  let reportDelay = 0, answerMore: object = {}
   let failNextReport = false
   let seq = 0
 
@@ -112,7 +114,7 @@ async function createMockHost({ older = false } = {}): Promise<MockHost> {
           const at = Date.now()
           reports.push({ at, body })
           events.push({ at, kind: 'report', detail: body })
-          res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: true, count: body.sessions?.length ?? 0 }))
+          res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: true, count: body.sessions?.length ?? 0, ...answerMore }))
         }
         if (reportDelay > 0) setTimeout(finish, reportDelay)
         else finish()
@@ -200,6 +202,7 @@ async function createMockHost({ older = false } = {}): Promise<MockHost> {
     baseUrl, reports, answers, events, pictures, fetched, froms,
     setDown: d => { down = d; if (d) server.closeAllConnections() },
     setReportDelay: ms => { reportDelay = ms },
+    setAnswer: more => { answerMore = more },
     setFailNextReport: f => { failNextReport = f },
     waiting: lane => waiters[lane]!.length,
     ask, enqueueAsk, close,
@@ -557,6 +560,9 @@ describe('a2a-net user report --interval --open', () => {
     // Nobody has the page open when this is taken up: with the next report it is known all the same
     void host.ask({ session: sid, text: '[[delay:300]] slow-turn', request_id: 'r-4' }); expect((await host.ask({ session: sid, text: 'last', request_id: 'r-5' })).said).toEqual({ delivered: 'queued', until: 'turn' })
     await waitFor(() => readFileSync(join(sb.cliHome, 'said.jsonl'), 'utf8').trim().split('\n').some(line => { const { request_id, place } = JSON.parse(line) as Record<string, unknown>; return request_id === 'r-5' && typeof place === 'number' }))
+    // To an agent that may speak there, what somebody else has said is not told as read.
+    const helper = { id: 'mcp:helper', name: 'Helper' }, owner = { kind: 'owner', id: 'u-1', name: 'Morgan' }, back = async (speaker: object): Promise<unknown> => (await host.ask({ does: { do: 'recall', session: sid, said: 'r-5', speaker, by: 'd-1' } })).did
+    expect((await host.ask({ does: { do: 'lets', session: sid, agent: helper, on: true, by: 'd-1', speaker: owner }, request: 'l-1' })).did).toMatchObject({ ok: true }); expect([await back({ kind: 'agent', ...helper }), await back(owner)]).toEqual([{ ok: true, recalled: false, why: 'gone' }, { ok: true, recalled: false, why: 'read' }])
     proc.child.kill('SIGTERM')
     await proc.closed
   })
@@ -755,6 +761,20 @@ describe('a2a-net user report --interval --open', () => {
     expect(waits()).toEqual(['two', 'three'])
     expect(turns()).toEqual(['one'])
   })
+
+  it.each([['what the owner has said, and nothing of an agent\'s when its home says that was closed meanwhile', true, 'closed', false], ['what an agent has said, once its home has answered', false, '', true],
+    ['nothing of an agent\'s alone when its home says that was closed meanwhile', false, 'closed', false], ['nothing that an agent said before the session was opened to it anew', false, 'anew', false]] as const)('started again, it goes on with %s', async (_what, own, meanwhile, goes) => {
+    const host = await createMockHost(), sb = makeSandbox(), HELPER = { id: 'mcp:helper', name: 'Helper' }, OWNER = { kind: 'owner', id: 'u-1', name: 'Morgan' }; sb.installFakeAgy(['--profile', 'agy']); sb.writeDelegate(host.baseUrl)
+    const starts = async (): Promise<() => Promise<unknown>> => { const before = host.reports.length, { child, closed } = sb.spawnReport(host.baseUrl, ['--open', sb.work]); await waitFor(() => host.reports.length > before); return () => { child.kill('SIGTERM'); return closed } }, ends = await starts()
+    const id = (await host.ask({ does: { do: 'open', harness: 'antigravity', folder: sb.work, asksFirst: true }, request: 'open-1' })).did.id as string, { did } = await host.ask({ does: { do: 'lets', session: id, agent: HELPER, on: true, by: 'd-1', speaker: OWNER }, request: 'l-1' }); expect(did).toMatchObject({ ok: true, opened: [{ id: HELPER.id }] })
+    for (const [text, request_id, speaker] of [['first [[delay:20000]]', 'o-1', OWNER], ['of an agent', 'a-1', { kind: 'agent', ...HELPER }], ['their own', 'o-2', OWNER]] as const) if (own || request_id !== 'o-2') expect((await host.ask({ session: id, text, request_id, speaker, by: 'd-1', ...(speaker === OWNER ? {} : { browser: undefined }) })).said).toMatchObject({ delivered: request_id === 'o-1' ? 'steered' : 'queued' })
+    const lets = join(sb.cliHome, 'lets.json'), open = (): Array<{ at: number }> => JSON.parse(readFileSync(lets, 'utf8')) as Array<{ at: number }>, said = (text: string): LogEntry | undefined => readLog(sb.logFile).find(row => row.event === 'turn-done' && String(row.text).includes(text))
+    await ends(); if (meanwhile === 'closed') host.setAnswer({ close: [{ session: id, agent: HELPER.id, at: did.opened[0].at }] }); if (meanwhile === 'anew') writeFileSync(lets, JSON.stringify(open().map(one => ({ ...one, at: one.at + 1 }))))
+    host.setReportDelay(700); const reports = host.reports.length, again = await starts(), answered = host.reports[reports]!.at; if (own) await waitFor(() => said('their own'))
+    await waitFor(() => (JSON.parse(readFileSync(join(sb.cliHome, 'acp', 'sessions.json'), 'utf8')) as Record<string, { waits: unknown[] }>)[id]!.waits.length === 0); if (goes) await waitFor(() => said('of an agent')); await again()
+    // What the owner says waits for nobody; an agent's words go in only when the home has answered, and not at all when they may not any more.
+    expect(readLog(sb.logFile).filter(row => row.event === 'recv' && JSON.stringify(row).includes('of an agent')).map(row => row.at >= answered)).toEqual(goes ? [true] : []); expect(open()).toHaveLength(meanwhile === 'closed' ? 0 : 1)
+  }, 60_000)
 
   it('tells of the latest hundred of the sessions it opened, so that those in windows find room', async () => {
     const host = await createMockHost(), sb = makeSandbox(), acp = join(sb.cliHome, 'acp')
