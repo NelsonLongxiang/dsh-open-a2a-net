@@ -341,8 +341,8 @@ export class TerminalService {
     if (end.reason !== 'cleanup-unconfirmed' || !t.bash.online()) {
       clearTimeout(t.retry)
       this.live.delete(address)
-    } else if (!this.disposed && (reason?.reason === 'deadline' || reason?.reason === 'memory')) {
-      // The monitor has stopped. Enforce its limit until DSH releases this PTY, one queued close at a time.
+    } else if (!this.disposed) {
+      // The monitor has stopped. Retry until DSH releases this PTY, one queued close at a time.
       clearTimeout(t.retry)
       t.retry = setTimeout(() => {
         if (!this.disposed) void this.enqueue(address, () => this.end(address, t, reason)).catch(() => {})

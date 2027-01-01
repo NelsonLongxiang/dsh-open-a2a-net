@@ -142,6 +142,31 @@ describe('terminal runtime and handoff boundaries', () => {
     } finally { vi.useRealTimers() }
   })
 
+  it.each(['stop', 'shell-exit', 'cleanup-unconfirmed'] as const)('retries a failed close after %s until DSH lets go', async trigger => {
+    const f = setup()
+    await f.start()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      f.bash.close.mockResolvedValueOnce({ reason: 'cleanup-unconfirmed' }).mockImplementationOnce(async () => {
+        f.bash.online.mockReturnValue(false)
+        return { reason: 'closed' }
+      })
+      if (trigger === 'stop') expect(await f.call(A, 'stop')).toMatchObject({ code: 'cleanup-unconfirmed' })
+      else f.exit({ reason: trigger }) // The monitor reports cleanup-unconfirmed after three failed checks.
+      expect(await f.call(B, 'read')).toMatchObject({ reason: 'cleanup-unconfirmed', running: false })
+      await vi.advanceTimersByTimeAsync(2999)
+      expect(f.bash.close).toHaveBeenCalledTimes(1)
+      expect(f.hosts()).toBe(true)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(f.bash.close).toHaveBeenCalledTimes(2)
+      expect(f.hosts()).toBe(false)
+      await vi.advanceTimersByTimeAsync(9000)
+      expect(f.bash.close).toHaveBeenCalledTimes(2)
+      expect(f.bash.read).toHaveBeenCalledTimes(1)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally { vi.useRealTimers() }
+  })
+
   it.each(['stop', 'dispose', 'released'])('cancels automatic cleanup after %s', async action => {
     const f = setup()
     await f.start()
