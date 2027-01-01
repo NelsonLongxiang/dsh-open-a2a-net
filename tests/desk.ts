@@ -6,6 +6,7 @@
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { chose, listed, type Picks } from './picker.ts'
 import { mkdtempSync } from './temp-dirs.ts'
 
 export interface Desk {
@@ -59,6 +60,14 @@ export interface Desk {
   breaks: false | 'before' | 'after'
   /** What Antigravity's CLI asks there. */
   asks?: Asks | null
+  /**
+   * Claude Code's list of models, which `/model` opens; with `silent` it does not say what was chosen, and at work it has room for so many letters of that (`wide`). For so many ms after each
+   * line of keys (`lags`) the window goes on showing what it showed before, or gives no answer at all (`blind`).
+   */
+  picks?: Picks & { silent?: boolean; wide?: number; lags?: readonly number[]; blind?: boolean }
+  late?: { before: string | null; until: number }
+  /** What its tmux does with control characters in what is pasted: one before 3.7 knows no `-S` and passes them on, a later one spells them out without it. */
+  tmux?: 'before 3.7' | 'since 3.7'
 }
 /** Questions that stand open together, and how far somebody has come with them. */
 export interface Asks {
@@ -130,7 +139,7 @@ else if (args.includes('cwd')) console.log('p' + d.pid + '\\nfcwd\\nn' + (d.cwd 
 else console.log('p' + d.pid + '\\n' + args.slice(args.indexOf('--') + 1).map(path => 'n' + path).join('\\n'))`,
   osascript: `
 const at = args.indexOf('-e'), { execFileSync } = require('node:child_process'), tab = tty => ({
-  tty: () => '/dev/' + tty, contents: () => tty === d.tty ? d.seen || d.screen : '$ ', history: () => 'further up\\n' + (tty === d.tty && !d.alone ? d.screen : '$ '), numberOfRows: () => 24,
+  tty: () => '/dev/' + tty, contents: () => tty === d.tty ? d.seen || shown() : '$ ', history: () => 'further up\\n' + (tty === d.tty && !d.alone ? d.screen : '$ '), numberOfRows: () => 24,
 }), tabs = [tab('ttys902'), tab(d.tty)], me = {
   activate() {},
   doShellScript: line => execFileSync('sh', ['-c', line.replace('/bin/ps', join(bin, 'ps'))], { encoding: 'utf8' }).trimEnd().replace(/\\n/g, '\\r'),
@@ -148,10 +157,14 @@ else console.log(String(new Function('Application', args[at + 1] + '\\nreturn ru
 if (args[0] !== '-S' || args[1] !== join(bin, 'mux.sock')) { console.error('no server there'); process.exit(1) }
 const fs = require('node:fs'), what = args[2]
 if (what === 'list-panes') console.log('/dev/ttys902 %1\\n/dev/' + d.tty + ' %2')
-else if (what === 'capture-pane') process.stdout.write(args.at(-1) === '%2' ? d.screen : '$ ')
+else if (what === 'capture-pane') process.stdout.write(args.at(-1) === '%2' ? shown() : '$ ')
 else if (what === 'load-buffer' && d.breaks === 'before') { console.error('something went wrong'); process.exit(1) }
 else if (what === 'load-buffer') fs.writeFileSync(join(bin, 'buffer'), fs.readFileSync(0))
-else if (what === 'paste-buffer') typed(fs.readFileSync(join(bin, 'buffer'), 'utf8'), args.at(-1) === '%2' ? d.tty : 'ttys902')`,
+else if (what === 'paste-buffer') {
+  const text = fs.readFileSync(join(bin, 'buffer'), 'utf8'), plain = args.slice(3).includes('-S')
+  if (plain && d.tmux === 'before 3.7') { console.error('command paste-buffer: unknown flag -S'); process.exit(1) }
+  typed(d.tmux === 'since 3.7' && !plain ? text.replace(/[\\u0000-\\u0009\\u000b-\\u001f]/g, key => '^' + String.fromCharCode(key.charCodeAt(0) + 64)) : text, args.at(-1) === '%2' ? d.tty : 'ttys902')
+}`,
 }
 /** Windows's own PowerShell: it tells the number of the machine's board, or looks after consoles for as long as it is asked, as `cli/windows-console.ps1` does. */
 const POWERSHELL = `
@@ -169,7 +182,7 @@ else {
     if (pid !== d.pid || start !== ${JSON.stringify(BEGAN)}) tell({ no: 'closed' })
     else if (d.none || !d.allowed) tell({ no: d.none ? 'window' : 'access' })
     else if (text === undefined) {
-      const rows = d.screen.split('\\n').map(row => row.trimEnd()), box = rows.findLastIndex(row => /^[❯>]/.test(row))
+      const rows = shown().split('\\n').map(row => row.trimEnd()), box = rows.findLastIndex(row => /^[❯>]/.test(row))
       tell({ got: rows.join('\\n').trimEnd(), at: [box + (d.below ?? 0), d.ahead ? 2 : Math.max(2, rows[box]?.length ?? 0)] })
     }
     else { if (d.breaks !== 'before') typed(text, d.tty); if (d.breaks) process.exit(1); tell({ got: 'typed' }) }
@@ -184,10 +197,29 @@ const folder = ${JSON.stringify(folder)}, bin = join(folder, 'bin'), args = proc
 const put = (file, row) => { appendFileSync(join(folder, file), JSON.stringify(row) + '\\n') }
 const write = (path, what) => { writeFileSync(path + '.' + process.pid, JSON.stringify(what)); renameSync(path + '.' + process.pid, path) }
 if (d.asks && Date.now() < d.asks.until) d.screen = d.asks.before
+const shown = () => d.late && Date.now() < d.late.until ? d.late.before : d.screen
 ${DIALOG}
+${String(listed)}
+${String(chose)}
 function typed(text, tty) {
   put('typed.jsonl', { text, tty })
   if (tty !== d.tty) return
+  const { picks } = d, opens = picks?.at === undefined && text.endsWith('\\r') && (text.replace(/\\u001b\\[20[01]~|[\\u0013\\r]/g, '') || d.stands) === '/model'
+  if (picks && (opens || picks.at !== undefined)) {
+    if (opens && d.takes === 'box once' && !d.stands) { Object.assign(d, { stands: '/model', idle: d.screen, screen: d.screen.replace(/\\n❯[^\\n]*\\n(─+\\n[^─]*)$/, '\\n❯ /model\\n$1') }); write(join(folder, 'desk.json'), d); return }
+    const own = JSON.parse(readFileSync(d.file, 'utf8')), before = picks.blind ? null : shown(), said = opens ? undefined : chose(picks, text), [lag = 0, ...lags] = picks.lags ?? []
+    Object.assign(picks, { lags }); d.late = { before, until: Date.now() + lag }
+    if (opens) { Object.assign(d, { idle: d.stands ? d.idle : d.screen, status: own.status, stands: '' }); Object.assign(picks, { at: picks.has, seeks: picks.search }) }
+    d.screen = said === undefined ? listed(picks) : d.idle
+    // At rest its log has it, at work only a line over its box.
+    if (said !== undefined && !picks.silent) {
+      const line = said.replace(/\\x60/g, '')
+      if (d.status === 'busy') d.screen = d.idle.replace(/\\n[^\\n]*\\n(─+\\n❯)/, '\\n' + ' '.repeat(20) + (line.length > picks.wide ? line.slice(0, picks.wide - 1) + '…' : line) + '\\n$1')
+      else appendFileSync(d.log, JSON.stringify({ type: 'user', timestamp: new Date().toISOString(), message: { role: 'user', content: '<local-command-stdout>' + said + '</local-command-stdout>' } }) + '\\n')
+    }
+    write(join(folder, 'desk.json'), d)
+    write(d.file, { ...own, ...(said === undefined ? { status: 'waiting', waitingFor: 'dialog open' } : { status: d.status, waitingFor: undefined }), statusUpdatedAt: Date.now() }); return
+  }
   if (d.asks) {
     const before = d.screen, { asks } = d
     if (pressed(asks, text)) { appendFileSync(d.log, JSON.stringify({ type: 'GENERIC', status: 'DONE', step_index: 90, created_at: new Date().toISOString(), content: ${JSON.stringify(ANSWERED)} + asks.given.map((one, n) => 'A' + (n + 1) + ': ' + one).join('\\n') }) + '\\n'); Object.assign(d, { asks: null, screen: d.idle }) }
@@ -277,6 +309,8 @@ export function deskWith(first: Partial<Desk> = {}) {
       const now = JSON.parse(readFileSync(join(folder, 'desk.json'), 'utf8')) as Desk, asks = now.asks!
       if (pressed(asks, keys)) { appendFileSync(log, `${JSON.stringify({ type: 'GENERIC', status: 'DONE', step_index: 90, content: ANSWERED + asks.given.map((one, n) => `A${String(n + 1)}: ${one!}`).join('\n') })}\n`); set({ asks: null, screen: SCREENS.antigravity() }) } else set({ asks, screen: drawn(asks) })
     },
+    /** How it stands now. */
+    now: () => JSON.parse(readFileSync(join(folder, 'desk.json'), 'utf8')) as Desk,
     path: `${bin}:${process.env.PATH ?? ''}`,
   }
 }

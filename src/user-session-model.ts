@@ -18,8 +18,8 @@ export interface ModelRow {
   /** What it does when nothing is chosen. */
   readonly defaultEffort?: string
 }
-/** The model of a session, as the list names it. */
-export interface ModelNow { readonly provider?: string; readonly model: string; readonly effort?: string }
+/** The model of a session by its id in the list, with what that stands for by now where it is another (`name`). */
+export interface ModelNow { readonly provider?: string; readonly model: string; readonly name?: string; readonly effort?: string }
 
 /** DSH's services for this; each is left out where a host has none. */
 export interface HostModels {
@@ -55,6 +55,21 @@ export function modelRows(catalog: unknown): { readonly models: readonly ModelRo
 export const modelNow = (choice: ModelChoice | null | undefined): ModelNow | undefined =>
   choice ? { provider: choice.provider, model: choice.model, ...(choice.reasoningEffort !== undefined ? { effort: choice.reasoningEffort } : {}) } : undefined
 
+const NAME = /^[^\p{Cc}]{1,200}$/u
+const isName = (value: unknown): value is string => typeof value === 'string' && NAME.test(value)
+/** What another machine says of the model of a session, built anew from the known fields; undefined when it is none. */
+export function readModelNow(value: unknown): ModelNow | undefined {
+  const { provider, model, name, effort } = object(value)
+  return isName(model) ? { ...(isName(provider) ? { provider } : {}), model, ...(isName(name) ? { name } : {}), ...(isName(effort) ? { effort } : {}) } : undefined
+}
+/** And of those it can have: at most 200, without the rows that are none. */
+export function readModels(value: unknown): readonly ModelRow[] {
+  return list(value).slice(0, 200).flatMap(({ provider, id, name, note, efforts, defaultEffort }): ModelRow[] => !isName(id) || !isName(name) ? [] : [{
+    ...(isName(provider) ? { provider } : {}), id, name, ...(typeof note === 'string' ? { note: note.replace(/\p{Cc}+/gu, ' ').slice(0, 500) } : {}),
+    ...(Array.isArray(efforts) ? { efforts: list(efforts).slice(0, 20).flatMap(one => isName(one.id) && isName(one.name) ? [{ id: one.id, name: one.name }] : []) } : {}), ...(isName(defaultEffort) ? { defaultEffort } : {}),
+  }])
+}
+
 interface Answer { readonly status: number; readonly response: Record<string, unknown> }
 const refuse = (status: number, code: string, error: string): Answer => ({ status, response: { ok: false, code, error } })
 
@@ -69,11 +84,10 @@ export async function ownerModels(host: HostModels, id: string, now: () => Promi
   return { status: 200, response: { ok: true, id, current: await now(), ...rows } }
 }
 
-const NAME = /^[^\p{Cc}]{1,200}$/u
 /** The choice in the body of a request, or why it is none. */
 export function choiceIn({ provider, model, effort }: Readonly<Record<string, unknown>>): ModelChoice | Answer {
-  if (typeof provider !== 'string' || !NAME.test(provider) || typeof model !== 'string' || !NAME.test(model)) return refuse(400, 'model', 'model and provider must be the id and the provider of a model of the list')
-  if (effort !== undefined && (typeof effort !== 'string' || !NAME.test(effort))) return refuse(400, 'effort', 'effort must be the id of one of the efforts of that model')
+  if (!isName(provider) || !isName(model)) return refuse(400, 'model', 'model and provider must be the id and the provider of a model of the list')
+  if (effort !== undefined && !isName(effort)) return refuse(400, 'effort', 'effort must be the id of one of the efforts of that model')
   return { provider, model, ...(effort !== undefined ? { reasoningEffort: effort } : {}) }
 }
 

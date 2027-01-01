@@ -2,7 +2,7 @@
 /** Wire validation, ordered execution, host-owned refusal codes (no raw error text), gone on missing ask, heldRow truncation, and request_id dedup/conflict tests. */
 import { describe, expect, it, vi } from 'vitest'
 import { AcpRefusal, type AcpSession, type AcpSessions } from '../../src/acp-sessions.ts'
-import { heldRow, readDid, readDoes, readHeldRow, SessionsDoer, type HarnessDoes } from '../../src/harness-sessions.ts'
+import { heldRow, readDid, readDoes, readHeldRow, SessionsDoer, type HarnessDid, type HarnessDoes } from '../../src/harness-sessions.ts'
 
 function fakeSessions() {
   return {
@@ -83,6 +83,26 @@ describe('SessionsDoer, readDoes/readDid, and heldRow', () => {
     stops.mockRejectedValueOnce(new Error('no window')); expect(await new SessionsDoer(undefined, log, undefined, stops).do(what)).toEqual({ ok: false, code: 'failed' }); expect(warnings).toEqual([expect.stringContaining('no window')])
     for (const [did, told] of [[{ ...over, more: 1 }, over], [{ ok: true, stopped: true, command: 'x', resumed: 'yes', why: 'helpers' }, { ok: true, stopped: true }], [{ ok: true, stopped: false, why: 'helpers', command: 'ended', resumed: true }, { ok: true, stopped: false, why: 'helpers' }],
       [{ ok: true, stopped: false, why: 'x' }, { ok: true, stopped: false }], [{ ok: false, code: 'no-stop', why: 'no-server', error: 'theirs' }, { ok: false, code: 'no-stop', why: 'no-server' }]] as const) expect(readDid(what, did), JSON.stringify(did)).toStrictEqual(told)
+  })
+
+  it('says what a session can run on, anew each time, and gives it a model by whoever looks after that: once for the same number', async () => {
+    const at = 'claude-code:one', speaker = { kind: 'owner' as const, id: 'user:one', name: 'Morgan' }, look = { do: 'models' as const, session: at }, what = { do: 'model' as const, session: at, model: 'sonnet', effort: 'high', speaker }
+    expect(readDoes({ ...look, more: 1 })).toEqual(look); expect(readDoes({ ...what, more: 1 })).toEqual(what); expect(readDoes({ ...what, effort: undefined })).toEqual({ do: 'model', session: at, model: 'sonnet', speaker })
+    for (const bad of [{ session: 'one' }, { model: undefined }, { model: '' }, { model: 'a\nb' }, { model: 'x'.repeat(201) }, { effort: 5 }, { effort: ' ' }, { speaker: undefined }, { speaker: { kind: 'agent', id: 'a', name: 'b' } }, { speaker: { ...speaker, via: { id: 'a', name: 'b' } } }]) expect(readDoes({ ...what, ...bad }), JSON.stringify(bad)).toBeUndefined()
+    expect(readDoes({ ...look, session: 'one' })).toBeUndefined()
+    const low = { id: 'low', name: 'Low' }, row = { provider: 'claude-code', id: 'sonnet', name: 'Sonnet', note: 'Sonnet 5.6', efforts: [low], defaultEffort: 'medium' }, now = { provider: 'claude-code', model: 'sonnet', name: 'Sonnet 5.6', effort: 'high' }
+    // Built anew from what is known of such a list: rows that are none are left out, and nothing in them can move a line.
+    for (const [did, told] of [[{ ok: true, current: { ...now, more: 1 }, models: [{ ...row, more: 1, efforts: [{ ...low, more: 1 }, { id: 'x' }, null] }, { id: 'a' }, { id: 'a\nb', name: 'c' }, 'x', null], more: 1 }, { ok: true, current: now, models: [row] }],
+      [{ ok: true, current: 'sonnet', models: [{ id: 'a', name: 'A', note: `n\n\u0007${'o'.repeat(600)}`, efforts: 'all', provider: 1, defaultEffort: '' }] }, { ok: true, models: [{ id: 'a', name: 'A', note: `n ${'o'.repeat(498)}` }] }], [{ ok: true, models: [] }, { ok: true, models: [] }], [{ ok: true, current: now }, undefined]] as const) expect(readDid(look, did), JSON.stringify(did).slice(0, 80)).toStrictEqual(told)
+    expect((readDid(look, { ok: true, models: Array(201).fill(row) }) as { models: unknown[] }).models).toHaveLength(200)
+    for (const [did, told] of [[{ ok: true, was: { model: 'opus', more: 1 }, current: now, from: { model: 'next', effort: 'turn' }, more: 1 }, { ok: true, was: { model: 'opus' }, current: now, from: { model: 'next', effort: 'turn' } }], [{ ok: true, was: 'opus', current: now, from: 'x' }, { ok: true, current: now }], [{ ok: true, was: now }, undefined],
+      [{ ok: false, code: 'model-unavailable', models: [row, {}], error: 'theirs' }, { ok: false, code: 'model-unavailable', models: [row] }], [{ ok: false, code: 'window', why: 'draft', models: 'x' }, { ok: false, code: 'window', why: 'draft' }]] as const) expect(readDid(what, did), JSON.stringify(did).slice(0, 80)).toStrictEqual(told)
+    const warnings: string[] = [], log = { warn: (f: string, ...a: unknown[]) => warnings.push(`${f} ${a.join(' ')}`) }, chooses = vi.fn(async (): Promise<HarnessDid> => ({ ok: true, current: now, models: [] })), doer = new SessionsDoer(undefined, log, undefined, undefined, undefined, undefined, chooses)
+    for (let n = 0; n < 2; n++) { await doer.do(look, 'n-1'); await doer.do(what, 'n-2') }
+    expect(chooses.mock.calls).toEqual([[at], [at, { model: 'sonnet', effort: 'high' }, speaker, 'n-2'], [at]]); expect(await doer.do({ ...what, model: 'opus' }, 'n-2')).toEqual({ ok: false, code: 'request-id-conflict' })
+    // What may have been chosen is not chosen again under that number; what never began may be.
+    for (const [code, times] of [['model-unconfirmed', 1], ['model-unavailable', 2]] as const) { chooses.mockClear(); chooses.mockResolvedValue({ ok: false, code }); for (let n = 0; n < 2; n++) expect(await doer.do(what, code)).toEqual({ ok: false, code }); expect(chooses).toHaveBeenCalledTimes(times) }
+    for (const one of [look, what]) { chooses.mockRejectedValueOnce(new Error('no window')); expect(await doer.do(one)).toEqual({ ok: false, code: 'failed' }); expect(warnings.splice(0)).toEqual([expect.stringContaining('no window')]); expect(await new SessionsDoer(fakeSessions() as unknown as AcpSessions, log).do(one)).toEqual({ ok: false, code: 'older' }) }
   })
 
   it('validates untrusted readDoes/readDid inputs (stripping raw error text) and truncates heldRow asks safely', () => {

@@ -18,7 +18,7 @@ import { dshEventsPage, dshLast, dshShift, readEventsPage, readsOn, standing, ty
 import { ANSWER_BODY_MAX_BYTES, askedFor, MachineAsks } from '../machine-asks.ts'
 import { AWAY_BYTES_MOST, lookAway, openAway, type Away } from '../machine-files.ts'
 import { dshOpenInfo, type DshOpenDeps } from '../dsh-open.ts'
-import { heldAnswer, heldOpen, heldRecall, heldRename, heldStop, type HeldDeps, type HeldOutcome } from '../held-session-control.ts'
+import { heldAnswer, heldModel, heldModels, heldOpen, heldRecall, heldRename, heldStop, type HeldDeps, type HeldOutcome } from '../held-session-control.ts'
 import { sayInWindow, SayFlights } from '../machine-say.ts'
 import { IMAGE_MAX_BYTES, SessionImages } from '../session-images.ts'
 import { OwnerReleases, releaseFile, RELEASE_POLL_MS } from '../user-session-release.ts'
@@ -211,6 +211,11 @@ export function userSessionRefusalNext(code: string, why?: unknown): string {
       return 'look at the providers in the settings of the DSH host UI, then read GET /__dsh_a2a/user/session/model?id=<id> again'
     case 'model-unavailable':
       return 'read GET /__dsh_a2a/user/session/model?id=<id> for the models there are now and the efforts each has, then choose again'
+    case 'model-unconfirmed':
+      return 'read GET /__dsh_a2a/user/session/model?id=<id> after a while: current says which model the session has. At work it may say so only with its next answer'
+    case 'no-model':
+      return why === 'older' ? 'install this release of a2a-net on that machine and start its a2a-net user report again; until then choose the model in the window of the session itself'
+        : 'choose the model where the session itself runs'
     case 'model-failed':
       return 'choose again, the same request_id will do: that waits for a reset under way. After it GET /__dsh_a2a/user/session/model?id=<id> says in current which model the session has'
     case 'not-saved':
@@ -586,7 +591,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
     has: id => loaded(id) !== undefined || d.scanSessionLogList().some(row => row.id === id),
     warn: message => d.warn?.(message),
   }
-  const heldDeps: HeldDeps = { reports: d.machineReports, asks, stopIdem: stopDeps.idem, answerIdem, openIdem, renameIdem, recallIdem, ...(dshOpen !== undefined ? { dshOpen } : {}), warn: message => d.warn?.(message), auditRefusal }
+  const heldDeps: HeldDeps = { reports: d.machineReports, asks, stopIdem: stopDeps.idem, answerIdem, openIdem, renameIdem, recallIdem, modelIdem: chosen, ...(dshOpen !== undefined ? { dshOpen } : {}), warn: message => d.warn?.(message), auditRefusal }
   const sendHeld = (res: ServerResponse, out: HeldOutcome, reqId: string): void => { if (out.auditRefused) auditRefused(res); else sendJson(res, out.status, out.response, { 'X-DSH-Request-Id': reqId }) }
   /** A page of what a session did: from its log here, or from the machine that tells of it. The newest says how it stands. */
   const eventsOf = async (id: string, asked: EventsAsked): Promise<EventsPage | { readonly status: number; readonly code: string; readonly error: string }> => {
@@ -833,7 +838,18 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       if (req.method !== 'GET' && req.method !== 'POST') { sendJson(res, 405, { ok: false, code: 'method', error: 'GET or POST only' }); return }
       const proof = prove(req, res); if (proof === undefined) return
       if (req.method === 'GET') {
-        const id = new URL(req.url ?? '/', 'http://x').searchParams.get('id'), seat = ownerSeat(hostDeps, id)
+        const id = new URL(req.url ?? '/', 'http://x').searchParams.get('id')
+        if (isReported(id)) {
+          const requestId = newOwnerAuditRequestId()
+          // What a window offers is its user's: only whoever may bring the owner's own words sees it.
+          if (proof.delegate !== undefined && proof.scope?.includes('session.owner-voice') !== true) {
+            auditRefusal(proof, 'model-look', id, requestId, 'owner-voice-required')
+            sendJson(res, 403, { ok: false, code: 'owner-voice-required', error: "only the owner, or whoever may bring the owner's own words, may read this" })
+            return
+          }
+          return heldModels(heldDeps, proof, id as string, requestId).then(out => { sendHeld(res, out, requestId) })
+        }
+        const seat = ownerSeat(hostDeps, id)
         if (!seat.ok) { answer(res, proof, 'model-look', id, seatRefusal(seat), newOwnerAuditRequestId(), false); return }
         if (!proof.commit({ action: 'model-look', target: seat.id })) { auditRefused(res); return }
         // One that rests may have been given another since the host's list was read.
@@ -845,6 +861,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       readSeatBody(req, res, async (body, asleep) => {
         read()
         const { id, request_id, ...fields } = body as Record<string, unknown>, asked = resolveRequestIdForAction(request_id, req.headers[OWNER_REQUEST_ID_HEADER])
+        if (asked.ok && isReported(id)) { sendHeld(res, await heldModel(heldDeps, proof, { id, ...fields }, asked), asked.auditRequestId); return }
         const choice = choiceIn(fields), seat = ownerLiveSeat(hostDeps, id), agent = seat.ok ? loaded(seat.id) : undefined
         let begun = false
         const done = !asked.ok ? NO_REQUEST_ID : 'status' in choice ? choice : !seat.ok ? seatRefusal(seat, asleep)

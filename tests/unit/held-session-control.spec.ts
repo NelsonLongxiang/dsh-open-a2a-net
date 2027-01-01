@@ -51,6 +51,7 @@ async function startHost() {
   const tokBoth = issue(store, 'both', 'bth1', ['session.owner-voice', 'session.owner-deputy'])
   const tokList = issue(store, 'list', 'lst1', ['session.list'])
   const tokRep = issue(store, 'rep', 'rep1', ['session.report'])
+  const tokModel = issue(store, 'model', 'mod1', ['session.model', 'session.owner-voice']), tokModelOnly = issue(store, 'model-only', 'mod2', ['session.model'])
   configureOwnerDelegates(new OwnerDelegates(store, auditPath, () => new Date(1_760_000_000_000)))
 
   const reports = new MachineReports('', () => 1_760_000_000_000)
@@ -165,7 +166,7 @@ async function startHost() {
 
   return {
     call, machine, home, auditPath, dshId, dshAnswered,
-    tokens: { tokLegacy, tokPrompt, tokVoice, tokDeputy, tokBoth, tokList, tokRep },
+    tokens: { tokLegacy, tokPrompt, tokVoice, tokDeputy, tokBoth, tokList, tokRep, tokModel, tokModelOnly },
     setResponder: (fn: typeof doesResponder) => { doesResponder = fn },
     setSayResponder: (fn: typeof sayResponder) => { sayResponder = fn },
   }
@@ -600,5 +601,52 @@ describe('held remote session control, unified sayInWindow path, host-owned erro
     expect(await rn({ id: 'claude-code:far-1', name: 'Far new', request_id: 'rn-far' })).toMatchObject({ status: 504, json: { code: 'machine-silent', error: 'Attic did not answer in time' } })
     await attic([{ id: 'claude-code:win-1', harness: 'claude-code', name: 'Win', state: 'idle', say: true, rename: true }])
     expect(await rn({ id: 'claude-code:win-1', name: 'Dup new', request_id: 'rn-dup' })).toMatchObject({ status: 409, json: { code: 'ambiguous-session' } })
+  })
+
+  it('says what a session in a window of another machine can run on, and gives it what its owner chose there: once for one number, and for nobody else', async () => {
+    const h = await startHost(), { tokModel, tokModelOnly } = h.tokens, seen: Array<Record<string, unknown>> = [], path = '/__dsh_a2a/user/session/model', win = 'claude-code:win-1', codex = 'codex:0a1b2c3d-1111-4222-8333-444455556666'
+    const all = { steer: true, queue: true, stop: true, recall: true, model: true }, row = { harness: 'claude-code', name: 'x', state: 'idle', say: true, ways: all }
+    expect(await h.call('POST', '/__dsh_a2a/user/sessions', h.tokens.tokRep, { machine: h.machine, home: h.home, sessions: [
+      { ...row, id: win }, { ...row, id: 'claude-code:old-1', ways: { ...all, model: undefined } }, { ...row, id: 'claude-code:off-1', say: undefined, mute: 'off' }, { ...row, id: 'claude-code:dialog-1', say: undefined, mute: 'dialog', state: 'stopped', why: 'dialog' },
+      { ...row, id: 'claude-code:box-1', state: 'working', ways: { ...all, stop: 'dialog', model: 'dialog' } }, { ...row, id: 'claude-code:held-1', folder: '/tmp/w', asksFirst: true }, { ...row, id: codex, harness: 'codex', delivery: 'native' }] })).toMatchObject({ status: 200, json: { count: 7 } })
+    const rows = Object.fromEntries(((await h.call('GET', '/__dsh_a2a/user/sessions', h.tokens.tokVoice)).json.sessions as Array<{ id: string; can: string[]; cannot?: Record<string, string> }>).map(one => [one.id, one])), why = (id: string): string | undefined => rows[id]!.cannot?.model
+    expect(rows[win]!.can.at(-1)).toBe('model'); expect(why(win)).toBeUndefined()
+    expect(['old-1', 'off-1', 'dialog-1', 'box-1', 'held-1'].map(id => why(`claude-code:${id}`)).concat(why(codex))).toEqual(['older', 'off', 'dialog', 'dialog', 'no-entry', 'no-entry'])
+
+    const levels = [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }], models = [{ provider: 'claude-code', id: 'opus', name: 'Opus', note: 'Opus 5.6', efforts: levels, defaultEffort: 'medium' }, { provider: 'claude-code', id: 'sonnet', name: 'Sonnet', efforts: levels }]
+    const was = { provider: 'claude-code', model: 'opus', name: 'Opus 5.6', effort: 'medium' }, current = { provider: 'claude-code', model: 'sonnet', name: 'Sonnet 5.6', effort: 'high' }
+    const look = (id: string, token = tokModel): ReturnType<typeof h.call> => h.call('GET', `${path}?id=${id}`, token), choose = (over: Record<string, unknown> = {}, token = tokModel): ReturnType<typeof h.call> => h.call('POST', path, token, { id: win, provider: 'claude-code', model: 'sonnet', effort: 'high', speaker: OWNER_SPEAKER, request_id: 'm-0', browser: BROWSER, ...over })
+    h.setResponder(async ask => { seen.push(ask); return { did: { ok: true, current: was, models: [...models, { id: 'nameless' }], theirs: 'x' } } })
+    expect(await look(win)).toEqual({ status: 200, json: { ok: true, id: win, current: was, models, touches: [] } }); expect(seen.splice(0)).toMatchObject([{ does: { do: 'models', session: win } }])
+    h.setResponder(async ask => { seen.push(ask); return { did: { ok: true, models: [] } } }); expect(await look(win)).toEqual({ status: 200, json: { ok: true, id: win, models: [], touches: [] } }); seen.splice(0)
+
+    // Whoever may not bring the owner's own words neither sees the list nor chooses from it, and none of these reaches the machine.
+    for (const token of [tokModelOnly, h.tokens.tokLegacy]) { expect(await look(win, token)).toMatchObject({ status: 403, json: { code: 'owner-voice-required' } }); expect(await choose({}, token)).toMatchObject({ status: 403, json: { code: 'owner-voice-required' } }) }
+    for (const token of [h.tokens.tokVoice, h.tokens.tokBoth, h.tokens.tokPrompt]) for (const answer of [await look(win, token), await choose({}, token)]) expect(answer.status).toBe(403)
+    for (const [over, status, code] of [[{ speaker: DEPUTY_SPEAKER }, 403, 'owner-voice-required'], [{ speaker: { kind: 'agent', id: 'a', name: 'b' } }, 403, 'owner-voice-required'], [{ speaker: undefined }, 403, 'owner-voice-required'], [{ browser: undefined }, 400, 'browser'], [{ request_id: undefined }, 400, 'request-id'], [{ request_id: 'x y' }, 400, 'request-id'],
+      [{ model: undefined }, 400, 'model'], [{ model: 'a\nb' }, 400, 'model'], [{ effort: 5 }, 400, 'effort'], [{ provider: undefined }, 400, 'model'], [{ provider: 'codex' }, 400, 'model'], [{ id: 'claude-code:' }, 400, 'id']] as const) expect(await choose(over), JSON.stringify(over)).toMatchObject({ status, json: { ok: false, code } })
+    for (const [id, status, more] of [['claude-code:none', 404, { code: 'unknown-session' }], ['claude-code:off-1', 409, { code: 'window', why: 'off' }], ['claude-code:dialog-1', 409, { code: 'window', why: 'dialog' }], ['claude-code:box-1', 409, { code: 'window', why: 'dialog' }], ['claude-code:held-1', 409, { code: 'no-model', why: 'no-entry' }], [codex, 409, { code: 'no-model', why: 'no-entry' }], ['claude-code:old-1', 409, { code: 'no-model', why: 'older' }]] as const)
+      for (const answer of [await look(id), await choose({ id, provider: id.split(':')[0] })]) { expect(answer, id).toMatchObject({ status, json: more }); expect(answer.json.next, id).toEqual(expect.any(String)) }
+    expect(seen).toEqual([])
+
+    h.setResponder(async ask => { seen.push(ask); return { did: { ok: true, was, current, from: { model: 'next', effort: 'turn' }, theirs: 'x' } } })
+    const done = { ok: true, id: win, was, current, from: { model: 'next', effort: 'turn' }, request_id: 'm-1' }
+    expect(await choose({ request_id: 'm-1' })).toEqual({ status: 200, json: done }); expect(await choose({ request_id: 'm-1' })).toEqual({ status: 200, json: { ...done, replayed: true } })
+    expect(await choose({ request_id: 'm-1', effort: 'low' })).toMatchObject({ status: 409, json: { code: 'request-id-conflict' } })
+    expect(seen.splice(0)).toMatchObject([{ does: { do: 'model', session: win, model: 'sonnet', effort: 'high', speaker: OWNER_SPEAKER }, request: 'm-1', browser: { mark: BROWSER_MARK, name: BROWSER.name } }])
+    await choose({ request_id: 'm-2', effort: undefined }); expect(seen.splice(0).map(ask => ask.does)).toEqual([{ do: 'model', session: win, model: 'sonnet', speaker: OWNER_SPEAKER }])
+    const lines = (action: string): Array<Record<string, unknown>> => readFileSync(h.auditPath, 'utf8').trim().split('\n').map(line => JSON.parse(line) as Record<string, unknown>).filter(line => line.action === action)
+    expect(lines('model').filter(line => line.request_id === 'm-1').map(({ outcome, target, model, code }) => [outcome, target, model ?? code])).toEqual([['model-requested', win, { provider: 'claude-code', model: 'sonnet', effort: 'high' }], ['refused', win, 'request-id-conflict']])
+    expect(lines('model-look').map(line => [line.target, line.code]).slice(0, 3)).toEqual([[win, undefined], [win, undefined], [win, 'owner-voice-required']]); expect(readFileSync(h.auditPath, 'utf8')).not.toContain(BROWSER.id)
+
+    // What the machine says no to is asked for again under the same number; what may have been done there is not.
+    for (const [did, status, json, times] of [[{ ok: false, code: 'model-unavailable', models }, 409, { code: 'model-unavailable', models }, 2], [{ ok: false, code: 'window', why: 'draft' }, 409, { code: 'window', why: 'draft' }, 2], [{ ok: false, code: 'browser-asks', confirm: 'ABCD' }, 409, { code: 'browser-asks', confirm: 'ABCD' }, 2], [{ ok: false, code: 'model-unconfirmed' }, 503, { code: 'model-unconfirmed' }, 1]] as const) {
+      seen.length = 0; h.setResponder(async ask => { seen.push(ask); return { did } }); const request_id = `m-${String(json.code)}`
+      const first = await choose({ request_id }); expect(first).toMatchObject({ status, json: { ok: false, ...json } }); expect(first.json.next).toEqual(expect.any(String))
+      const second = await choose({ request_id }); expect(second.status).toBe(status); expect(second.json.replayed).toBe(times === 1 ? true : undefined); expect(seen).toHaveLength(times)
+    }
+    const attic = (sessions: object[]): ReturnType<typeof h.call> => h.call('POST', '/__dsh_a2a/user/sessions', h.tokens.tokRep, { machine: { id: 'ddeeff001122', name: 'Attic' }, home: '998877665544', sessions })
+    await attic([{ ...row, id: 'claude-code:far-1' }]); for (const answer of [await look('claude-code:far-1'), await choose({ id: 'claude-code:far-1', request_id: 'm-far' })]) expect(answer).toMatchObject({ status: 504, json: { code: 'machine-silent', error: 'Attic did not answer in time' } })
+    await attic([{ ...row, id: win }]); for (const answer of [await look(win), await choose({ request_id: 'm-two' })]) expect(answer).toMatchObject({ status: 409, json: { code: 'ambiguous-session' } })
   })
 })

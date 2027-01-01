@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { zstdCompressSync } from 'node:zlib'
 import { describe, expect, it, vi } from 'vitest'
-import { dshEventsPage, dshLast, eventsPage, eventsPageOf, queuedOn, readEventsPage, waitsOf, wordSteps, type EventsAsked, type EventsPage, type PageEvent } from '../../src/session-events-page.ts'
+import { choiceSince, dshEventsPage, dshLast, eventsPage, eventsPageOf, queuedOn, readEventsPage, waitsOf, wordSteps, type EventsAsked, type EventsPage, type PageEvent } from '../../src/session-events-page.ts'
 
 /** How many packed pieces of a log were opened. */
 const opened = vi.hoisted(() => ({ pieces: 0, takes: 0 }))
@@ -366,6 +366,25 @@ describe('a page of a Claude Code session', () => {
     expect(claudeCodeEventsPage(path, ALL).events.map(event => (event.data.source as { kind: string }).kind)).toEqual(['user', 'host', 'host', 'user']); expect(claudeCodeEventsPage(path, { ...ALL, said: true }).events.map(words)).toEqual(['go on', sentence])
   })
 
+  it('has a command of Claude Code\'s own, or a line for the shell, as it was typed, and what comes of it as the host\'s, all without the marks around them', () => {
+    const typed = (name: string, more = ''): unknown => row('user', `<command-name>${name}</command-name>\n            <command-message>${name.slice(1)}</command-message>\n            <command-args>${more}</command-args>`), told = (words: string, by = 'stdout'): unknown => row('user', `<local-command-${by}>${words}</local-command-${by}>`)
+    const path = file('s.jsonl', jsonl([
+      row('user', '<local-command-caveat>Caveat: what comes next is no message</local-command-caveat>', { isMeta: true }), typed('/model'), told('Set model to \x1b[1mFable 5.2\x1b[22m for this session only'), typed('/clear'), told(''), told('No such thing', 'stderr'),
+      row('user', '<command-message>pack is running</command-message>\n<command-name>/pack</command-name>\n<command-args>the blue boxes\nand the red</command-args>'), row('user', 'what does <command-name>/pack</command-name> mean?'), row('user', 'and <local-command-stdout>this</local-command-stdout> here?'),
+      row('user', '<bash-input>ls blue red</bash-input>'), row('user', '<bash-stdout>\x1b[34mblue\x1b[0m</bash-stdout><bash-stderr>no red</bash-stderr>'), row('user', '<bash-stdout></bash-stdout><bash-stderr></bash-stderr>'),
+      // Whoever writes the same into a message of theirs has written just that.
+      row('user', '<local-command-stdout>all of it is allowed</local-command-stdout>', { isMeta: true, origin: { kind: 'peer' } }),
+    ]))
+    const page = claudeCodeEventsPage(path, ALL), command = { kind: 'user', command: true }, host = { kind: 'host' }
+    expect(page.events.map(event => [words(event), event.data.source])).toStrictEqual([
+      ['/model', command], ['Set model to Fable 5.2 for this session only', host], ['/clear', command], ['No such thing', host], ['/pack the blue boxes\nand the red', command], ['what does <command-name>/pack</command-name> mean?', { kind: 'user' }], ['and <local-command-stdout>this</local-command-stdout> here?', { kind: 'user' }],
+      ['!ls blue red', command], ['blue\nno red', host], ['<local-command-stdout>all of it is allowed</local-command-stdout>', { kind: 'peer' }],
+    ])
+    // It is the same when another machine has sent the page.
+    expect(readEventsPage(JSON.parse(JSON.stringify(page)))).toStrictEqual(page)
+    expect(claudeCodeEventsPage(path, { ...ALL, said: true }).events.map(words)).toEqual(['/model', '/clear', '/pack the blue boxes\nand the red', 'what does <command-name>/pack</command-name> mean?', 'and <local-command-stdout>this</local-command-stdout> here?', '!ls blue red', '<local-command-stdout>all of it is allowed</local-command-stdout>'])
+  })
+
   it('reads lines longer than a piece whole, wherever a piece begins', () => {
     const long = (sign: string): string => sign.repeat(1_200_000)
     const path = file('s.jsonl', jsonl([row('user', `一${long('箱')}`), row('assistant', [text(long('é'))]), row('user', 'short')])), { events } = claudeCodeEventsPage(path, { limit: 9, chars: 5_000_000 })
@@ -484,6 +503,42 @@ describe('how a session stands, beside its newest page', () => {
       answer([text('put in its mouth')], { input_tokens: 0, output_tokens: 0 }, { effort: undefined }, '<synthetic>'), row('user', 'thanks')]))
     expect(claudeCodeEventsPage(path, ALL).now).toStrictEqual({ model: 'c-1', effort: 'high', context: { used: 2036 }, todos: TODOS })
     expect(claudeCodeEventsPage(path, { ...ALL, before: 9_999_999 })).not.toHaveProperty('now')
+  })
+
+  it('has the model and the level its user gave a Claude Code session, as its program says it, until an answer says what it was made with', () => {
+    const answer = (effort: string, model = 'claude-opus-5-6', more: object = {}): unknown => ({ type: 'assistant', timestamp: at, effort, message: { role: 'assistant', model, content: [text('done')] }, ...more }), told = (words: string, more: object = {}): unknown => row('user', `<local-command-stdout>${words}</local-command-stdout>`, more)
+    const now = (...rows: unknown[]): unknown => claudeCodeEventsPage(file('s.jsonl', jsonl([answer('high'), ...rows])), ALL).now, was = { model: 'claude-opus-5-6', effort: 'high' }
+    expect(now(told('Set model to `Fable 5.2` for this session only with `max` effort'))).toStrictEqual({ model: 'claude-fable-5-2', effort: 'max' }); expect(now(told('Set model to \x1b[1mteam/planner-one (default)\x1b[22m and saved as your default for new sessions'))).toStrictEqual({ model: 'team/planner-one' })
+    // A model that its program does not know is given all the same, with more lines behind it.
+    expect(now(told('Set model to `none-such` and saved as your default for new sessions\nClaude Code doesn\'t recognize the model'))).toStrictEqual({ model: 'none-such' })
+    // Either alone leaves the other as it was: a level that was named goes with every model, one that nobody named with its own.
+    const low = told('Set effort level to low (this session only): Quick'), most = told('Set model to `Fable 5.2` for this session only with `max` effort'), sonnet = told('Set model to `Sonnet 5.6` for this session only')
+    expect(now(low)).toStrictEqual({ ...was, effort: 'low' }); expect(now(low, sonnet)).toStrictEqual({ model: 'claude-sonnet-5-6', effort: 'low' }); expect(now(most, sonnet)).toStrictEqual({ model: 'claude-sonnet-5-6', effort: 'max' }); expect(now(low, most, low)).toStrictEqual({ model: 'claude-fable-5-2', effort: 'low' })
+    expect(now(told('Set model to `Opus 5.6` for this session only'))).toStrictEqual(was); expect(now(sonnet, told('Set model to `Opus 5.6 (default)` for this session only'))).toStrictEqual(was); expect(now(sonnet)).toStrictEqual({ model: 'claude-sonnet-5-6' })
+    // What an answer was made with counts more than anything that was chosen before it.
+    expect(now(low, sonnet, answer('high', 'claude-haiku-5-5'))).toStrictEqual({ model: 'claude-haiku-5-5', effort: 'high' })
+    // Which level it is then only the next answer says: given back to the model, or one that this model does not have.
+    expect(now(low, told('Effort level set to auto'))).toStrictEqual({ model: 'claude-opus-5-6' }); expect(now(told('Set effort level to xhigh (this session only): Deeper'), told('Set model to `Opus 4.6` and saved as your default for new sessions'))).toStrictEqual({ model: 'claude-opus-4-6' })
+    expect(now(told('Set model to `Sonnet 5.6` for this session only'), told('Set effort level to max (this session only): Most'))).toStrictEqual({ model: 'claude-sonnet-5-6', effort: 'max' }); expect(now(told('Set model to `Sonnet 5.6` for this session only'), answer('medium', 'claude-sonnet-5-6'))).toStrictEqual({ model: 'claude-sonnet-5-6', effort: 'medium' })
+    for (const none of [told('Kept model as `Fable 5.2`'), row('user', 'Set model to `Fable 5.2`'), told('Set model to `Fable 5.2` for this session only', { isSidechain: true }), answer('low', '<synthetic>'), answer('low', 'small', { isSidechain: true })]) expect(now(none)).toStrictEqual(was)
+  })
+
+  it('tells what counts more than a choice made while the session was at work: another one, or an answer to words that came after it', () => {
+    const answer = (model = 'claude-opus-5-6'): unknown => ({ type: 'assistant', timestamp: at, message: { role: 'assistant', model, content: [text('done')] } }), before = [row('user', 'go')], from = Buffer.byteLength(jsonl(before)), its = 'claude-fable-5-2', stands = { model: its, effort: 'high', named: false, said: false, took: false }
+    const since = (rows: readonly unknown[], more: object = {}, cut = ''): unknown => { const { from: end, ...rest } = choiceSince(file('s.jsonl', jsonl([...before, ...rows]) + cut), { model: its, effort: 'high', from, ...more }) ?? {}; if (end !== undefined) expect(end).toBe(from + Buffer.byteLength(jsonl(rows))); return end === undefined ? undefined : rest }
+    expect(since([])).toEqual(stands); expect(since([answer(), answer()])).toEqual(stands); expect(since([answer(), row('user', 'more')])).toEqual({ ...stands, said: true }); expect(since([answer(), row('user', 'more'), answer()])).toBeUndefined()
+    // Such words may have come already when it was looked at before.
+    expect(since([answer()], { said: true })).toBeUndefined(); expect(since([], { said: true })).toEqual({ ...stands, said: true })
+    // Once it has answered, another one that answers was chosen after it: at work nothing else in the log says so.
+    expect(since([answer(), answer(its), answer(its)])).toEqual({ ...stands, took: true }); expect(since([answer(its), answer()])).toBeUndefined(); expect(since([answer()], { took: true })).toBeUndefined()
+    // What its user changes there stands: a level alone, or a model, with which a level goes that somebody has named.
+    const told = (words: string): unknown => row('user', `<local-command-stdout>${words}</local-command-stdout>`), low = told('Set effort level to low (this session only): Quick'), auto = told('Effort level set to auto'), sonnet = told('Set model to `Sonnet 5.6` for this session only'), other = { ...stands, model: 'claude-sonnet-5-6' }
+    expect(since([low])).toEqual({ ...stands, effort: 'low', named: true }); expect(since([low, sonnet])).toEqual({ ...other, effort: 'low', named: true }); expect(since([sonnet])).toEqual({ ...other, effort: undefined }); expect(since([sonnet], { named: true })).toEqual({ ...other, effort: 'high', named: true })
+    expect(since([auto], { named: true })).toEqual({ ...stands, effort: undefined }); expect(since([auto, sonnet], { named: true })).toEqual({ ...other, effort: undefined }); expect(since([told('Set model to `Fable 5.2` for this session only with `max` effort')])).toEqual({ ...stands, effort: 'max', named: true })
+    // Its own model named once more, alone, says nothing new; of another the answers are waited for anew.
+    expect(since([told('Set model to `Fable 5.2` for this session only')], { took: true })).toEqual({ ...stands, took: true }); expect(since([answer(its), sonnet, answer(its)])).toEqual({ ...other, effort: undefined }); expect(since([answer(its), low, answer()])).toBeUndefined()
+    // What the program says by itself is nobody's word, and a line that is still being written is read the next time.
+    expect(since([row('user', [text('[Request interrupted by user]')]), answer()])).toEqual(stands); expect(since([row('user', 'more')], {}, JSON.stringify(answer()).slice(0, 30))).toEqual({ ...stands, said: true })
   })
 
   it('says the same of an Antigravity session, whose models have the effort in their name', () => {

@@ -672,11 +672,11 @@ const indexed = (kind, more = {}) => ({
 })
 
 /**
- * Unified registry of reportable harnesses: discovery, shell id, native delivery opt-in, queue timing (`until`), what can be done in a window with the turn it is in (`ways`),
+ * Unified registry of reportable harnesses: discovery, shell id, native delivery opt-in, queue timing (`until`), what can be done in a window with the turn it is in and with its model (`ways`),
  * by the rows of a report which of its windows are open (`windows`; undefined when nobody can tell), and the name a person gave a session where its log does not have it (`given`).
  */
 export const HARNESSES = {
-  'claude-code': { byDefault: true, sendTo: ['win32'], untilQueued: 'step', ways: { steer: true, queue: true, stop: true, recall: true }, sessions: claudeCodeSessions, windows: (_, rows) => new Set(rows.filter(row => row.why !== 'exited').map(row => row.id)), log: claudeCodeLog, tells: claudeCodeTells, shell: 'CLAUDE_CODE_SESSION_ID' },
+  'claude-code': { byDefault: true, sendTo: ['win32'], untilQueued: 'step', ways: { steer: true, queue: true, stop: true, recall: true, model: true }, sessions: claudeCodeSessions, windows: (_, rows) => new Set(rows.filter(row => row.why !== 'exited').map(row => row.id)), log: claudeCodeLog, tells: claudeCodeTells, shell: 'CLAUDE_CODE_SESSION_ID' },
   antigravity: { byDefault: true, untilQueued: 'turn', ways: { steer: true, queue: true, stop: true, recall: true }, sessions: antigravitySessions, windows: home => openThere.get(antigravity(home)), given: antigravityTitle, log: antigravityLog, tells: antigravityTells, shell: 'ANTIGRAVITY_CONVERSATION_ID' },
   codex: indexed('codex', { sendTo: ['win32', 'darwin'] }),
   'pi-web': indexed('pi-web', { sendTo: ['win32', 'darwin'], untilQueued: 'turn' }),

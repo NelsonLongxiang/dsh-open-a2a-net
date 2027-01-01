@@ -409,7 +409,7 @@ describe('reporter-held window queue (TASK-172 Step 2)', () => {
     expect(turnWays({
       id: CC, name: 'CC', harness: 'claude-code', state: 'idle', mute: 'off',
       ways: { recall: true }, machine: { id: 'm1', name: 'Mac', seenAt: Date.now() }, reporter: 'm1-h1',
-    }, false, true)).toEqual({ steer: 'off', stop: 'off', recall: true })
+    }, false, true)).toEqual({ steer: 'off', stop: 'off', recall: true, model: 'off' })
   })
 
   it('holds Pi Web mode=queue in the same shared heldWindowQueue (even when says=false), recalls #1, flushes #2 with mode=queue & ifIdle=true, persists native across restart, and reconciles array message.content on crash', async () => {
@@ -531,8 +531,8 @@ describe('reporter-held window queue (TASK-172 Step 2)', () => {
     // Nobody looks for it for ever, and what was said before it was sent is not it.
     arrives('never arrives'); await sends('late-2', 'never arrives', s); now += LATE_LOOKS_MS; s.flushHeld(rows); arrives('never arrives'); s.flushHeld(rows)
     expect(s.heldQueued(PI)).toEqual([{ said: 'late-2', at: now - LATE_LOOKS_MS, lost: 'unsure' }]); expect(await s.recallHeld(PI, 'late-2', 'del-A')).toEqual({ ok: true, recalled: false, why: 'gone' })
-    // Nor does it take the row of one that is said so much later.
-    await sends('late-6', 'never arrives', s); arrives('never arrives'); s.flushHeld(rows); expect(s.heldQueued(PI)).toEqual([])
+    // Nor does one that never came take the row of what is said so much later.
+    await sends('late-6', 'never at all', s); await s.recallHeld(PI, 'late-6', 'del-A'); now += LATE_LOOKS_MS; await sends('late-7', 'never at all', s); arrives('never at all'); s.flushHeld(rows); expect(s.heldQueued(PI)).toEqual([])
     // One that was put away is over.
     await sends('late-3', 'put away', s); await s.recallHeld(PI, 'late-3', 'del-A'); arrives('put away'); s.flushHeld(rows); expect(ends('late-3')).toEqual([['held-lost', 'unsure'], ['recall', undefined]])
     // The program ended while it sent, and its words are written down after it is back.
@@ -579,6 +579,15 @@ describe('reporter-held window queue (TASK-172 Step 2)', () => {
     row('user', 'the red ones'); s.flushHeld(rows); lost()
     // Its row is known then, and it does not take that of one that goes out later.
     hears = true; await waits('e-1', 'the next ones', [], 'steer'); s = make(); hears = false; await says('e-2', 'the next ones'); s.flushHeld(rows); lost('e-2'); row('user', 'the next ones'); s.flushHeld(rows); lost()
+    // One said at once that nobody saw arrive has its own row too, which stood there before the next one went out. The log has four spaces for a tab.
+    for (const [one, two, text, logged] of [['g-1', 'g-2', 'the right ones', 'the right ones'], ['h-1', 'h-2', 'the\tleft ones', 'the    left ones']] as const) {
+      await waits(one, text, [], 'steer'); row('user', logged); await says(two, text); s.flushHeld(rows); lost(two); row('user', logged); s.flushHeld(rows); lost()
+      await waits(`${one}b`, text, [], 'steer'); await says(`${two}b`, text); row('user', logged); s.flushHeld(rows); lost(`${two}b`); row('user', logged); s.flushHeld(rows); lost()
+    }
+    // What its user typed by hand before it went out is not it.
+    await waits('b-1', 'the round ones', [], 'steer'); row('user', 'the round ones'); row('user', 'the round ones'); await says('b-2', 'the round ones'); s.flushHeld(rows); lost('b-2'); row('user', 'the round ones'); s.flushHeld(rows); lost()
+    // Of three the second one was seen to arrive: one row more is that of the first or of the third.
+    await says('m-1', 'the small ones'); s = make(); hears = true; await says('m-2', 'the small ones'); hears = false; await says('m-3', 'the small ones'); s.flushHeld(rows); lost('m-1', 'm-3'); row('user', 'the small ones'); s.flushHeld(rows); lost('m-1', 'm-3'); row('user', 'the small ones'); s.flushHeld(rows); lost()
     // Of a picture alone the log has no words to know it by.
     await says('q-1', '', [picture]); row('user', '', { type: 'image', data: red.toString('base64'), mimeType: 'image/png' }); s.flushHeld(rows); lost('q-1'); await s.recallHeld(PI, 'q-1', 'del-A')
     // What Pi Web would not have after all did not go out, also for a program that is started anew.
@@ -595,6 +604,13 @@ describe('reporter-held window queue (TASK-172 Step 2)', () => {
     await says('s-1', 'after the start'); s = make(); lost('s-1'); expect(readFileSync(join(folder, 'held-queue.json'), 'utf8')).not.toContain('after the start'); row('user', 'after the start'); s.flushHeld(rows); lost()
     // Said again later on, only what has come since then counts: those of the same words that were found before do not take its row, also after a restart.
     hears = false; for (const id of ['r-7', 'r-8']) { await says(id, 'and the lids'); s.flushHeld(rows); lost(id); row('user', 'and the lids'); s.flushHeld(rows); lost(); s = make() }
+  })
+  it('does not take the row of the same words that went out a moment before for that of the later ones, which were lost', async () => {
+    const { home, folder, logPath } = setupFolder(), PI = 'pi-web:11111111-2222-4333-8444-555555555555', rows = [{ id: PI, state: 'idle' }], row = piLog(logPath); let now = 1_700_000_000_000
+    const s = sayer(home, folder, () => undefined, { says: false, now: () => now, logOf: () => logPath, native: () => async (_text: string, { begun }: { begun: (size: number, row: object) => void }) => { begun(statSync(logPath).size, rows[0]!); throw new Error('no answer in time') } })
+    for (const id of ['r-1', 'r-2']) { now += 2_000; await s({ session: PI, text: 'go on', mode: 'queue', request_id: id, browser: BROWSER, speaker: OWNER, by: 'del-A' }); await Promise.all(s.flushHeld(rows)) }
+    row('user', 'go on'); s.flushHeld(rows); expect(s.heldQueued(PI)).toMatchObject([{ said: 'r-1', lost: 'unsure' }, { said: 'r-2', lost: 'unsure' }])
+    row('user', 'go on'); s.flushHeld(rows); expect(s.heldQueued(PI)).toEqual([])
   })
   it('looks for each in the log of its own session: one whose log is gone keeps no other from being found, nor do the same words said to somebody else', async () => {
     const { home, folder, logPath } = setupFolder(), [ONE, TWO] = ['1', '2'].map(n => `pi-web:${n.repeat(8)}-2222-4333-8444-555555555555`) as [string, string], rows = [ONE, TWO].map(id => ({ id, state: 'idle' })), now = 1_700_000_000_000
@@ -614,6 +630,19 @@ describe('reporter-held window queue (TASK-172 Step 2)', () => {
     // Without its picture, without the line that a console of Windows gets, and all of it from another session. A tab is written down as four spaces.
     await Promise.all(s.flushHeld([{ id: CC, state: 'idle' }])); const logged = whole.replaceAll('\t', '    '); row('the    red one'); row(formatWindowWithPictures('the    red one', [path], false)); row(logged, { origin: { kind: 'peer' } }); s.flushHeld([]); expect(s.heldQueued(CC)).toEqual([{ said: 'c-1', at, lost: 'unsure' }])
     row(logged); s.flushHeld([]); expect(s.heldQueued(CC)).toEqual([])
+  })
+  it('does not count for the same words what their window would not take after all: the row that comes then is that of those said before', async () => {
+    const { home, folder, logPath } = setupFolder(), at = 1_700_000_000_000, row = { id: CC, state: 'idle' }
+    writeFileSync(join(folder, 'held-queue.json'), JSON.stringify([{ said: 'w-1', session: CC, at, words: 'w1', text: 'go on', by: 'del-A', browser: BROWSER, speaker: OWNER, atConsole: false, typing: { at, logFrom: statSync(logPath).size } }]), { mode: 0o600 })
+    const s = sayer(home, folder, () => undefined, {
+      now: () => at, logOf: () => logPath, inWindowOverride: async (_session: string, does: (its: object) => Promise<unknown>) => does({
+        harness: 'claude-code', own: 'one', program: { typed: (text: string) => text, aside: () => '' }, rows: () => row, row, works: false, look: async () => ({ text: '' }), length: () => statSync(logPath).size, written: () => [],
+        window: { name: 'Terminal', screen: async () => '────────\n❯ \n────────\n', type: async () => 'draft', enter: async () => undefined },
+      }),
+    })
+    await s({ session: CC, text: 'go on', mode: 'queue', request_id: 'w-2', browser: BROWSER, speaker: OWNER, by: 'del-A' }); await Promise.all(s.flushHeld([row]))
+    expect(s.heldQueued(CC)).toMatchObject([{ said: 'w-1', lost: 'unsure' }, { said: 'w-2', why: 'draft' }]); expect(readFileSync(join(folder, 'said.jsonl'), 'utf8')).toContain('"do":"held-send","request_id":"w-2"')
+    appendFileSync(logPath, `${JSON.stringify({ type: 'user', message: { role: 'user', content: 'go on' }, timestamp: '2026-01-05T08:00:00.000Z', promptSource: 'typed' })}\n`); await Promise.all(s.flushHeld([{ ...row, state: 'working' }])); expect(s.heldQueued(CC)).toMatchObject([{ said: 'w-2' }])
   })
   it('does not say a round of a goal to Codex once that was paused while other words went in before it', async () => {
     const { home, folder } = setupFolder(), CODEX = 'codex:11111111-2222-4333-8444-555555555555', sent: string[] = []; let on = true, goes = (): void => {}

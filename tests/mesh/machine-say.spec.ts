@@ -16,6 +16,7 @@ import { MACHINE_LOST_MS } from '../../src/machine-reports.ts'
 import { asks } from '../asking.ts'
 import { codexAt, place, reply, THREAD, TWO } from '../codex.ts'
 import { AT_WORK, CONSOLE, deskWith, SCREENS } from '../desk.ts'
+import { ROWS } from '../picker.ts'
 import { HAS, host } from './owner-sessions.ts'
 
 const ID = '0123456789ab', HOME = 'ba9876543210', AT = `machine=${ID}&home=${HOME}`, A = 'claude-code:a'
@@ -142,7 +143,7 @@ describe('the program itself', () => {
   }, 60_000)
 
   it('types what the owner says into the window, once, and tells what became of it; whether it does is on the list', async () => {
-    const { b, desk, cli, row, printed } = await runs('--say'); expect(await row('say')).toMatchObject({ can: ['read', 'say', 'image', 'rename', 'goal', 'steer', 'queue', 'stop', 'recall'] })
+    const { b, desk, cli, row, printed } = await runs('--say'); expect(await row('say')).toMatchObject({ can: ['read', 'say', 'image', 'rename', 'goal', 'steer', 'queue', 'stop', 'recall', 'model'] })
     const say = (more: object = {}): Promise<Record<string, any>> => b.say({ id: 'claude-code:one', ...more })
     expect([await say(), await say()]).toMatchObject([{ status: 200, delivered: 'steered' }, { status: 200, delivered: 'steered', replayed: true }]); expect(desk.typed()).toEqual(['\u001b[200~go on\u001b[201~\n\u001b[200~with the secret list\u001b[201~\r'])
     // On the page they are the owner's, though the log has them like what is typed there.
@@ -160,19 +161,49 @@ describe('the program itself', () => {
     expect(desk.typed()).toHaveLength(2); expect(printed()).toMatch(/ and types what the owner says\n/); expect(printed() + readFileSync(join(cli, 'said.jsonl'), 'utf8')).not.toMatch(/secret|kkkk|zzzz/)
   }, 40_000)
 
+  it('chooses the model of a session in the list of its own window, once and as its owner clicked it, and says from then on which it has, also when it was changed there by hand', async () => {
+    const { b, desk, cli, row, printed } = await runsAt(deskWith({ picks: { rows: ROWS, has: 1, asks: 'Switch model?' } }), '--say'), id = 'claude-code:one', mine = b.token('session.model', 'session.owner-voice'), path = 'user/session/model'
+    const logs = (more: object): void => { desk.log({ timestamp: new Date().toISOString(), ...more }) }, answers = (model: string, effort: string): void => { logs({ type: 'assistant', effort, message: { role: 'assistant', model, content: [{ type: 'text', text: 'done' }] } }) }
+    const look = (): Promise<Record<string, any>> => b.call('GET', `${path}?id=${id}`, undefined, mine), choose = (more: object = {}): Promise<Record<string, any>> => b.call('POST', path, { id, provider: 'claude-code', model: 'fable', effort: 'high', speaker: OWNER, request_id: 'm-1', browser: BROWSER, ...more }, mine)
+    const now = async (): Promise<unknown[]> => { const { model, effort } = (await b.call('GET', `user/session?id=${id}&format=events&limit=10`)).now; return [model, effort] }
+    await row('model'); answers('claude-opus-5-6', 'medium'); const opus = { provider: 'claude-code', model: 'opus', name: 'Opus 5.6', effort: 'medium' }, fable = { provider: 'claude-code', model: 'fable', name: 'Fable 5.2', effort: 'high' }
+    // Until its list was opened once, there are the names that it always has, and the model at hand as its log calls it.
+    const first = await look(); expect(first, printed()).toMatchObject({ status: 200, ok: true, id, current: { ...opus, model: 'claude-opus-5-6' }, touches: [] }); expect(first.models.map((one: { id: string }) => one.id)).toEqual(['opus', 'fable', 'sonnet', 'haiku', 'claude-opus-5-6']); expect(desk.typed()).toEqual([])
+
+    // From a browser that nobody let in it is asked for there first; and a list of another model than this session has is no list for it.
+    expect(await choose({ browser: { ...BROWSER, id: 'z'.repeat(40) } })).toMatchObject({ status: 409, code: 'browser-asks', confirm: expect.stringMatching(/^[A-Z]{4}$/) }); expect(desk.typed()).toEqual([])
+    const done = { status: 200, ok: true, id, was: opus, current: fable, request_id: 'm-1' }; expect(await choose(), printed()).toEqual(done); expect(await choose()).toEqual({ ...done, replayed: true })
+    expect(desk.now().picks).toMatchObject({ has: 2, level: 'high' }); expect(desk.now().picks).not.toHaveProperty('wrong'); expect(desk.typed().filter(keys => keys.includes('/model'))).toHaveLength(1); expect(await now()).toEqual(['claude-fable-5-2', 'high'])
+    // Now the list is known, with what its user has set up there.
+    const after = await look(); expect(after.current).toEqual(fable); expect(after.models.map((one: { id: string }) => one.id)).toEqual(['default', 'opus', 'fable', 'sonnet', 'haiku', 'team/planner-one']); expect(after.models[2]).toMatchObject({ provider: 'claude-code', name: 'Fable', note: ROWS[2]!.note, defaultEffort: 'medium', efforts: expect.arrayContaining([{ id: 'xhigh', name: 'xHigh' }]) })
+    expect(await choose({ request_id: 'm-2', model: 'none-such' })).toMatchObject({ status: 409, code: 'model-unavailable', models: after.models }); expect(await now()).toEqual(['claude-fable-5-2', 'high'])
+
+    // Somebody changes the level in the window by hand; then the next answer says what it was made with.
+    logs({ type: 'user', message: { role: 'user', content: '<local-command-stdout>Set effort level to max (this session only): Most</local-command-stdout>' } }); expect(await now()).toEqual(['claude-fable-5-2', 'max']); expect((await look()).current).toEqual({ ...fable, effort: 'max' })
+    // At work it goes into the window too; the answers under way may still say the one before.
+    desk.session({ status: 'busy' }); desk.set({ picks: desk.now().picks, screen: SCREENS['claude-code']('', { above: 'x', foot: AT_WORK }) }); expect(await choose({ request_id: 'm-3', model: 'sonnet', effort: 'low' }), printed()).toEqual({ status: 200, ok: true, id, was: { ...fable, effort: 'high' }, current: { provider: 'claude-code', model: 'sonnet', name: 'Sonnet 5.6', effort: 'low' }, from: { model: 'next', effort: 'turn' }, request_id: 'm-3' })
+    answers('claude-fable-5-2', 'max'); expect(await now()).toEqual(['claude-sonnet-5-6', 'low']); logs({ type: 'user', message: { role: 'user', content: 'go on' } }); answers('claude-haiku-5-5', 'medium'); expect(await now()).toEqual(['claude-haiku-5-5', 'medium'])
+
+    // What asks its user for leave is answered by nobody else: with such a box in the window its list is not opened.
+    const typed = desk.typed().length; desk.session({ status: 'waiting', waitingFor: 'permission prompt' }); await vi.waitFor(async () => { expect((await b.of(id)).cannot).toMatchObject({ model: 'dialog' }) }, { timeout: 25_000, interval: 100 }); expect(await choose({ request_id: 'm-4' })).toMatchObject({ status: 409, code: 'window', why: 'dialog' }); expect(desk.typed()).toHaveLength(typed)
+    // A choice is noted, a look at the list is not.
+    const all = readFileSync(join(cli, 'said.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as Record<string, unknown>), notes = all.filter(note => note.request_id === 'm-1'); expect(new Set(all.map(note => note.do))).toEqual(new Set(['model']))
+    expect(notes).toEqual([{ at: expect.anything(), do: 'model', session: id, window: 'Terminal ttys901', request_id: 'm-1' }, { at: expect.anything(), do: 'model', session: id, ok: true, request_id: 'm-1', browser: { name: BROWSER.name, mark: MARK.slice(0, 8) }, model: 'fable', effort: 'high' }])
+  }, 60_000)
+
   it('tells what Claude Code asks in its window, and hands the owner\'s answer over there; the window keeps the question all the same', async () => {
     // It does not wait for its next report with it.
     const { b, desk, cli, row, program, printed } = await runs('--say', '--interval', '60'); await row('say'); const one = 'claude-code:one', due = { what: 'the shelf has come', since: 1_760_000_000_000 }
     mkdirSync(join(desk.home, '.a2a', 'waiting')); writeFileSync(join(desk.home, '.a2a', 'waiting', 'claude-code-one.json'), JSON.stringify([due])); const asked = asks(desk); onTestFinished(asked.end)
     let matter!: Record<string, any>; await vi.waitFor(async () => { matter = (await b.of(one)).waiting?.[0]; expect(matter?.questions, printed()).toHaveLength(2) }, { timeout: 15_000, interval: 100 })
     // While the dialog stands open: row carries mute: 'dialog', omits say/image/steer/queue/stop from can, and still lets session/answer respond.
-    expect(await b.of(one)).toMatchObject({ state: 'stopped', why: 'dialog', mute: 'dialog', can: ['read'], cannot: { steer: 'dialog', stop: 'dialog' }, waiting: [{ what: 'Which first? / Which colours?', key: matter.key }, due] })
+    expect(await b.of(one)).toMatchObject({ state: 'stopped', why: 'dialog', mute: 'dialog', can: ['read'], cannot: { steer: 'dialog', stop: 'dialog', model: 'dialog' }, waiting: [{ what: 'Which first? / Which colours?', key: matter.key }, due] })
     const answer = (more: object = {}): Promise<Record<string, any>> => b.call('POST', 'user/session/answer', { id: one, key: matter.key, answers: [{ id: '0', selected: ['the shelf'] }, { id: '1', selected: ['red', 'blue'] }], speaker: OWNER, request_id: 'q-1', browser: BROWSER, ...more }, b.voice)
     expect(await answer({ request_id: 'q-0', browser: { ...BROWSER, id: 'z'.repeat(40) } })).toMatchObject({ status: 409, code: 'browser-asks', confirm: expect.stringMatching(/^[A-Z]{4}$/) })
     expect(await answer()).toEqual({ status: 200, ok: true, id: one, key: matter.key, taken: true, speaker: OWNER, request_id: 'q-1' }); expect(JSON.parse((await asked.over).out).hookSpecificOutput.decision.updatedInput.answers).toEqual({ 'Which first?': 'the shelf', 'Which colours?': 'red, blue' })
     expect(await answer()).toMatchObject({ status: 200, taken: true, replayed: true }); await vi.waitFor(async () => { expect((await b.of(one)).waiting).toEqual([due]) }, { timeout: 15_000, interval: 100 })
     // Once the dialog closes, the next report clears mute and restores say/image/steer/queue/stop/recall.
-    const restored = await b.of(one); expect(restored.mute).toBeUndefined(); expect(restored.can).toEqual(['read', 'say', 'image', 'rename', 'goal', 'steer', 'queue', 'stop', 'recall'])
+    const restored = await b.of(one); expect(restored.mute).toBeUndefined(); expect(restored.can).toEqual(['read', 'say', 'image', 'rename', 'goal', 'steer', 'queue', 'stop', 'recall', 'model'])
     expect(await answer({ request_id: 'q-2' })).toMatchObject({ status: 409, code: 'gone' })
     expect(desk.typed()).toEqual([]); expect(readFileSync(join(cli, 'said.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as object).at(-1)).toEqual({ at: expect.any(String), request_id: 'q-1', browser: { name: BROWSER.name, mark: MARK.slice(0, 8) }, do: 'answer', session: one, ok: true })
     expect(JSON.stringify(b.audit()) + printed() + readFileSync(join(cli, 'said.jsonl'), 'utf8')).not.toMatch(/shelf|colours|zzzz/)
@@ -186,13 +217,13 @@ describe('the program itself', () => {
     const say = (request_id: string, text: string): Promise<Record<string, any>> => b.say({ id: one, request_id, text }), queued = async (): Promise<unknown> => (await b.call('GET', `user/session?id=${one}&format=events&limit=10`)).queued
     // A helper of it asks, and it works on beside that.
     desk.log({ type: 'assistant', timestamp: new Date().toISOString(), message: { id: 'm-1', content: [{ type: 'tool_use', id: 'c-1', name: 'Bash', input: {} }] } }); desk.log({ type: 'call-started', toolUseId: 'c-1' }); desk.session({ status: 'waiting', waitingFor: 'permission prompt', statusUpdatedAt: since })
-    expect(await say('r-1', 'take the red one')).toEqual({ status: 200, ok: true, id: one, delivered: 'queued', until: 'step', request_id: 'r-1' }); await vi.waitFor(async () => { expect(await b.of(one), printed()).toMatchObject({ state: 'working', since, dialogSince: since, can: OPEN, cannot: { stop: 'dialog' } }) }, { timeout: 15_000, interval: 100 }); expect(await b.of(one)).not.toHaveProperty('mute')
+    expect(await say('r-1', 'take the red one')).toEqual({ status: 200, ok: true, id: one, delivered: 'queued', until: 'step', request_id: 'r-1' }); await vi.waitFor(async () => { expect(await b.of(one), printed()).toMatchObject({ state: 'working', since, dialogSince: since, can: OPEN, cannot: { stop: 'dialog', model: 'dialog' } }) }, { timeout: 15_000, interval: 100 }); expect(await b.of(one)).not.toHaveProperty('mute')
     // Now it asks itself, and has for long.
-    desk.log({ type: 'assistant', timestamp: new Date(since).toISOString(), message: { id: 'm-2', content: [{ type: 'tool_use', id: 'c-2', name: 'Bash', input: {} }] } }); expect(await say('r-2', 'and wrap it')).toMatchObject({ status: 200, delivered: 'queued', until: 'step' }); await vi.waitFor(async () => { expect(await b.of(one), printed()).toMatchObject({ state: 'stopped', why: 'dialog', dialogSince: since, can: OPEN, cannot: { stop: 'dialog' } }) }, { timeout: 15_000, interval: 100 })
+    desk.log({ type: 'assistant', timestamp: new Date(since).toISOString(), message: { id: 'm-2', content: [{ type: 'tool_use', id: 'c-2', name: 'Bash', input: {} }] } }); expect(await say('r-2', 'and wrap it')).toMatchObject({ status: 200, delivered: 'queued', until: 'step' }); await vi.waitFor(async () => { expect(await b.of(one), printed()).toMatchObject({ state: 'stopped', why: 'dialog', dialogSince: since, can: OPEN, cannot: { stop: 'dialog', model: 'dialog' } }) }, { timeout: 15_000, interval: 100 })
     await vi.waitFor(async () => { expect(await queued()).toEqual(['take the red one', 'and wrap it'].map((text, n) => ({ text, at: expect.any(Number), request_id: `r-${String(n + 1)}`, said: `r-${String(n + 1)}`, why: 'dialog' }))) }, { timeout: 15_000, interval: 100 })
     for (const [what, more, by] of [['stop', { request_id: 's-1' }, rights], ['rename', { name: 'the lamp', speaker: OWNER, request_id: 'n-1', browser: BROWSER }, b.voice]] as const) expect(await b.call('POST', `user/session/${what}`, { id: one, ...more }, by), what).toMatchObject({ status: 409, code: 'window', why: 'dialog' })
     expect(desk.typed()).toEqual([]); desk.session({ status: 'busy' }); await vi.waitFor(() => { expect(desk.typed(), printed()).toEqual(['take the red one', 'and wrap it'].map(text => `\u001b[200~${text}\u001b[201~\r`)) }, { timeout: 15_000, interval: 100 })
-    await vi.waitFor(async () => { const now = await b.of(one); expect(now.can, printed()).toEqual(['read', 'say', 'image', 'rename', 'goal', 'steer', 'queue', 'stop', 'recall']); expect(now).not.toHaveProperty('dialogSince') }, { timeout: 15_000, interval: 100 }); expect(printed() + readFileSync(join(cli, 'said.jsonl'), 'utf8')).not.toMatch(/red one|wrap it/)
+    await vi.waitFor(async () => { const now = await b.of(one); expect(now.can, printed()).toEqual(['read', 'say', 'image', 'rename', 'goal', 'steer', 'queue', 'stop', 'recall', 'model']); expect(now).not.toHaveProperty('dialogSince') }, { timeout: 15_000, interval: 100 }); expect(printed() + readFileSync(join(cli, 'said.jsonl'), 'utf8')).not.toMatch(/red one|wrap it/)
   }, 60_000)
 
   it('tells what Antigravity asks in its window, and presses the owner\'s answer there; the session can be spoken to at once after it', async () => {
@@ -226,7 +257,7 @@ describe('the program itself', () => {
     const windows = { NODE_OPTIONS: `--import data:text/javascript,${encodeURIComponent('Object.defineProperty(process, "platform", { value: "win32" })')}` }
     const lost = await runsAt({ ...desk, env: windows }, '--sources', 'codex', '--send-to', 'codex', '--interval', '60'); await soon(() => { expect(lost.printed()).toContain('; delivery unavailable: codex (set A2A_CODEX_BIN') })
     expect((await lost.b.of(one)).waiting[0]).not.toHaveProperty('key'); lost.program.kill(); codex.user('never mind'); rmSync(lost.cli, { recursive: true })
-    const { b, cli, printed } = await runsAt({ ...desk, env: { ...windows, A2A_CODEX_BIN: codex.program } }, '--sources', 'codex', '--send-to', 'codex', '--interval', '60'); await soon(async () => { expect((await b.of(one))?.can, printed()).toEqual(['read', 'say', 'rename', 'goal', 'queue', 'recall']) }); expect(await b.of(one)).not.toHaveProperty('waiting'); expect((await b.of(one)).cannot).toEqual({ steer: 'no-server', stop: 'no-server' })
+    const { b, cli, printed } = await runsAt({ ...desk, env: { ...windows, A2A_CODEX_BIN: codex.program } }, '--sources', 'codex', '--send-to', 'codex', '--interval', '60'); await soon(async () => { expect((await b.of(one))?.can, printed()).toEqual(['read', 'say', 'rename', 'goal', 'queue', 'recall']) }); expect(await b.of(one)).not.toHaveProperty('waiting'); expect((await b.of(one)).cannot).toEqual({ steer: 'no-server', stop: 'no-server', model: 'no-entry' })
     // It does not wait for its next report with a question.
     codex.asks('call_2'); await soon(async () => { expect((await b.of(one)).waiting).toHaveLength(1) })
     expect(await b.of(one)).toMatchObject({ state: 'working', waiting: [{ what: 'Which harbour first? / Which day suits?', key: 'call_2', questions: TWO.map(({ title, options }, n) => ({ id: String(n), question: title, options: options.map(label => ({ label })) })) }] })
@@ -247,7 +278,7 @@ describe('the program itself', () => {
     const env = { SystemRoot: desk.windows, NODE_OPTIONS: `--import data:text/javascript,${encodeURIComponent('Object.defineProperty(process, "platform", { value: "win32" })')}` }
     const { b, cli, printed } = await runsAt({ ...desk, env }, '--sources', 'claude-code', '--send-to', 'claude-code', '--interval', '10'), stops = b.token('session.stop'), page = async (): Promise<Array<{ data: { source?: object } }>> => (await b.call('GET', `user/session?id=${one}&format=events&limit=10`)).events
     // It is told like one in a window of a Mac: nothing says that the words come in as another session's.
-    await soon(async () => { expect((await b.of(one))?.can, printed()).toEqual(['read', 'say', 'image', 'rename', 'steer', 'queue', 'stop', 'recall']) }); expect(await b.of(one)).not.toHaveProperty('delivery'); expect(printed()).toContain(', native delivery: 1 (1 typed into their windows)\n')
+    await soon(async () => { expect((await b.of(one))?.can, printed()).toEqual(['read', 'say', 'image', 'rename', 'steer', 'queue', 'stop', 'recall', 'model']) }); expect(await b.of(one)).not.toHaveProperty('delivery'); expect(printed()).toContain(', native delivery: 1 (1 typed into their windows)\n')
     expect(await b.say({ id: one })).toEqual({ status: 200, ok: true, id: one, delivered: 'steered', request_id: 'r-1' }); expect(desk.typed()).toEqual(['\u001b[200~go on\u001b[201~\n\u001b[200~with the secret list\u001b[201~\n\u001b[200~（本人从网页发来）\u001b[201~\r'])
     // The page says beside them who spoke, so that line is left out there; what somebody typed there by hand stays as it is.
     const byHand = 'what does this line mean?\n（本人从网页发来）'; desk.log({ type: 'user', origin: { kind: 'human' }, message: { role: 'user', content: byHand } }); await soon(async () => { expect((await page()).at(-1)!.data).toMatchObject({ content: [{ type: 'text', text: byHand }] }) })
@@ -256,9 +287,9 @@ describe('the program itself', () => {
     // Somebody has to press something there first: its row says so, and nothing is typed.
     desk.session({ status: 'waiting' }); expect(await b.say({ id: one, request_id: 'r-2' })).toMatchObject({ status: 409, code: 'window', why: 'dialog' }); expect(desk.typed()).toHaveLength(2)
     // Where it asks for leave to do something the words wait until nothing stands there.
-    desk.session({ status: 'waiting', waitingFor: 'permission prompt', statusUpdatedAt: Date.now() }); expect(await b.say({ id: one, request_id: 'r-5', text: 'and on' })).toMatchObject({ status: 200, delivered: 'queued', until: 'step' }); await soon(async () => { expect(await b.of(one), printed()).toMatchObject({ state: 'working', can: ['read', 'say', 'image', 'steer', 'queue', 'recall'], cannot: { stop: 'dialog' } }) }); expect(desk.typed()).toHaveLength(2)
+    desk.session({ status: 'waiting', waitingFor: 'permission prompt', statusUpdatedAt: Date.now() }); expect(await b.say({ id: one, request_id: 'r-5', text: 'and on' })).toMatchObject({ status: 200, delivered: 'queued', until: 'step' }); await soon(async () => { expect(await b.of(one), printed()).toMatchObject({ state: 'working', can: ['read', 'say', 'image', 'steer', 'queue', 'recall'], cannot: { stop: 'dialog', model: 'dialog' } }) }); expect(desk.typed()).toHaveLength(2)
     // Also once the session itself counts as stopped there, at a call of its own.
-    desk.log({ type: 'assistant', timestamp: new Date(Date.now() - 5 * 60_000).toISOString(), message: { id: 'm-1', content: [{ type: 'tool_use', id: 'c-1', name: 'Bash', input: {} }] } }); desk.session({ status: 'waiting', waitingFor: 'permission prompt', statusUpdatedAt: Date.now() - 5 * 60_000 }); await soon(async () => { expect(await b.of(one), printed()).toMatchObject({ state: 'stopped', why: 'dialog', can: ['read', 'say', 'image', 'steer', 'queue', 'recall'], cannot: { stop: 'dialog' } }) }); expect(await b.of(one)).not.toHaveProperty('mute')
+    desk.log({ type: 'assistant', timestamp: new Date(Date.now() - 5 * 60_000).toISOString(), message: { id: 'm-1', content: [{ type: 'tool_use', id: 'c-1', name: 'Bash', input: {} }] } }); desk.session({ status: 'waiting', waitingFor: 'permission prompt', statusUpdatedAt: Date.now() - 5 * 60_000 }); await soon(async () => { expect(await b.of(one), printed()).toMatchObject({ state: 'stopped', why: 'dialog', can: ['read', 'say', 'image', 'steer', 'queue', 'recall'], cannot: { stop: 'dialog', model: 'dialog' } }) }); expect(await b.of(one)).not.toHaveProperty('mute')
     desk.session(); await soon(() => { expect(desk.typed().slice(2), printed()).toEqual(['\u001b[200~and on\u001b[201~\n\u001b[200~（本人从网页发来）\u001b[201~\r']) })
     // One file ends it at once, and with it gone it goes on.
     desk.session(); writeFileSync(join(cli, 'no-typing'), ''); expect(await b.say({ id: one, request_id: 'r-3' })).toMatchObject({ status: 409, code: 'window', why: 'off' }); expect(desk.typed()).toHaveLength(3)
@@ -272,7 +303,7 @@ describe('the program itself', () => {
     const env = { SystemRoot: desk.windows, NODE_OPTIONS: `--import data:text/javascript,${encodeURIComponent('Object.defineProperty(process, "platform", { value: "win32" })')}` }, { b, printed } = await runsAt({ ...desk, env }, '--sources', 'claude-code', '--say', '--send-to', 'claude-code', '--interval', '10')
     const tells = async (what: object): Promise<void> => { await vi.waitFor(async () => { expect(await b.of(one), printed()).toMatchObject(what) }, { timeout: 15_000, interval: 100 }) }
     // Its inbox: what comes in there is another session's, and nothing ends its turn from here.
-    await tells({ can: ['read', 'say', 'steer'], cannot: { stop: 'no-entry' }, delivery: 'native' }); expect(printed()).toMatch(/every 10 s, native delivery: 1\n/); expect(existsSync(old)).toBe(false)
+    await tells({ can: ['read', 'say', 'steer'], cannot: { stop: 'no-entry', model: 'no-entry' }, delivery: 'native' }); expect(printed()).toMatch(/every 10 s, native delivery: 1\n/); expect(existsSync(old)).toBe(false)
     desk.session({ ...inbox, status: 'waiting' }); await tells({ can: ['read'], state: 'stopped', why: 'dialog', mute: 'dialog' }); desk.session(); await tells({ can: ['read'], state: 'idle', mute: 'window' }); expect(await b.say({ id: one })).toMatchObject({ status: 409, code: 'window', why: 'window' })
   }, 60_000)
 
@@ -459,7 +490,7 @@ describe('the program itself', () => {
   it('puts words into the turn of Codex and ends it where its windows share a server; what waited is begun then', async () => {
     const one = `codex:${THREAD}`, desk = deskWith(), codex = codexAt(desk.home), stops = (b: { token: (...scopes: never[]) => string }): string => b.token('session.stop' as never); codex.shares(); codex.starts(); codex.user('plan the trip'); codex.runs('call_1')
     writeFileSync(join(desk.bin, 'powershell.exe'), '#!/bin/sh\necho 4C4C4544\n', { mode: 0o755 }); const env = { NODE_OPTIONS: `--import data:text/javascript,${encodeURIComponent('Object.defineProperty(process, "platform", { value: "win32" })')}`, A2A_CODEX_BIN: codex.program }
-    const { b, printed } = await runsAt({ ...desk, env }, '--sources', 'codex', '--send-to', 'codex', '--interval', '60'); await vi.waitFor(async () => { expect((await b.of(one))?.can, printed()).toEqual(['read', 'say', 'rename', 'goal', 'steer', 'queue', 'stop', 'recall']) }, { timeout: 15_000, interval: 100 }); expect(await b.of(one)).not.toHaveProperty('cannot')
+    const { b, printed } = await runsAt({ ...desk, env }, '--sources', 'codex', '--send-to', 'codex', '--interval', '60'); await vi.waitFor(async () => { expect((await b.of(one))?.can, printed()).toEqual(['read', 'say', 'rename', 'goal', 'steer', 'queue', 'stop', 'recall']) }, { timeout: 15_000, interval: 100 }); expect((await b.of(one)).cannot).toEqual({ model: 'no-entry' })
     expect(await b.say({ id: one, text: 'by the north' })).toEqual({ status: 200, ok: true, id: one, delivered: 'steered', request_id: 'r-1' }); expect(codex.waits()).toEqual([])
     expect(await b.say({ id: one, text: 'and then home', mode: 'queue', request_id: 'r-2' })).toMatchObject({ status: 200, delivered: 'queued', until: 'turn' }); expect(codex.waits()).toEqual(['and then home'])
     expect(await b.call('POST', 'user/session/stop', { id: one, request_id: 's-1' }, stops(b as never))).toEqual({ status: 200, ok: true, id: one, stopped: true, command: 'goes-on', resumed: true, request_id: 's-1' }); await vi.waitFor(() => { expect(codex.waits()).toEqual([]) }, { timeout: 5_000, interval: 50 })
@@ -472,7 +503,7 @@ describe('the program itself', () => {
     const { b, printed } = await runsAt({ ...desk, env: { A2A_CODEX_BIN: codex.program } }, '--sources', 'codex', '--send-to', 'codex', '--interval', '60')
     const stopTok = b.token('session.stop' as never)
     await vi.waitFor(async () => { expect((await b.of(one))?.can, printed()).toEqual(['read', 'say', 'rename', 'goal', 'steer', 'queue', 'stop', 'recall']) }, { timeout: 15_000, interval: 100 })
-    expect(await b.of(one)).not.toHaveProperty('cannot')
+    expect((await b.of(one)).cannot).toEqual({ model: 'no-entry' })
     expect(await b.say({ id: one, text: 'steer on mac', request_id: 'mac-1' })).toEqual({ status: 200, ok: true, id: one, delivered: 'steered', request_id: 'mac-1' })
     expect(await b.say({ id: one, text: 'steer on mac', request_id: 'mac-1' })).toMatchObject({ status: 200, ok: true, id: one, delivered: 'steered', replayed: true })
     expect(await b.say({ id: one, text: 'queue on mac', mode: 'queue', request_id: 'mac-2' })).toMatchObject({ status: 200, delivered: 'queued', until: 'turn' })
@@ -709,7 +740,7 @@ describe('the program itself', () => {
     }
     const { b, cli, printed } = await runsAt(desk, '--say', '--files'), soon = (is: (row: Record<string, any>) => void): Promise<void> => vi.waitFor(async () => { is(await b.of(one)) }, { timeout: 25_000, interval: 100 }), open = readFileSync(file)
     await soon(row => { expect(row?.can, printed()).toContain('queue') }); expect(await b.say({ id: one, mode: 'queue', request_id: 'r-1', text: 'and the lids' })).toMatchObject({ status: 200, delivered: 'queued', until: 'turn' })
-    const from = Date.now(); rmSync(file); await soon(row => { expect(row, printed()).toMatchObject({ state: 'stopped', why: 'exited', mute: 'exited', can: ['read', 'files', 'recall'], cannot: { steer: 'exited', stop: 'exited' } }) })
+    const from = Date.now(); rmSync(file); await soon(row => { expect(row, printed()).toMatchObject({ state: 'stopped', why: 'exited', mute: 'exited', can: ['read', 'files', 'recall'], cannot: { steer: 'exited', stop: 'exited', model: harness === 'claude-code' ? 'exited' : 'no-entry' } }) })
     const { closedAt, ...row } = await b.of(one); expect(closedAt).toBeGreaterThanOrEqual(from); expect(closedAt).toBeLessThanOrEqual(Date.now()); expect(row).toMatchObject({ harness, mtimeMs: Date.parse(at) }); expect(JSON.parse(readFileSync(join(cli, 'closed-windows.json'), 'utf8'))).toEqual({ [one]: closedAt })
     const page = await b.call('GET', `user/session?id=${one}&format=events&limit=10`); expect(page).toMatchObject({ status: 200, queued: [{ text: 'and the lids', request_id: 'r-1' }] }); expect(page.events.map((event: { data: { content: Array<{ text: string }> } }) => event.data.content[0]!.text)).toEqual(['how many boxes?'])
     expect(await b.call('GET', `user/session/files?id=${one}&path=`, undefined, b.token('session.files'))).toMatchObject({ status: 200, kind: 'folder', entries: [{ name: 'lids.md', kind: 'file', bytes: 5 }] })
