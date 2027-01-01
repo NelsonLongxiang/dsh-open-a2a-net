@@ -4,12 +4,15 @@
  * from the owner alone, and each browser they come from has to be let in once at the machine itself. What may go into a window, and
  * when, is the machine's to say (`cli/say.mjs`).
  *
+ * An agent's words go there only to a session that the owner has opened to that agent, and with the delegate that was done with (`letsIn`): the machine
+ * looks at that again itself, and puts a line before them that says whose they are.
+ *
  * Words with pictures may take minutes over a slow line. Then no request is kept waiting that long: each is told after a while how much
  * has gone out (409 `image-sending`), and the next one with the same `request_id` goes on with the same delivery.
  * @module @nelsonlongxiang/dsh-open-a2a-net/machine-say
  */
 import { createHash } from 'node:crypto'
-import type { SessionElsewhere } from './machine-reports.ts'
+import { letsIn, type SessionElsewhere } from './machine-reports.ts'
 import { imageAuditFields, validateImagesField, type ImageGrant, type SessionImages } from './session-images.ts'
 import { readSpeaker } from './superagent/host/owner-delegate-scope.ts'
 import { speakerRefusal, validateOwnerPromptFields, type OwnerPromptInput } from './user-sessions.ts'
@@ -53,6 +56,7 @@ export const NOT_SAID: Readonly<Record<string, readonly [status: number, error: 
   model: [409, 'that model or effort is not available for this harness on that machine'],
   option: [400, 'that option is not among the choices for this ask'],
   gone: [409, 'this ask is no longer open; it may have been answered or ended'],
+  'queue-full': [409, 'fifty of their words wait for that session already; nothing was delivered'],
   'image-gone': [409, 'one or more images are no longer on this host'],
   'image-lost': [502, 'the images could not be delivered to that machine; nothing was typed'],
   failed: [502, 'the operation failed on that machine'],
@@ -64,6 +68,7 @@ export const NOT_SAID: Readonly<Record<string, readonly [status: number, error: 
   older: [409, 'the a2a-net on that machine is of an earlier release and does not support this'],
   'no-images': [409, 'this session does not accept images'],
   'owner-voice-required': [403, "only the owner's own words may do this"],
+  'speaker-not-open': [403, 'the owner has not opened this session to that agent, or has closed it again; nothing was delivered'],
 }
 /** Why a turn cannot be ended from here, where the window itself does not stand in the way. */
 const NO_STOP: Readonly<Record<string, string>> = {
@@ -87,9 +92,14 @@ const NO_MODEL: Readonly<Record<string, string>> = {
   'no-entry': 'that program leaves no way in from outside to choose the model of this session',
   older: 'the a2a-net on that machine is of an earlier release and does not support choosing a model',
 }
+/** Why a session cannot be opened to an agent from here, where its window does not stand in the way. */
+const NO_LETS: Readonly<Record<string, string>> = {
+  'no-entry': 'that session takes no words from here',
+  older: 'the a2a-net on that machine is of an earlier release and does not support opening a session to an agent',
+}
 /** What a machine says stood in the way, in this host's own words: its own never leave it. Undefined for a code nobody here knows. */
 export function refusedThere(code: unknown, why: unknown): { readonly status: number; readonly code: string; readonly error: string; readonly why?: string } | undefined {
-  const words = code === 'window' ? WHY : code === 'no-stop' ? NO_STOP : code === 'no-recall' ? NO_RECALL : code === 'no-model' ? NO_MODEL : undefined
+  const words = code === 'window' ? WHY : code === 'no-stop' ? NO_STOP : code === 'no-recall' ? NO_RECALL : code === 'no-model' ? NO_MODEL : code === 'no-lets' ? NO_LETS : undefined
   if (words !== undefined) return typeof why === 'string' && Object.hasOwn(words, why) ? { status: 409, code: code as string, error: words[why]!, why } : undefined
   if (typeof code !== 'string' || !Object.hasOwn(NOT_SAID, code)) return undefined
   const [status, error] = NOT_SAID[code]!
@@ -162,18 +172,20 @@ async function waitFor(flight: Flight): Promise<Answer> {
   } finally { clearTimeout(timer); flight.waits-- }
 }
 
-/** Check the owner's words for a window, write them down, and have the machine type them. */
+/** Check the owner's words for a window, or an agent's, write them down, and have the machine type them. */
 export async function sayInWindow(d: WindowDeps, input: OwnerPromptInput & { readonly id: string; readonly browser: unknown; readonly requestId: string | undefined; readonly images?: unknown }): Promise<Answer> {
-  const speaker = readSpeaker(input.speaker), notTheirs = speakerRefusal(speaker, input)
+  const speaker = readSpeaker(input.speaker), agent = speaker?.kind === 'agent' ? speaker.id : undefined, notTheirs = agent === undefined ? speakerRefusal(speaker, input) : undefined
   if (notTheirs !== undefined) return refuse(notTheirs.status, notTheirs.code, notTheirs.error)
-  if (speaker?.kind !== 'owner') return refuse(403, 'owner-voice-required', 'only the owner\'s own words go into a window; nothing was typed')
-  if (speaker.via !== undefined) return refuse(403, 'owner-deputy-not-open', 'a deputy cannot speak into a window on another machine yet; nothing was typed')
+  if (speaker?.kind !== 'owner' && agent === undefined) return refuse(403, 'owner-voice-required', 'only the owner\'s own words go into a window, and those of an agent they have opened it to; nothing was typed')
+  if (speaker?.via !== undefined) return refuse(403, 'owner-deputy-not-open', 'a deputy cannot speak into a window on another machine yet; nothing was typed')
+  if (agent !== undefined && input.images !== undefined) return refuse(403, 'owner-voice-required', "only the owner's own words may bring images; nothing was typed")
   const pictures = validateImagesField(input.images)
   if (!pictures.ok) return refuse(400, 'images', pictures.error, { why: pictures.why })
   const words = validateOwnerPromptFields(input, { allowEmptyText: pictures.ids !== undefined }), browser = browserIn(input.browser), { id, requestId } = input
   if (!words.ok) return refuse(words.status, words.code, words.error)
   if (requestId === undefined) return refuse(400, 'request-id', 'words for a window need a request_id: under one number they are typed once')
-  if (browser === undefined) return refuse(400, 'browser', 'browser must be { id, name }: 32 to 64 letters, digits, - or _, and at most 80 characters on one line')
+  if (agent !== undefined && /^\s*[/!]/.test(words.text)) return refuse(422, 'command', NOT_SAID.command![1])
+  if (agent === undefined && browser === undefined) return refuse(400, 'browser', 'browser must be { id, name }: 32 to 64 letters, digits, - or _, and at most 80 characters on one line')
   // What is on its way, or went in, is told whatever became of the session since.
   const key = createHash('sha256').update(JSON.stringify([id, words.text, pictures.ids])).digest('hex'), under = d.flights?.get(requestId)
   if (under !== undefined) {
@@ -187,6 +199,8 @@ export async function sayInWindow(d: WindowDeps, input: OwnerPromptInput & { rea
   const row = d.row(id), silent = (error: string): Answer => refuse(504, 'machine-silent', error, { next: 'send the same again with the same request_id: what was typed already is not typed twice' })
   if (row === undefined) return refuse(404, 'unknown-session', 'no machine tells of this session here')
   if (row.ambiguous) return refuse(409, 'ambiguous-session', 'several machines report that session; nothing was delivered')
+  // Their own right to speak stands with the session, not with the scope of whoever brings them.
+  if (agent !== undefined && !letsIn(row, agent, input.delegate.id)) return refuse(403, 'speaker-not-open', NOT_SAID['speaker-not-open']![1])
   if (row.state === 'lost') return silent('that machine is no longer reporting this session')
   // Words are never typed without the pictures they came with.
   const acceptsImages = row.delivery === 'native' ? row.nativeImages === true : row.images === true
@@ -199,7 +213,7 @@ export async function sayInWindow(d: WindowDeps, input: OwnerPromptInput & { rea
   if (held?.ok === false) return refuse(409, 'image-gone', 'one or more images are no longer on this host', { images: held.missing })
   const line = {
     action: 'prompt-window', target: id, chars: words.chars, bytes: Buffer.byteLength(words.text, 'utf8'), sha256: words.digest, speaker,
-    browser: { name: browser.name, mark: browser.mark.slice(0, 8) }, request_id: requestId,
+    ...(browser === undefined || agent !== undefined ? {} : { browser: { name: browser.name, mark: browser.mark.slice(0, 8) } }), request_id: requestId,
     ...(held === undefined ? {} : imageAuditFields(held.items)),
   }
   if (!d.commit({ ...line, phase: 'accepted', outcome: 'handed-over' })) { held?.release(); return refuse(503, 'audit', '审计记录写不进去，未执行操作。') }
@@ -207,7 +221,7 @@ export async function sayInWindow(d: WindowDeps, input: OwnerPromptInput & { rea
   /** Has the machine deliver them, and writes down what came of it. */
   const hand = async (ms: number): Promise<{ readonly answer: Answer; readonly went?: Went; readonly until?: WaitUntil }> => {
     const by = input.delegate.id ?? ''
-    const said = ((await d.ask(row.reporter, id, { text: words.text, mode: words.mode === 'queue' ? 'queue' : 'steer', request_id: requestId, browser, speaker, ...(by !== '' ? { by } : {}), ...(row.goals === true && held === undefined ? { commands: true } : {}), ...(held === undefined ? {} : { images: held.items }) }, ms).catch(() => undefined)) as { readonly said?: unknown } | undefined)?.said
+    const said = ((await d.ask(row.reporter, id, { text: words.text, mode: words.mode === 'queue' ? 'queue' : 'steer', request_id: requestId, ...(agent === undefined ? { browser } : {}), speaker, ...(by !== '' ? { by } : {}), ...(row.goals === true && held === undefined && agent === undefined ? { commands: true } : {}), ...(held === undefined ? {} : { images: held.items }) }, ms).catch(() => undefined)) as { readonly said?: unknown } | undefined)?.said
     const { delivered, until, replayed, code, why, confirm, images, result } = (said ?? {}) as Readonly<Record<string, unknown>>
     if (delivered === 'command') {
       const { kind, text } = (result ?? {}) as Readonly<Record<string, unknown>>

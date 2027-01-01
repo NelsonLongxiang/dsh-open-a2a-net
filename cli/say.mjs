@@ -3,6 +3,8 @@
  * owner would at its keyboard, so to the session they are its user's own. What guards them stands here, at the machine:
  *
  * - Each browser they come from is let in once, by a press in a box on this machine's screen.
+ * - Of others only an agent's words go in, and only to a session the owner has opened to it from such a browser (`lets.mjs`). A line before them says whose they are, and nothing
+ *   but words and taking them back is open to it.
  * - Right before the typing it is looked at again that the session's own process is in front of its window, and that its input box is
  *   there. Anywhere else words could run as commands.
  * - They go in as text, with one Enter at the end. What begins as a command does is not typed, and what stands half typed in the window
@@ -24,8 +26,8 @@ import { basename, join } from 'node:path'
 import { asLogged, LATE_MS, placesOf, plain, SaidWords } from '../lib/said-words.js'
 import { chatReader } from '../lib/session-chat-log.js'
 import { detectImageType } from '../lib/session-images.js'
-import { formatWindowWithPictures, savePicture, splitImageExtensions } from '../lib/session-pictures.js'
-import { readSpeaker } from '../lib/superagent/host/owner-delegate-scope.js'
+import { AGENT_ENDS, formatWindowWithPictures, FROM_PAGE, savePicture, splitImageExtensions } from '../lib/session-pictures.js'
+import { agentLead, readSpeaker } from '../lib/superagent/host/owner-delegate-scope.js'
 import { waitsOf } from '../lib/session-events-page.js'
 import { heldWindowQueue, LATE_LOOKS_MS, turnMayBeOver } from './held-queue.mjs'
 import { pickerOf, pickIn } from './model.mjs'
@@ -33,6 +35,8 @@ import { antigravityTitle, claudeCodeState, claudeCodeTitle, HARNESSES, turnIsOv
 import { consoleOf } from './windows-console.mjs'
 
 const pause = ms => new Promise(go => { setTimeout(go, ms) })
+/** What can be read of a line: no signs, no gaps, and nothing that does not show. */
+const readable = line => line.normalize('NFKC').replace(/[^\p{L}\p{N}]|\p{DI}/gu, '')
 /** Looks again and again whether something is so, for so long, and at least so many times: one look may take longer than all of them should. */
 export async function until(is, ms, every = 100, least = 1) {
   for (let end = Date.now() + ms, n = 1; ; n++, await pause(every)) { if (await is()) return true; if (n >= least && Date.now() >= end) return false }
@@ -43,6 +47,8 @@ const BOX_S = 300, REFUSED_MS = 10 * 60_000
 const REMEMBERED = 500
 /** So long may choosing a model take, from its first key on: the home waits half a minute for it. */
 const PICK_MS = 18_000
+/** So long is waited for what an agent said to a session that is closed to it, and is on its way there: the home waits half a minute for all of it. */
+const SHUT_MS = 20_000
 
 // ── What goes in ──
 
@@ -469,14 +475,16 @@ export function browserGate(folder, log, opens = false, destinations = [], says 
  * @param home - the home folder of the harnesses.
  * @param folder - where this client keeps what is its own: `browsers.json`, `said.jsonl`, and `pictures/`.
  * @param log - says a line to whoever looks after this program.
- * @param opts - optional `{ letIn, says, acp, fetchImage, retryMs, native, consoles, logOf, terminals }` wiring shared with `reporter.mjs`; `consoles` gives the process `{ pid, start }` of a session whose console on Windows is typed into.
+ * @param opts - optional `{ letIn, lets, says, acp, fetchImage, retryMs, native, consoles, logOf, terminals }` wiring shared with `reporter.mjs`; `lets` keeps which agents may speak to which session; `consoles` gives the process `{ pid, start }` of a session whose console on Windows is typed into.
  */
-export function sayer(home, folder, log, { letIn = browserGate(folder, log), says = true, typing: canType = () => !existsSync(join(folder, 'no-typing')), acp, fetchImage = async () => undefined, retryMs = 300, stillMs = 3_000, native, consoles, logOf: customLogOf, terminals = terminalAsker(log), onChanged, goesOn, now, holdMs, lostKeepMs, typeHeldOverride, inWindowOverride } = {}) {
+export function sayer(home, folder, log, { letIn = browserGate(folder, log), lets, says = true, typing: canType = () => !existsSync(join(folder, 'no-typing')), acp, fetchImage = async () => undefined, retryMs = 300, stillMs = 3_000, native, consoles, logOf: customLogOf, terminals = terminalAsker(log), onChanged, goesOn, now, holdMs, lostKeepMs, typeHeldOverride, inWindowOverride } = {}) {
   const SAID = join(folder, 'said.jsonl')
   const write = row => noteSaid(folder, row)
   /** What came of the sayings so far, or will have come of one that is under way: its note, and the answer to whoever asks again. One that has no outcome was cut off while it was delivered. */
   const outcomes = new Map(), saidAt = new Map(), recalledOutside = new Set()
-  const recallKey = (session, said, by) => `${session}\0${said}\0${typeof by === 'string' ? by : ''}`
+  const recallKey = (session, said, by, agent = '') => `${session}\0${said}\0${typeof by === 'string' ? by : ''}\0${agent}`
+  /** The agent whose words a note or an entry is about; undefined for the owner's. */
+  const agentOf = one => one?.speaker?.kind === 'agent' ? one.speaker.id : undefined
   const remember = (row, answer = row.delivered !== undefined ? { delivered: row.delivered, ...(row.until !== undefined ? { until: row.until } : {}) } : row.code !== undefined ? { code: row.code, why: row.why } : {}, atMs) => {
     outcomes.delete(row.request_id); outcomes.set(row.request_id, { ...row, answer })
     if (Number.isSafeInteger(atMs) && atMs > 0) saidAt.set(row.request_id, atMs)
@@ -496,10 +504,10 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     else if (row.do === 'recall' && row.ok === true && row.recalled === true && typeof row.said === 'string') {
       const prior = outcomes.get(row.said)
       if (prior !== undefined) prior.recalled = true
-      else if (typeof row.session === 'string') recalledOutside.add(recallKey(row.session, row.said, row.by))
+      else if (typeof row.session === 'string') recalledOutside.add(recallKey(row.session, row.said, row.by, row.agent))
     } else if (row.do === 'held-send' || row.do === 'held-wait') {
       // It went out, or was kept back all the same.
-      if (outcomes.has(row.request_id)) outcomes.get(row.request_id).out = row.out
+      if (outcomes.has(row.request_id)) Object.assign(outcomes.get(row.request_id), { out: row.out, window: row.out && row.window })
     } else if (row.do === 'held-sent' && typeof row.request_id === 'string') {
       const prior = outcomes.get(row.request_id)
       if (prior !== undefined) {
@@ -518,8 +526,8 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     const { answer: _, ...note } = one
     if (note.delivered !== undefined) try { write(note) } catch { /* it is known until this program ends */ }
   }
-  /** What is on its way into the log of each session, and the sessions that something is being typed into. */
-  const ways = new Map(), typing = new Set()
+  /** What is on its way into the log of each session, the sessions that something is being typed into, and when each was last seen at rest, having taken up all it will. */
+  const ways = new Map(), typing = new Set(), rested = new Map()
   const wayTo = session => { if (!ways.has(session)) ways.set(session, new SaidWords(session.split(':')[0], () => logOf(session), found)); return ways.get(session) }
   const follow = session => { try { ways.get(session)?.follow() } catch { /* it is read the next time */ } }
 
@@ -603,9 +611,9 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
   const barred = (harness, screen, aside) => typeIn(boxOf, { screen: () => screen, isIts: () => true, type: () => {} }, harness, '', aside) === 'draft'
   /**
    * Why words that come by themselves may not go into a window now, as its session stands and as it shows: nobody thinks of them at that moment. What is half typed there has to stand
-   * unchanged for a while first, and all is looked at once more after that. `soon`: they are for the turn at hand.
+   * unchanged for a while first, and all is looked at once more after that. `soon`: they are for the turn at hand, and the owner's own are not held up then (`watch`).
    */
-  const notYet = async ({ harness, rows, row, window }, aside, soon = false) => {
+  const notYet = async ({ harness, rows, row, window }, aside, soon = false, watch = !soon) => {
     const shows = async () => {
       const its = rows(), screen = await window.screen(), box = boxOf(harness, screen)
       if (its?.pid !== row.pid || its.why === 'exited') return { hold: 'closed' }
@@ -614,16 +622,16 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
       return barred(harness, screen, aside) ? { hold: 'draft' } : { box }
     }
     const { hold, box } = await shows()
-    if (soon || hold !== undefined || box.text === '' || box.ahead) return hold
+    if (!watch || hold !== undefined || box.text === '' || box.ahead) return hold
     await pause(stillMs)
     const later = await shows()
     return later.hold ?? (later.box.text === box.text ? undefined : 'draft')
   }
-  /** Types words into the window of a session, and sees whether it took them. `not`, for words that nobody says at this moment: why they may not go in any more, once their window has been watched for a while. */
-  const typeInto = (session, text, mode, begun, not) => inWindow(session, async ({ why, boxed, harness, program, rows, row, window, works, look, length, written }) => {
+  /** Types words into the window of a session, and sees whether it took them. `not`, for words that the owner does not say at this moment: why they may not go in any more, once their window has been watched for a while. `soon`: as in {@link notYet}. */
+  const typeInto = (session, text, mode, begun, not, soon) => inWindow(session, async ({ why, boxed, harness, program, rows, row, window, works, look, length, written }) => {
     if (why !== undefined) return { code: 'window', why, ...(boxed ? { boxed } : {}) }
-    const aside = program.aside(home), hold = not && (await notYet({ harness, rows, row, window }, aside) ?? not())
-    if (hold !== undefined) return { code: 'window', why: hold }
+    const aside = program.aside(home), hold = not && (await notYet({ harness, rows, row, window }, aside, soon, true) ?? not())
+    if (hold !== undefined) return hold === 'speaker-not-open' ? { code: hold } : { code: 'window', why: hold }
     // What waits there before ours does. At rest nothing waits.
     const before = works && harness === 'antigravity' ? (await look())?.waits ?? [] : undefined
     const size = length(), from = Date.now()
@@ -665,8 +673,9 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     /** What waits in Antigravity's CLI goes into the turn at hand with a key its window names. Anything else in that window, and it goes on waiting. @returns whether it is on its way. */
     const now = async () => SENDS_NAMED.test(await last()) && await window.type(harness, SENDS, '').catch(() => undefined) === 'typed' && await until(async () => isRead() || ON_ITS_WAY.test(await last()), 3_000)
     const has = async () => {
-      const soon = works && mode === 'steer' && harness === 'antigravity' && !isRead() && await now()
-      return !works || (harness === 'antigravity' && isRead()) ? { delivered: 'steered' } : { delivered: 'queued', until: soon ? 'step' : HARNESSES[harness].untilQueued }
+      // That key takes along all that waits there: an agent's words leave what its owner has put there for the end of the turn.
+      const sped = works && mode === 'steer' && harness === 'antigravity' && (not === undefined || before.length === 0) && !isRead() && await now()
+      return !works || (harness === 'antigravity' && isRead()) ? { delivered: 'steered' } : { delivered: 'queued', until: sped ? 'step' : HARNESSES[harness].untilQueued }
     }
     if (await took(3_000)) return await has()
     // A list that had opened over the box may have taken the Enter. Otherwise it may only be slow to begin.
@@ -744,12 +753,16 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     return { images: out }
   }
 
+  /** The line of this program's own behind words in a window. */
+  const lastLine = (speaker, atConsole) => agentOf({ speaker }) !== undefined ? AGENT_ENDS : atConsole ? FROM_PAGE : ''
   /** What a held saying goes in as. */
-  const asSent = ({ session, text, files = [], atConsole }) => session.startsWith('pi-web:') ? text : formatWindowWithPictures(text, files.map(({ path }) => path), atConsole)
+  const asSent = ({ session, text, files = [], atConsole, speaker }) => session.startsWith('pi-web:') ? text : formatWindowWithPictures(text, files.map(({ path }) => path), lastLine(speaker, atConsole))
+  /** What lets it in, as a note says it: the browser it came from, or for an agent's the agent, and the delegate its session was opened with. */
+  const through = ({ browser, speaker, by }) => agentOf({ speaker }) === undefined ? { browser: { name: browser.name, mark: browser.mark.slice(0, 8) } } : { speaker, by }
   /** The number of words as the log of their session will have them. */
   const inLog = (session, all) => numberOf(session, asLogged(all))
-  /** Something goes out under this number now, or (without `out`) was kept back all the same: when, how long the log was then, and the number of its words there. */
-  const goesOut = (id, out) => { if (outcomes.has(id)) outcomes.get(id).out = out; return out }
+  /** Something goes out under this number now, or (without `out`) was kept back all the same: when, how long the log was then, and the number of its words there; and into which window. */
+  const goesOut = (id, out, window) => { if (outcomes.has(id)) Object.assign(outcomes.get(id), { out, window }); return out }
   /**
    * Whether a saying that was sent and not seen to arrive stands in its session's log by now: its very words, as a person's. The same words may have gone out for others, too, no longer before this
    * one than a row takes to come: each of those has a row of its own, the one that was seen or the first that is left since it went out. This one is there when one is left since it went out itself.
@@ -789,7 +802,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
               began = true
               write({
                 do: 'held-send', request_id: entry.said, session: entry.session, native: true, log_from: size, out: markTyping(size),
-                browser: { name: entry.browser.name, mark: entry.browser.mark.slice(0, 8) },
+                ...through(entry),
                 characters: [...entry.text].length, typed: true,
               })
               mine = way.expect(entry.said, entry.text, size, { still: atRest(row), peer: false })
@@ -822,7 +835,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     return await inWindow(entry.session, async ({ why, harness, program, rows, row, window, works, look, length, written }) => {
       if (why !== undefined) return { hold: why, untouched: true }
       // It may have been taken back, or may go in no more, since it was its turn.
-      const aside = program.aside(home), hold = await notYet({ harness, rows, row, window }, aside, entry.soon) ?? (!stillActive() ? 'busy' : stillAllowed() ? undefined : types(entry.session) ? 'access' : 'off')
+      const aside = program.aside(home), hold = await notYet({ harness, rows, row, window }, aside, entry.soon, !entry.soon || agentOf(entry) !== undefined) ?? (!stillActive() ? 'busy' : stillAllowed() ? undefined : types(entry.session) ? 'access' : 'off')
       if (hold !== undefined) return { hold, untouched: true }
       const way = wayTo(entry.session), size = length(), from = Date.now()
       const mine = way.expect(entry.said, all, size, { still: atRest(row), alone: true })
@@ -830,8 +843,8 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
       let broke = false
       try {
         write({
-          do: 'held-send', request_id: entry.said, session: entry.session, window: window.name, out: markTyping(size),
-          browser: { name: entry.browser.name, mark: entry.browser.mark.slice(0, 8) },
+          do: 'held-send', request_id: entry.said, session: entry.session, window: window.name, out: markTyping(size, window.name),
+          ...through(entry),
           characters: [...entry.text].length, typed: true,
         })
         const typed = await window.type(harness, program.typed(all) + (all.endsWith('\\') ? ' ' : ''), aside).catch(error => {
@@ -862,8 +875,6 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
         follow(entry.session)
         way.typed(mine, ok)
         if (ok) {
-          const prev = outcomes.get(entry.said)
-          if (prev !== undefined) prev.window = window.name
           const delivered = works && entry.soon ? 'queued' : 'steered'
           write({ do: 'held-sent', request_id: entry.said, session: entry.session, window: window.name, delivered })
           return { delivered }
@@ -877,8 +888,8 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     })
   }
   const heldQueue = heldWindowQueue(folder, log, {
-    letIn, types, canDeliver: canDeliverHeld, came, goesOn, note: write, changed: () => onChanged?.(), dropFiles: drop, now, holdMs, lostKeepMs,
-    typeHeld: (entry, { markTyping, ...how }) => (typeHeldOverride ?? typeHeldIntoWindow)(entry, { ...how, markTyping: size => goesOut(entry.said, markTyping(size, inLog(entry.session, asSent(entry)))) }),
+    letIn, opened: ({ session, speaker, by, opened }) => lets?.one(session, speaker.id, by, opened), types, canDeliver: canDeliverHeld, came, goesOn, note: write, changed: () => onChanged?.(), dropFiles: drop, now, holdMs, lostKeepMs,
+    typeHeld: (entry, { markTyping, ...how }) => (typeHeldOverride ?? typeHeldIntoWindow)(entry, { ...how, markTyping: (size, window) => goesOut(entry.said, markTyping(size, inLog(entry.session, asSent(entry))), window) }),
   })
   /** The sessions at whose window a box stood when it was last looked for the words that wait behind one. */
   const boxes = new Set()
@@ -926,16 +937,30 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
 
   /**
    * Deliver one saying of the owner's, with its pictures, to a held session, a native client, or a window. While the session works `mode` says whether it is to go into the
-   * turn at hand (`steer`) or wait for its end (`queue`): it goes the way there is, and what comes back says which that was.
+   * turn at hand (`steer`) or wait for its end (`queue`): it goes the way there is, and what comes back says which that was. One of an agent goes the same ways where the owner
+   * has opened the session to it: words alone, led by the line that says whose they are, and without any line that says they are the owner's.
    */
   const say = async ({ session, text: said, request_id: id, browser, speaker, by, images = [], mode, byItself }) => {
-    const text = plain(String(said)), words = numberOf(session, [text, ...images.map(({ image }) => image)].join('\0')), earlier = outcomes.get(id)
+    const who = readSpeaker(speaker), isAgent = who?.kind === 'agent', its = isAgent ? lets?.one(session, who.id, by) : undefined, opened = () => lets?.one(session, who.id, by, its.at)
+    let text = plain(String(said))
+    if (isAgent) {
+      if (its === undefined) return { code: 'speaker-not-open' }
+      if (images.length > 0) return { code: 'owner-voice-required' }
+      // The lines that this program puts there itself it takes from no agent, whatever stands around them.
+      const own = plain(String(said).split(/\r\n?|[\n\v\f\u0085\u2028\u2029]/).filter(line => ![FROM_PAGE, AGENT_ENDS].map(readable).includes(readable(line))).join('\n'))
+      if (/^[/!]/.test(own)) return { code: 'command' }
+      text = own === '' ? '' : `${agentLead(its.name)}\n\n${own}`
+    }
+    const words = numberOf(session, [text, ...images.map(({ image }) => image)].join('\0')), earlier = outcomes.get(id)
     if (earlier !== undefined) return earlier.words === words ? { ...await earlier.answer, replayed: true } : { code: 'request-id-conflict' }
     if (text === '' && images.length === 0) return { code: 'text' }
     const held = () => acp?.()?.list().some(row => row.id === session) === true
     const nativeRoute = () => native?.(session)
-    /** Whether they go into a console of Windows: that takes its user's own alone, said by nobody for them, and from a browser that was let in for just that. */
-    const atConsole = () => !held() && consoles?.(session) !== undefined, who = readSpeaker(speaker), theirs = who?.kind === 'owner' && who.via === undefined
+    /**
+     * Whether they go into a console of Windows: that takes only what is said there and then (`direct`), by its user from a browser that was let in for just that, or by an agent its
+     * user opened the session to from such a one; nothing that is said in its user's place, and nothing that comes by itself.
+     */
+    const atConsole = () => !held() && consoles?.(session) !== undefined, theirs = who?.kind === 'owner' && who.via === undefined, direct = theirs || isAgent
     const gateNeed = () => held()
       ? { open: true }
       : atConsole()
@@ -944,7 +969,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
           ? { dest: session.startsWith('codex:') ? 'codex' : session.startsWith('pi-web:') ? 'pi-web' : session.startsWith('claude-code:') ? 'claude-code' : 'window' }
           : { dest: 'window' }
     /** Why they cannot go to the session as it stands now. */
-    const nativeOwnerOk = theirs || (mode === undefined && who?.kind === 'owner' && who.via?.id === 'a2a-net-goal')
+    const nativeOwnerOk = direct || (mode === undefined && who?.kind === 'owner' && who.via?.id === 'a2a-net-goal')
     const not = () => held()
       ? undefined
       : nativeRoute() !== undefined
@@ -959,17 +984,21 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
                 : byItself?.() === false
                   ? { code: 'window', why: 'busy' }
                   : undefined)
-        : !types(session) || (atConsole() && !theirs)
+        : !types(session) || (atConsole() && !direct)
           ? { code: 'window', why: 'off' }
           : /^[/!]/.test(text)
             ? { code: 'command' }
             : undefined
+    /** Whether the session is open to the agent still, and the browser that was done from may speak here. */
+    const stands = () => { const now = opened(); return now !== undefined && letIn.knows(now.browser, gateNeed()) }
+    const gate = () => !isAgent ? letIn(browser, gateNeed()) : stands() ? undefined : { code: 'speaker-not-open' }
     // From a browser that has not been let in no picture is brought here either.
-    const closed = not() ?? letIn(browser, gateNeed())
+    const closed = not() ?? gate()
     if (closed !== undefined) return closed
     const delegateBy = typeof by === 'string' && by !== '' ? by : undefined
+    const from = isAgent ? { kind: 'agent', id: its.id, name: its.name } : who ?? undefined
     const line = {
-      request_id: id, session, browser: { name: browser.name, mark: browser.mark.slice(0, 8) }, characters: [...text].length, words, speaker: readSpeaker(speaker) ?? undefined,
+      request_id: id, session, ...(isAgent ? { opened: its.at } : { browser: { name: browser.name, mark: browser.mark.slice(0, 8) } }), characters: [...text].length, words, speaker: from,
       ...(delegateBy !== undefined ? { by: delegateBy } : {}),
       ...(images.length === 0 ? {} : { images: images.map(({ bytes, sha256 }) => ({ bytes, sha256 })) }),
     }
@@ -989,11 +1018,14 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
       const { files = [], ...lost } = await bring(session, id, images)
       await before
       // The session may have gone into a window in the meantime, or come out of one.
-      const no = lost.code === undefined ? not() ?? letIn(browser, gateNeed()) : lost
+      const no = lost.code === undefined ? not() ?? gate() : lost
       if (no !== undefined) return over(line, false, no, files)
       if (held()) {
         begin(line)
-        const told = acp().say(session, text, { request_id: id, ...(delegateBy !== undefined ? { by: delegateBy } : {}), images: files }).then(out => out === 'waits' ? { delivered: 'queued', until: 'turn' } : { delivered: 'steered' }, error => {
+        const there = acp(), told = there.say(session, text, { request_id: id, ...(delegateBy !== undefined ? { by: delegateBy } : {}), ...(isAgent ? { agent: { id: its.id, name: its.name, opened: its.at } } : {}), images: files }).then(out => out !== 'waits'
+          ? { delivered: 'steered' }
+          // Closed to it since: then they come out of that line again, unless the session has them by now.
+          : isAgent && opened() === undefined && there.recall(session, id, delegateBy, its.id).why !== 'read' ? { code: 'speaker-not-open' } : { delivered: 'queued', until: 'turn' }).catch(error => {
           log(`no words for ${session}: ${error instanceof Error ? error.message : String(error)}`)
           return { code: error?.name === 'AcpRefusal' && typeof error.code === 'string' ? error.code : 'failed' }
         })
@@ -1006,7 +1038,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
       /** The words wait here until the session comes to rest, or (`soon`) until the box in its window is gone. */
       const keep = soon => {
         const queued = heldQueue.hold({
-          session, said: id, text, words, files, browser, speaker: who, by: delegateBy, atConsole: atConsole(), soon,
+          session, said: id, text, words, files, browser: isAgent ? undefined : browser, speaker: from, by: delegateBy, opened: its?.at, atConsole: atConsole(), soon,
         })
         if (queued.code !== undefined) return over(line, false, queued, files)
         const note = { ...line, held: true, typed: false, ...queued }
@@ -1015,7 +1047,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
         onChanged?.()
         return queued
       }
-      if (mode === 'queue' && theirs && (session.startsWith('pi-web:') ? sendNative !== undefined : sendNative === undefined && (session.startsWith('claude-code:') || session.startsWith('antigravity:')))) return keep(false)
+      if (mode === 'queue' && direct && (session.startsWith('pi-web:') ? sendNative !== undefined : sendNative === undefined && (session.startsWith('claude-code:') || session.startsWith('antigravity:')))) return keep(false)
       if (sendNative !== undefined) {
         const loaded = readInlineImages(files)
         if (loaded.lost) return over(line, false, { code: 'image-lost' }, files)
@@ -1033,19 +1065,19 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
         return over({ ...line, native: true, ...(logFrom !== undefined ? { log_from: logFrom } : {}), ...(queueId !== undefined ? { queue_id: queueId } : {}) }, typed, told, files)
       }
       // A goal's first words come without a `mode`: they are said now or not at all.
-      const waits = theirs && mode !== undefined
-      // Behind those that wait for a box. Where that has gone and a draft that cannot be put aside keeps them out, it is told at once, as without them.
-      if (waits && heldQueue.awaitBox().has(session)) {
+      const waits = direct && mode !== undefined
+      // Behind those that wait for a box, the owner's behind the owner's alone. Where that has gone and a draft that cannot be put aside keeps them out, it is told at once, as without them.
+      if (waits && heldQueue.awaitBox(isAgent).has(session)) {
         const draft = await alone(() => inWindow(session, async ({ why, harness, program, window }) => why === undefined && barred(harness, await window.screen(), program.aside(home))))
         return draft ? over(line, false, { code: 'window', why: 'draft' }, files) : keep(true)
       }
-      const all = formatWindowWithPictures(text, files.map(({ path }) => path), atConsole())
+      const all = formatWindowWithPictures(text, files.map(({ path }) => path), lastLine(from, atConsole()))
       let window, mine, way
       const { untouched, boxed, ...told } = await alone(() => {
         way = wayTo(session)
         typing.add(session)
         return typeInto(session, all, mode, (name, size, { alone, ...how }) => { window = name; mine = way.expect(alone ? id : undefined, all, size, how); begin({ ...line, window, out: outNow(all, size) }) },
-          byItself && (() => !types(session) ? 'off' : !letIn.knows(browser, gateNeed()) ? 'access' : byItself() ? undefined : 'busy'))
+          isAgent ? (() => !types(session) ? 'off' : gate()?.code) : byItself && (() => !types(session) ? 'off' : !letIn.knows(browser, gateNeed()) ? 'access' : byItself() ? undefined : 'busy'), isAgent)
           .catch(error => { if (mine !== undefined) way.typed(mine, false); throw error }).finally(() => { typing.delete(session) })
       })
       // Any key would have answered the box, so none was pressed.
@@ -1074,28 +1106,28 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     const [id, one] = [...outcomes].find(([, one]) => one.session === session && one.place === place) ?? []
     return one && { speaker: one.speaker ?? OWNER, request_id: id, ...(lined(id) ? { lined: true } : {}) }
   }
-  /** Whether these words went into a console of Windows. */
-  const lined = id => outcomes.get(id)?.window?.startsWith('console ')
+  /** Whether these words went into a window with a line of this program's own behind them: an agent's, and into a console of Windows the owner's as well. */
+  const lined = id => { const one = outcomes.get(id); return one?.window !== undefined && lastLine(one.speaker, one.window.startsWith('console ')) !== '' }
+  /** Which agent said these words, for a page; nothing for the owner's. */
+  const sentBy = one => agentOf(one) === undefined ? {} : { from: { kind: 'agent', name: one.speaker.name } }
   /** What waits there, as its log says it, with the number of each that came from the home's page. */
-  const numbered = (session, waits) => { follow(session); return waits.map(one => { const id = ways.get(session)?.numberAt(one.place); return { ...one, request_id: id, lined: lined(id) } }) }
+  const numbered = (session, waits) => { follow(session); return waits.map(one => { const id = ways.get(session)?.numberAt(one.place); return { ...one, request_id: id, lined: lined(id), ...sentBy(outcomes.get(id)) } }) }
   /** With each report what was said is looked for, also while nobody has the page open. A session at rest has taken up all it will. */
   const settle = rows => {
-    for (const session of [...ways.keys()]) {
-      follow(session)
-      const row = rows.find(row => row.id === session)
-      if (row !== undefined && atRest(row) && !typing.has(session)) ways.delete(session)
-    }
+    for (const session of ways.keys()) follow(session)
+    for (const row of rows) if (atRest(row) && !typing.has(row.id)) { ways.delete(row.id); rested.set(row.id, now?.() ?? Date.now()) }
   }
   /** Where what was sent under a number stands in its session's log; undefined as long as it does not. */
   const placeOf = (session, id) => { follow(session); return outcomes.get(id)?.place }
-  /** Map ordered external queue item ids (e.g. Codex `queuedSubmission.id`) strictly by item id to owner `{ said, at }`, never by text. */
+  /** Whether a note is about words of the owner's own, or with `agent` of that one's. */
+  const isFrom = (one, agent) => { const who = readSpeaker(one.speaker); return agent === undefined ? who?.kind === 'owner' && who.via === undefined : agentOf(one) === agent }
+  /** Map ordered external queue item ids (e.g. Codex `queuedSubmission.id`) strictly by item id to `{ said, at }` of the owner's words, and of an agent's with `from`, never by text. */
   const queuedIds = (session, queueIds) => {
     const byQueueId = new Map()
     for (const [id, one] of outcomes) {
       if (one.session !== session || one.recalled === true || typeof one.queue_id !== 'string') continue
-      const who = readSpeaker(one.speaker)
-      if (who?.kind !== 'owner' || who.via !== undefined) continue
-      byQueueId.set(one.queue_id, { said: id, at: saidAt.get(id) ?? Date.now() })
+      if (!isFrom(one, agentOf(one))) continue
+      byQueueId.set(one.queue_id, { said: id, at: saidAt.get(id) ?? Date.now(), ...sentBy(one) })
     }
     const out = []
     for (const qid of queueIds) {
@@ -1104,24 +1136,22 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     }
     return out
   }
-  /** Look up a queued owner saying by `said` for recall, verifying session, owner-only speaker, and matching delegate `by`. */
-  const lookupQueued = (session, said, by) => {
+  /** Look up a queued saying by `said` for recall, verifying session, speaker (the owner alone, or that `agent`), and matching delegate `by`. */
+  const lookupQueued = (session, said, by, agent) => {
     const one = outcomes.get(said)
-    if (one === undefined || one.session !== session) return undefined
-    const who = readSpeaker(one.speaker)
-    if (who?.kind !== 'owner' || who.via !== undefined) return undefined
+    if (one === undefined || one.session !== session || !isFrom(one, agent)) return undefined
     if ((one.by ?? '') !== (by ?? '')) return undefined
     return { queueId: typeof one.queue_id === 'string' ? one.queue_id : undefined, place: one.place, logFrom: one.log_from, window: one.window, native: one.native === true, recalled: one.recalled === true }
   }
-  const markRecalled = (said, session, by) => {
+  const markRecalled = (said, session, by, agent) => {
     const one = outcomes.get(said)
     if (one !== undefined) one.recalled = true
-    else if (typeof session === 'string') recalledOutside.add(recallKey(session, said, by))
+    else if (typeof session === 'string') recalledOutside.add(recallKey(session, said, by, agent))
   }
-  const wasRecalled = (session, said, by) => {
+  const wasRecalled = (session, said, by, agent) => {
     const one = outcomes.get(said)
-    if (one !== undefined) return one.session === session && (one.by ?? '') === (by ?? '') && one.recalled === true
-    return recalledOutside.has(recallKey(session, said, by))
+    if (one !== undefined) return one.session === session && (one.by ?? '') === (by ?? '') && agentOf(one) === agent && one.recalled === true
+    return recalledOutside.has(recallKey(session, said, by, agent))
   }
   const codexRead = chatReader('codex')
   const wasReadAfter = (session, logFrom) => {
@@ -1133,13 +1163,69 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
   const heldQueued = session => heldQueue.list(session)
   const heldStuck = session => heldQueue.stuck(session)
   const hasHeld = session => heldQueue.hasActive(session)
-  const flushHeld = rows => heldQueue.look(rows)
-  const recallHeld = async (session, said, by) => {
-    const out = await heldQueue.recall(session, said, by)
-    if (out?.recalled === true) markRecalled(said, session, by)
+  /** What is seen not to stand in Codex' own line any more: it has been read, or was taken out there. */
+  const leftLine = new Set()
+  /**
+   * Takes what agents said to sessions that are closed to them by now out of Codex' own line, and out of that of the sessions that were opened from the page.
+   * @param which - of which session and agent, when not of all.
+   * @param tells - is told of each that stands there, or of which nobody can tell, and once more with `true` when it came back.
+   */
+  const outOfLine = async (which = () => true, tells = () => undefined) => {
+    const cameOut = (said, session, agent) => { write({ do: 'recall', session, said, agent, ok: true, recalled: true }); markRecalled(said, session, undefined, agent) }
+    for (const { session, said, agent } of acp?.()?.takeClosed() ?? []) { cameOut(said, session, agent); if (which(session, agent)) tells(said, true) }
+    const its = new Map()
+    for (const [said, one] of outcomes) {
+      const agent = agentOf(one)
+      if (agent === undefined || typeof one.queue_id !== 'string' || one.recalled === true || one.place !== undefined || leftLine.has(said) || !which(one.session, agent) || lets?.one(one.session, agent, one.by, one.opened) !== undefined) continue
+      its.set(one.session, [...its.get(one.session) ?? [], [said, one.queue_id, agent]])
+    }
+    await Promise.all([...its].map(async ([session, all]) => {
+      const route = native?.(session), there = await route?.listQueue?.().catch(() => undefined)
+      for (const [said, queued, agent] of all) {
+        if (there !== undefined && !there.includes(queued)) { leftLine.add(said); continue }
+        tells(said, false)
+        const out = await route?.recall?.(queued).catch(() => undefined)
+        if (out?.recalled === true) cameOut(said, session, agent)
+        if (outcomes.get(said)?.recalled === true) tells(said, true)
+      }
+    }))
+  }
+  /** With each report: what waits goes in, and what an agent said comes back where its session was closed to it, by whichever way, or could not be taken out then. */
+  const flushHeld = rows => [...heldQueue.look(rows), outOfLine().catch(error => { log(`what an agent said could not be taken out of a line: ${error instanceof Error ? error.message : String(error)}`) })]
+  const recallHeld = async (session, said, by, agent) => {
+    const out = await heldQueue.recall(session, said, by, agent)
+    if (out?.recalled === true) markRecalled(said, session, by, agent)
     return out
   }
-  return Object.assign(say, { whose, numbered, settle, handed, stop, rename, answer, pick, placeOf, queuedIds, lookupQueued, markRecalled, wasRecalled, wasReadAfter, heldQueued, heldStuck, hasHeld, flushHeld, recallHeld, boxGone })
+  /**
+   * Closes a session to an agent, and takes back what it said there and the session does not have yet. One that the owner opened again after `before` stays as it is.
+   * @returns the numbers of what came `back`, and of what was on its way in already, is not seen to have been read, or nobody can tell of: `going`.
+   */
+  const shut = async (session, agent, before) => {
+    const back = new Set(), going = new Set()
+    if (lets === undefined || lets.close(session, agent, before)) return { back: [], going: [] }
+    const isIts = (at, whose) => at === session && whose === agent, mine = () => [...outcomes].filter(([, one]) => isIts(one.session, agentOf(one)))
+    /** Also what has gone out since the session was last at rest, and stands in no log yet. */
+    const told = () => {
+      follow(session)
+      for (const [said, { recalled, place, out }] of mine()) if (recalled !== true && place === undefined && out?.at > (rested.get(session) ?? 0)) going.add(said)
+      return { back: [...back], going: [...going].filter(said => !back.has(said)) }
+    }
+    const isBack = said => { back.add(said); markRecalled(said, session, undefined, agent) }
+    const takeBack = () => Promise.all([...heldQueue.takeOut(session, agent).map(async ([said, done]) => { going.add(said); if (await done) isBack(said) }), outOfLine(isIts, (said, isOut) => { if (isOut) isBack(said); else going.add(said) })])
+    const all = async () => {
+      const under = mine().filter(([, { answer }]) => answer instanceof Promise)
+      for (const [said] of under) going.add(said)
+      await takeBack()
+      if (under.length === 0) return
+      // One that came too late was refused before a key was pressed, and there is no note of it any more; what went into a line on its way comes out of that now.
+      await Promise.all(under.map(async ([said, { answer }]) => { await answer.catch(() => undefined); if (!outcomes.has(said)) going.delete(said) }))
+      await takeBack()
+    }
+    await Promise.race([all().catch(error => { log(`what ${session} has of an agent's words could not all be taken back: ${error instanceof Error ? error.message : String(error)}`) }), pause(SHUT_MS)])
+    return told()
+  }
+  return Object.assign(say, { whose, numbered, settle, handed, stop, rename, answer, pick, placeOf, queuedIds, lookupQueued, markRecalled, wasRecalled, wasReadAfter, heldQueued, heldStuck, hasHeld, flushHeld, recallHeld, shut, boxGone })
 }
 
 /** The box on this machine's screen that lets a browser in: true, false, or undefined when nobody pressed anything. Enter presses none of its buttons: somebody may be typing when it comes up. */

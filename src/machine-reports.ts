@@ -16,6 +16,7 @@ import { readMachineStatsReport, readSessionMemory, type MachineStatsEntry, type
 import { questionsFrom } from './owner-asks.ts'
 import { SESSIONS_MAX } from './report-limits.ts'
 import type { BrokenOff } from './session-events-page.ts'
+import { agentIn } from './superagent/host/owner-delegate-scope.ts'
 import type { SessionGoal, SessionGoalWhy } from './user-sessions.ts'
 
 /** A machine that has said nothing for so long is cut off. A session that says nothing is only idle. */
@@ -23,6 +24,10 @@ export const MACHINE_LOST_MS = 15 * 60_000
 /** A machine that has said nothing for so long is forgotten. */
 export const MACHINE_FORGOTTEN_MS = 7 * 24 * 60 * 60_000
 export const REPORTS_MAX = 32
+/** So long a session stays open to an agent when its machine does not see it (`cli/lets.mjs`), and so many may be. */
+export const LET_UNSEEN_MS = 30 * 24 * 60 * 60_000, LETS_MAX = 200
+/** So long a session may have been opened to an agent without this host having heard of it. */
+const UNHEARD_MS = 5 * 60_000
 export { REPORT_BODY_MAX_BYTES } from './report-limits.ts'
 /** How much a row says of a session's last words. */
 export const SAID_MAX = 2000
@@ -45,6 +50,17 @@ export interface OwnerMatter {
 
 /** What a session in a window of that machine asks its user, when an answer can be handed over there. */
 const asked = (value: unknown): { readonly questions?: readonly AskedQuestion[] } => { const questions = questionsFrom(value as Parameters<typeof questionsFrom>[0]); return questions === undefined ? {} : { questions } }
+
+/** An agent that the owner lets speak to a session of another machine, and since when. Its words come with the delegate of the owner's that this was done with (`by`). */
+export interface LetIn { readonly id: string; readonly name: string; readonly at: number; readonly by: string }
+type Let = LetIn & { readonly session: string }
+/** One of them, checked. */
+export function letIn(value: unknown): LetIn | undefined {
+  const { id, name, at, by } = object(value), who = agentIn({ id, name })
+  return who !== null && time(at) && text(by, 128) ? { ...who, at, by } : undefined
+}
+/** Whether the owner lets this agent speak to a session of another machine, with words that come with this delegate. */
+export const letsIn = ({ opened }: Pick<SessionElsewhere, 'opened'>, agent: string | undefined, by: string | null | undefined): boolean => opened?.some(one => one.id === agent && one.by === by) === true
 
 const TURN = ['steer', 'queue', 'stop', 'recall', 'model'] as const
 /** With the turn a session is in: `steer` puts words into it, `queue` keeps them for its end, `stop` ends it, `recall` takes back waiting owner words; and `model`, what it runs on, can be chosen. `true`, or the word for why it cannot be done. */
@@ -109,28 +125,33 @@ export interface SessionElsewhere extends ReportedSession {
   readonly images?: true
   /** True when the reporting machine's client supports the session rename protocol. */
   readonly renames?: true
+  /** Whether its machine lets agents speak to a session when the owner opens it to them, and to which this one is open. */
+  readonly lets?: true
+  readonly opened?: readonly LetIn[]
   /** More than one report carries this session id: nobody knows on which machine it is. Its pages, prompts and files are refused. */
   readonly ambiguous?: true
 }
 /**
- * What the owner can do from here with the turn of a session another machine tells of, and with its model.
+ * What the owner can do from here with the turn of a session another machine tells of, and with its model; and whether they can open it to an agent of theirs (`lets`).
  * @param says - whether that machine waits here for words, and `does` for something to be done.
  */
-export function turnWays(row: SessionElsewhere, says: boolean, does: boolean): TurnWays {
+export function turnWays(row: SessionElsewhere, says: boolean, does: boolean): TurnWays & { readonly lets: true | string } {
   const held = isHeldSession(row)
   const not = row.ambiguous ? 'ambiguous' : row.state === 'lost' ? 'lost' : row.mute ?? (row.say === true ? undefined : row.why === 'dialog' ? 'dialog' : 'off')
   // Only Claude Code has a list to choose from, and in its own window alone.
   const model = held || row.harness !== 'claude-code' || row.delivery === 'native' ? 'no-entry' : not ?? row.ways?.model ?? 'older'
+  // Whom it is open to stands beside the session: a question in its window is not in the way of that.
+  const lets = not !== undefined && not !== 'dialog' ? not : row.lets !== true ? 'older' : does ? true : 'lost'
   if (not !== undefined) {
     // Recalling a held/expired message never types into a window, so neither `off` (no-typing / no `--say`) nor `exited` (it is closed) disables recall when advertised.
     const canRecall = (not === 'off' || not === 'exited') && row.ways?.recall === true ? (does ? true : 'lost') : not
-    return { steer: not, stop: not, recall: canRecall, model }
+    return { steer: not, stop: not, recall: canRecall, model, lets }
   }
   // A session opened from here takes words when its turn is over, and could be stopped before its machine said so in this field.
   // An older reporter that omits `recall` cannot recall (`older`).
   const base: TurnWays = row.ways ?? (held ? { steer: 'no-entry', queue: true, stop: true, recall: 'older' } : { steer: 'older', stop: 'older', recall: 'older' })
   const ways: TurnWays = { ...base, recall: base.recall ?? 'older', model }
-  return Object.fromEntries(TURN.flatMap(way => ways[way] === undefined ? [] : [[way, ways[way] === true && !(way === 'steer' || way === 'queue' ? says : does) ? 'lost' : ways[way]]]))
+  return { ...Object.fromEntries(TURN.flatMap(way => ways[way] === undefined ? [] : [[way, ways[way] === true && !(way === 'steer' || way === 'queue' ? says : does) ? 'lost' : ways[way]]])), lets }
 }
 /** One reachable machine that runs `user report --open` and can open new or closed ACP sessions in its allowed folders. */
 export interface MachineOpener {
@@ -159,6 +180,8 @@ export interface MachineReport {
   readonly renames?: true
   /** Optional machine resource sample (CPU, RAM, DSH hosts), refreshed every 15 minutes. */
   readonly stats?: MachineStatsReport
+  /** Every session that is open to an agent there, told of or not; not there when its program is older and opens none. */
+  readonly lets?: readonly Let[]
 }
 
 const GOAL_WHY: ReadonlySet<unknown> = new Set<SessionGoalWhy>(['paused', 'disarmed', 'blocked', 'round-limit', 'complete'])
@@ -235,7 +258,7 @@ function readSession(value: unknown): ReportedSession | string {
  * @returns the report and the first few that were left out, or the name of the field without which there is no report.
  */
 export function readMachineReport(body: unknown): { readonly report: MachineReport; readonly left: ReadonlyArray<{ readonly at: number; readonly field: string }> } | string {
-  const { machine, home, sessions, opens: rawOpens, folders: rawFolders, closed: rawClosed, images: rawImages, renames: rawRenames, stats: rawStats } = object(body), { id } = object(machine), name = line(object(machine).name)
+  const { machine, home, sessions, opens: rawOpens, folders: rawFolders, closed: rawClosed, images: rawImages, renames: rawRenames, stats: rawStats, lets: rawLets } = object(body), { id } = object(machine), name = line(object(machine).name)
   if (typeof id !== 'string' || !KEY.test(id)) return 'machine.id'
   if (!text(name, 100)) return 'machine.name'
   if (typeof home !== 'string' || !KEY.test(home)) return 'home'
@@ -255,6 +278,10 @@ export function readMachineReport(body: unknown): { readonly report: MachineRepo
     : undefined
   const closed = readClosedSessions(rawClosed)?.filter(({ id }) => !indexedChat(id.split(':', 1)[0]!))
   const stats = readMachineStatsReport(rawStats)
+  const lets = !Array.isArray(rawLets) ? undefined : rawLets.slice(0, LETS_MAX).flatMap(one => {
+    const { session } = object(one), its = letIn(one)
+    return typeof session === 'string' && REPORTED_ID_SHAPE.test(session) && its !== undefined ? [{ session, ...its }] : []
+  })
   return {
     report: {
       machine: { id, name }, home, sessions: rows,
@@ -264,6 +291,7 @@ export function readMachineReport(body: unknown): { readonly report: MachineRepo
       ...(rawImages === true ? { images: true as const } : {}),
       ...(rawRenames === true ? { renames: true as const } : {}),
       ...(stats !== undefined ? { stats } : {}),
+      ...(lets !== undefined ? { lets } : {}),
     },
     left,
   }
@@ -275,18 +303,33 @@ interface Told extends MachineReport {
   readonly seenAt: number
   /** The owner's delegate it came with; '' for the owner's own login. */
   readonly by: string
+  /** What the owner has closed to an agent there, until the list of that machine does not have it any more. */
+  readonly shut?: readonly Shut[]
 }
+/** `at`: since when the last was open that this is about. Without it, one that this host has not heard of yet. */
+interface Shut { readonly session: string; readonly agent: string; readonly noted: number; readonly at?: number }
+const isAbout = (shut: Shut, one: Let): boolean => one.session === shut.session && one.id === shut.agent && (shut.at === undefined || one.at <= shut.at)
+const readShut = (value: unknown): readonly Shut[] => (Array.isArray(value) ? value : []).flatMap(one => {
+  const { session, agent, noted, at } = object(one)
+  return text(session, 200) && text(agent, 64) && time(noted) && (at === undefined || time(at)) ? [{ session, agent, noted, ...(at === undefined ? {} : { at }) }] : []
+})
+
+/** To whom a session is open, for its row: nothing when it is to nobody. */
+const openTo = (open: readonly Let[], id: string): { readonly opened?: readonly LetIn[] } => { const its = open.filter(one => one.session === id).map(({ session: _, ...one }) => one); return its.length === 0 ? {} : { opened: its } }
 
 /** What was told last from each home. A report has all its sessions at once, so the last one stands for it whole. */
 export class MachineReports {
   private readonly last = new Map<string, Told>()
 
-  /** @param path - `<dsh-home>/a2a/machine-reports.json`; empty = memory only. */
-  constructor(private readonly path: string, private readonly now: () => number = () => Date.now()) {
+  /**
+   * @param path - `<dsh-home>/a2a/machine-reports.json`; empty = memory only.
+   * @param ended - whether a delegate is known to be the owner's no more: what was opened to an agent with such a one is closed.
+   */
+  constructor(private readonly path: string, private readonly now: () => number = () => Date.now(), private readonly ended: (delegate: string) => boolean = () => false) {
     try {
       for (const row of JSON.parse(readFileSync(path, 'utf8')) as unknown[]) {
-        const read = readMachineReport(row), { seenAt, by } = object(row)
-        if (typeof read !== 'string' && time(seenAt)) this.last.set(reporterOf(read.report.machine.id, read.report.home), { ...read.report, seenAt, by: String(by) })
+        const read = readMachineReport(row), { seenAt, by, shut } = object(row)
+        if (typeof read !== 'string' && time(seenAt)) this.last.set(reporterOf(read.report.machine.id, read.report.home), { ...read.report, seenAt, by: String(by), shut: readShut(shut) })
       }
     } catch { /* none yet, or not readable: the next minute's reports write it anew */ }
   }
@@ -303,26 +346,62 @@ export class MachineReports {
    */
   take(report: MachineReport, by: string): boolean {
     const now = this.now(), reporter = reporterOf(report.machine.id, report.home)
-    for (const [key, row] of this.last) if (now - row.seenAt > MACHINE_FORGOTTEN_MS) this.last.delete(key)
+    // One that comes back later still has to hear what was closed meanwhile.
+    for (const [key, row] of this.last) if (now - row.seenAt > (row.shut?.length ? LET_UNSEEN_MS : MACHINE_FORGOTTEN_MS)) this.last.delete(key)
     const prev = this.last.get(reporter)
     if (prev === undefined && this.last.size >= REPORTS_MAX) return false
     const stats = report.stats ?? prev?.stats
-    this.last.set(reporter, { ...report, ...(stats !== undefined ? { stats } : {}), seenAt: now, by })
+    const shut = report.lets === undefined ? prev?.shut : prev?.shut?.flatMap(note => {
+      const one = report.lets!.find(each => isAbout(note, each))
+      return one !== undefined ? [{ ...note, at: one.at }] : note.at === undefined && now - note.noted < UNHEARD_MS ? [note] : []
+    })
+    this.last.set(reporter, { ...report, ...(stats !== undefined ? { stats } : {}), seenAt: now, by, ...(shut !== undefined && shut.length > 0 ? { shut } : {}) })
+    this.save()
+    return true
+  }
+
+  private save(): void {
     if (this.path !== '') {
       mkdirSync(dirname(this.path), { recursive: true })
       writeFileSync(`${this.path}.tmp`, JSON.stringify([...this.last.values()]), { mode: 0o600 })
       chmodSync(`${this.path}.tmp`, 0o600)
       renameSync(`${this.path}.tmp`, this.path)
     }
-    return true
+  }
+
+  /** What of that machine's list still stands here: not what the owner has closed, and not what was opened with a delegate that is theirs no more. */
+  private open({ lets = [], shut = [] }: Told): readonly Let[] {
+    const ended = new Set([...new Set(lets.map(({ by }) => by))].filter(by => this.ended(by)))
+    return lets.filter(one => !shut.some(note => isAbout(note, one)) && !ended.has(one.by))
+  }
+
+  /** What a machine has open by its last report, and is to close. */
+  closes(reporter: string): ReadonlyArray<{ readonly session: string; readonly agent: string; readonly at: number }> {
+    const told = this.last.get(reporter), open = told === undefined ? [] : this.open(told)
+    return (told?.lets ?? []).filter(one => !open.includes(one)).map(({ session, id, at }) => ({ session, agent: id, at }))
+  }
+
+  /** The machines on which a session may be open to an agent: those that tell of it, or have it on their list; `older`: its program opens none. */
+  where(session: string, agent: string): ReadonlyArray<{ readonly reporter: string; readonly machine: Machine; readonly older: boolean }> {
+    return [...this.last].flatMap(([reporter, { machine, sessions, lets }]) => sessions.some(({ id }) => id === session) || lets?.some(one => one.session === session && one.id === agent) ? [{ reporter, machine, older: lets === undefined }] : [])
+  }
+
+  /** The owner closes a session to an agent (`on: false`): nothing here has it open any more, and a machine that cannot be reached now hears of it with its next report. Or they open it, whatever they closed before. */
+  lets(session: string, agent: string, on: boolean): void {
+    for (const { reporter } of this.where(session, agent)) {
+      const told = this.last.get(reporter)!, others = (told.shut ?? []).filter(one => one.session !== session || one.agent !== agent || (on && one.at !== undefined)), at = told.lets?.find(one => one.session === session && one.id === agent)?.at
+      this.last.set(reporter, { ...told, shut: on ? others : [...others, { session, agent, noted: this.now(), ...(at === undefined ? {} : { at }) }] })
+    }
+    this.save()
   }
 
   /** Every reported session with its machine and who told of it; those nobody has told of for too long are `lost`. */
   sessions(): readonly SessionElsewhere[] {
     const now = this.now()
-    const all: SessionElsewhere[] = [...this.last].filter(([, row]) => now - row.seenAt <= MACHINE_FORGOTTEN_MS).flatMap(([reporter, { machine, seenAt, sessions, images, renames }]) => sessions.map(({ why, until, dialogSince, stuck, since, activeAt, failed, asks, queued, ...session }) => ({
+    const all: SessionElsewhere[] = [...this.last].filter(([, row]) => now - row.seenAt <= MACHINE_FORGOTTEN_MS).flatMap(([reporter, told]) => { const { machine, seenAt, sessions, images, renames, lets } = told, open = this.open(told); return sessions.map(({ why, until, dialogSince, stuck, since, activeAt, failed, asks, queued, ...session }) => ({
       ...session, ...(now - seenAt > MACHINE_LOST_MS ? { state: 'lost' } : { ...(why === undefined ? {} : { why }), ...(until === undefined ? {} : { until }), ...(dialogSince === undefined ? {} : { dialogSince }), ...(stuck === undefined ? {} : { stuck }), ...(since === undefined ? {} : { since }), ...(activeAt === undefined ? {} : { activeAt }), ...(failed === undefined ? {} : { failed }), ...(asks === undefined ? {} : { asks }), ...(queued === undefined ? {} : { queued }) }), machine: { ...machine, seenAt }, reporter, ...(images === true ? { images: true as const } : {}), ...(renames === true ? { renames: true as const } : {}),
-    })))
+      ...(lets === undefined ? {} : { lets: true as const }), ...openTo(open, session.id),
+    })) })
     // A session's log may lie on another machine too, from which its owner has moved: where its window is closed it gives way to one that is open, or to the one in which something happened last of those that can still be read.
     const first = new Map<string, SessionElsewhere>(), rank = (row: SessionElsewhere): number => row.mute === 'exited' ? (row.mtimeMs ?? 0) - (row.state === 'lost' ? Number.MAX_SAFE_INTEGER : 0) : Infinity
     for (const row of all) { const one = first.get(row.id); if (one === undefined || rank(row) > rank(one)) first.set(row.id, row) }

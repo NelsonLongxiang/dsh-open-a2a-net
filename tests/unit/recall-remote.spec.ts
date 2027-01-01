@@ -61,15 +61,15 @@ describe('row can/cannot.recall across harnesses and older reporters', () => {
     const byId = new Map(listed.sessions.map(s => [s.id, s]))
 
     expect(byId.get(`codex:${uuid1}`)!.can).toContain('recall')
-    expect(byId.get(`codex:${uuid1}`)!.cannot).toEqual({ model: 'no-entry' })
+    expect(byId.get(`codex:${uuid1}`)!.cannot).toEqual({ model: 'no-entry', lets: 'older' })
     expect(byId.get(`codex:${uuid2}`)!.can).toContain('recall')
-    expect(byId.get(`codex:${uuid2}`)!.cannot).toEqual({ steer: 'no-server', stop: 'no-server', model: 'no-entry' })
+    expect(byId.get(`codex:${uuid2}`)!.cannot).toEqual({ steer: 'no-server', stop: 'no-server', model: 'no-entry', lets: 'older' })
     expect(byId.get(`pi-web:${uuid3}`)!.can).not.toContain('recall')
-    expect(byId.get(`pi-web:${uuid3}`)!.cannot).toEqual({ recall: 'no-entry', model: 'no-entry' })
-    expect(byId.get('claude-code:win-1')!.cannot).toEqual({ recall: 'no-entry', model: 'older' })
+    expect(byId.get(`pi-web:${uuid3}`)!.cannot).toEqual({ recall: 'no-entry', model: 'no-entry', lets: 'older' })
+    expect(byId.get('claude-code:win-1')!.cannot).toEqual({ recall: 'no-entry', model: 'older', lets: 'older' })
     expect(byId.get('antigravity:held-1')!.can).toContain('recall')
-    expect(byId.get('antigravity:held-1')!.cannot).toEqual({ steer: 'no-entry', model: 'no-entry' })
-    expect(byId.get('claude-code:old-1')!.cannot).toEqual({ recall: 'older', model: 'older' })
+    expect(byId.get('antigravity:held-1')!.cannot).toEqual({ steer: 'no-entry', model: 'no-entry', lets: 'older' })
+    expect(byId.get('claude-code:old-1')!.cannot).toEqual({ recall: 'older', model: 'older', lets: 'older' })
 
     // When does channel is disconnected, recall degrades to lost
     const lost = turnWays(reports.sessions().find(s => s.id === `codex:${uuid1}`)!, true, false)
@@ -158,6 +158,13 @@ rl.on('line', line => {
 })
 
 describe('Codex recall + sayer restart persistence + heldRecall host gate', () => {
+  it('lists all that stands in the line of a thread, page after page, and nothing at all where not all of it can be told', async () => {
+    const all = Array.from({ length: 120 }, (_, n) => `q-${String(n)}`), asked: unknown[] = [], page = (from: number, more: object = {}): object => ({ result: { data: all.slice(from, from + 50).map(id => ({ id })), nextCursor: from + 50 < all.length ? `c-${String(from + 50)}` : null, ...more } })
+    const lists = (answers: (asks: number) => object | undefined): Promise<string[] | undefined> => { asked.length = 0; return listCodexQueue('/home', '/fake/codex', 'thread-1', { ask: async (_file: string, _home: string, method: string, params: object) => { asked.push([method, params]); return answers(asked.length) } }) }
+    expect(await lists(n => page((n - 1) * 50))).toEqual(all); expect(asked).toEqual([{}, { cursor: 'c-50' }, { cursor: 'c-100' }].map(more => ['thread/queue/list', { threadId: 'thread-1', ...more, limit: 50 }])); expect(await lists(() => page(100))).toEqual(all.slice(100))
+    for (const second of [undefined, { error: { code: -1 } }, { result: {} }]) expect(await lists(n => n === 1 ? page(0) : second)).toBeUndefined(); expect(await lists(() => undefined)).toBeUndefined(); expect(await lists(() => page(0))).toBeUndefined(); expect(asked).toHaveLength(20)
+  })
+
   it('matches Codex queue items strictly by queue_id (never text), persists across sayer restart, and handles read/unconfirmed', async () => {
     const home = tmp('cx-home-'), folder = tmp('cx-cli-')
     const codexId = '11111111-1111-4111-8111-111111111111'

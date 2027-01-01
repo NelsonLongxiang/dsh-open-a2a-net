@@ -1,8 +1,8 @@
 /**
  * Forward owner `stop`, `answer`, and `open` calls to held remote ACP sessions via `MachineAsks.does`, and the owner's `stop` and answers to what is asked
- * for a session in a window or another program of another machine, and the model they choose for one.
+ * for a session in a window or another program of another machine, the model they choose for one, and which of their agents may speak to it.
  * Speaking to a held session goes through `sayInWindow` / `sayer` like any other remote session.
- * `open` and `answer` go through the same browser gate (`browserIn` + Mac `browsers.json`); `stop` is exempt.
+ * `open` and `answer` go through the same browser gate (`browserIn` + Mac `browsers.json`); `stop` is exempt, and so is closing a session to an agent.
  * Machine refusals carry only `code` (and `confirm`) on the wire and map to host-owned wording via `NOT_SAID`.
  * @module @nelsonlongxiang/dsh-open-a2a-net/held-session-control
  */
@@ -10,9 +10,10 @@ import { posix, win32 } from 'node:path'
 import { dshOpenInfo, openDshSession, type DshOpenDeps } from './dsh-open.ts'
 import type { HarnessDid, HarnessDoes } from './harness-sessions.ts'
 import type { MachineAsks } from './machine-asks.ts'
-import { isHeldSession, REPORTED_ID_SHAPE, turnWays, type AskedQuestion, type MachineReports, type SessionElsewhere } from './machine-reports.ts'
+import { isHeldSession, letsIn, REPORTED_ID_SHAPE, turnWays, type AskedQuestion, type MachineReports, type SessionElsewhere } from './machine-reports.ts'
 import { browserIn, NOT_SAID, refusedThere, type BrowserMark } from './machine-say.ts'
 import { SESSION_ID_SHAPE } from './session-log-page.ts'
+import { agentIn, readSpeaker, type OnBehalfOf } from './superagent/host/owner-delegate-scope.ts'
 import type { DeferredOwnerProof } from './superagent/host/owner-proof.ts'
 import { thrown } from './unattended.ts'
 import { checkAnswers } from './user-session-answer.ts'
@@ -30,6 +31,7 @@ export interface HeldDeps {
   readonly renameIdem: PromptIdempotency
   readonly recallIdem: PromptIdempotency
   readonly modelIdem: PromptIdempotency
+  readonly letsIdem: PromptIdempotency
   readonly dshOpen?: DshOpenDeps
   readonly warn?: (message: string) => void
   readonly auditRefusal: (proof: DeferredOwnerProof, action: string, target: unknown, requestId: string, code: string) => void
@@ -55,14 +57,14 @@ function findHeld(d: HeldDeps, id: string): Found {
   return { ok: true, row }
 }
 
-/** A session whose turn can be ended from here (`stop`), whose queued owner words can be taken back (`recall`), or whose model can be chosen (`model`). */
-function findOpenTo(d: HeldDeps, id: string, way: 'stop' | 'recall' | 'model'): Found {
+/** A session whose turn can be ended from here (`stop`), whose queued words can be taken back (`recall`), whose model can be chosen (`model`), or which can be opened to an agent (`lets`). */
+function findOpenTo(d: HeldDeps, id: string, way: 'stop' | 'recall' | 'model' | 'lets'): Found {
   const no = (status: number, code: string, error: string, why?: string): Found => ({ ok: false, outcome: { status, response: { ok: false, code, error, ...(why === undefined ? {} : { why }) } } })
   const row = d.reports?.sessions().find(r => r.id === id)
   if (row === undefined) return no(404, 'unknown-session', 'no machine tells of this session here')
   const can = turnWays(row, true, d.asks.hears(row.reporter, 'does'))[way]
   if (can === true) return { ok: true, row }
-  if (can === 'ambiguous') return no(409, 'ambiguous-session', `several machines report that session; ${{ stop: 'nothing was stopped', recall: 'nothing was recalled', model: 'its model was not changed' }[way]}`)
+  if (can === 'ambiguous') return no(409, 'ambiguous-session', `several machines report that session; ${{ stop: 'nothing was stopped', recall: 'nothing was recalled', model: 'its model was not changed', lets: 'it was opened to nobody' }[way]}`)
   if (can === 'lost') return { ok: false, outcome: silent(row.machine.name) }
   const { code, error, why } = refusedThere(`no-${way}`, can) ?? refusedThere('window', can) ?? refusedThere(`no-${way}`, 'no-entry')!
   return no(409, code, error, why)
@@ -185,27 +187,70 @@ export async function heldRename(d: HeldDeps, proof: DeferredOwnerProof, f: Reco
   }, () => d.auditRefusal(proof, 'rename', id, reqId.auditRequestId, 'request-id-conflict'))
 }
 
-/** Recall one queued owner message on another machine (`codex`, held ACP, etc.). Never logs text or content hash. */
+/** Recall one queued message of the owner's, or of an agent the session is open to, on another machine (`codex`, held ACP, etc.). Never logs text or content hash. */
 export async function heldRecall(d: HeldDeps, proof: DeferredOwnerProof, f: Record<string, unknown>, reqId: ReqIds): Promise<HeldOutcome> {
   const { id, said } = f, delegate = proof.delegate ?? { id: null, name: 'browser-owner' }
   const deny = (status: number, code: string, error: string): HeldOutcome => { d.auditRefusal(proof, 'recall', id, reqId.auditRequestId, code); return { status, response: { ok: false, code, error } } }
-  const owned = ownerOnlySpeaker(f.speaker, { delegate, scope: proof.scope, callerTaint: '' })
+  const named = readSpeaker(f.speaker), agent = named?.kind === 'agent' ? named.id : undefined
+  const owned = agent === undefined ? ownerOnlySpeaker(f.speaker, { delegate, scope: proof.scope, callerTaint: '' }) : { ok: true as const, speaker: named! }
   if (!owned.ok) return deny(owned.status, owned.code, owned.error)
   const { speaker } = owned
   if (typeof id !== 'string' || !REPORTED_ID_SHAPE.test(id)) return deny(400, 'id', 'id must be the id of a session on another machine (<harness>:<id>)')
   if (typeof said !== 'string' || !OWNER_REQUEST_ID.test(said)) return deny(400, 'said', 'said must be the request_id of the queued message (1 to 64 of letters, digits, . _ : -)')
   if (reqId.clientRequestId === undefined) return deny(400, 'request-id', 'recalling on another machine needs a request_id: under one number it is done once')
-  const browser = browserIn(f.browser)
-  if (browser === undefined) return deny(400, 'browser', NOT_SAID.browser![1])
+  const browser = agent === undefined ? browserIn(f.browser) : undefined, row = agent === undefined ? undefined : d.reports?.sessions().find(r => r.id === id)
+  if (agent === undefined && browser === undefined) return deny(400, 'browser', NOT_SAID.browser![1])
+  if (row !== undefined && !row.ambiguous && !letsIn(row, agent, delegate.id)) return deny(403, 'speaker-not-open', NOT_SAID['speaker-not-open']![1])
   const requestId = reqId.clientRequestId
   const target = findOpenTo(d, id, 'recall')
   if (!target.ok) { d.auditRefusal(proof, 'recall', id, reqId.auditRequestId, String(target.outcome.response.code)); return target.outcome }
-  const audit = { action: 'recall', target: id, said, speaker, browser: browserAudit(browser), request_id: reqId.auditRequestId, phase: 'accepted', outcome: 'recall-requested' }
+  const audit = { action: 'recall', target: id, said, speaker, ...(browser === undefined ? {} : { browser: browserAudit(browser) }), request_id: reqId.auditRequestId, phase: 'accepted', outcome: 'recall-requested' }
   if (!proof.commit(audit)) return { status: 503, response: {}, auditRefused: true }
   const by = proof.delegate?.id ?? undefined
   return await forward(d, target.row, { do: 'recall', session: id, said, speaker, ...(by !== undefined ? { by } : {}) }, requestId, browser, audit, proof, ({ recalled, replayed, why }) => ({
     ok: true, id, recalled: recalled === true, ...(recalled === true && replayed === true ? { replayed: true } : {}), ...(recalled !== true && why !== undefined ? { why } : {}), request_id: requestId,
   }))
+}
+
+/**
+ * Opens a session of another machine to an agent of the owner's, or closes it again. Only the owner opens one, from a browser that may speak there, and with a delegate of theirs:
+ * what the agent says comes with the same one. Whoever may bring their words may close it. That is written down here first: a machine that cannot be reached now does it with its next report.
+ */
+export async function heldLets(d: HeldDeps, proof: DeferredOwnerProof, f: Record<string, unknown>, reqId: ReqIds): Promise<HeldOutcome> {
+  const { id, on } = f, delegate = proof.delegate ?? { id: null, name: 'browser-owner' }, asked = (f.agent ?? {}) as Partial<Record<keyof OnBehalfOf, unknown>>
+  const deny = (status: number, code: string, error: string): HeldOutcome => { d.auditRefusal(proof, 'lets', id, reqId.auditRequestId, code); return { status, response: { ok: false, code, error } } }
+  const owned = on === false ? undefined : ownerOnlySpeaker(f.speaker, { delegate, scope: proof.scope, callerTaint: '' })
+  if (owned?.ok === false) return deny(owned.status, owned.code, owned.error)
+  if (owned === undefined && proof.delegate && proof.scope?.includes('session.owner-voice') !== true) return deny(403, 'owner-voice-required', "whoever asks may not bring the owner's own words")
+  if (typeof on !== 'boolean') return deny(400, 'on', 'on must be true, to open the session to this agent, or false, to close it')
+  if (typeof id !== 'string' || !REPORTED_ID_SHAPE.test(id)) return deny(400, 'id', 'id must be the id of a session on another machine (<harness>:<id>)')
+  const agent = agentIn(on ? asked : { id: asked.id, name: '-' })
+  if (agent === null) return deny(400, 'agent', 'agent must be { id, name }, up to 64 and 32 characters')
+  const requestId = reqId.clientRequestId
+  if (requestId === undefined) return deny(400, 'request-id', 'this needs a request_id: under one number a session is opened once')
+  const line = { action: 'lets', target: id, on, request_id: reqId.auditRequestId, phase: 'accepted', outcome: 'lets-requested' }
+  const toOk = ({ opened = [], back = [], going = [] }: Extract<HarnessDid, { readonly ok: true }>): Record<string, unknown> => ({ ok: true, id, opened, recalled: back, going, request_id: requestId })
+  if (owned === undefined) {
+    const where = d.reports?.where(id, agent.id) ?? [], audit = { ...line, agent: { id: agent.id } }
+    if (where.length === 0) return deny(404, 'unknown-session', 'no machine tells of this session here')
+    if (!proof.commit(audit)) return { status: 503, response: {}, auditRefused: true }
+    d.reports?.lets(id, agent.id, false)
+    // Each machine says what it has, also where another does not answer. One whose program opens none has nothing of it.
+    const all = await Promise.all(where.filter(one => !one.older).map(one => forward(d, one, { do: 'lets', session: id, agent: { id: agent.id }, on: false }, requestId, undefined, audit, proof, toOk)))
+    const not = all.find(({ status }) => status !== 200), of = (key: 'opened' | 'recalled' | 'going'): unknown[] => all.flatMap(({ response }) => (response[key] ?? []) as unknown[])
+    return { status: not?.status ?? 200, response: { ...(not?.response ?? toOk({ ok: true })), opened: of('opened'), recalled: of('recalled'), going: of('going') } }
+  }
+  const { speaker } = owned, browser = browserIn(f.browser), by = proof.delegate?.id
+  if (by === undefined) return deny(403, 'owner-delegate-required', 'a session is opened to an agent with a delegate whose scope names session.owner-voice: the words of the agent come with the same one')
+  if (browser === undefined) return deny(400, 'browser', NOT_SAID.browser![1])
+  return await once(d, d.letsIdem, requestId, JSON.stringify([id, agent, by, proof.onBehalfOf?.id, proof.onBehalfOf?.name, speaker]), async () => {
+    const target = findOpenTo(d, id, 'lets')
+    if (!target.ok) { d.auditRefusal(proof, 'lets', id, reqId.auditRequestId, String(target.outcome.response.code)); return target.outcome }
+    const audit = { ...line, agent, speaker, browser: browserAudit(browser) }
+    if (!proof.commit(audit)) return { status: 503, response: {}, auditRefused: true }
+    d.reports?.lets(id, agent.id, true)
+    return await forward(d, target.row, { do: 'lets', session: id, agent, on: true, by, speaker }, requestId, browser, audit, proof, toOk)
+  }, () => d.auditRefusal(proof, 'lets', id, reqId.auditRequestId, 'request-id-conflict'))
 }
 
 /** What a session in a window of another machine can run on, and what it runs on now. */

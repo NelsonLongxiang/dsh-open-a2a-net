@@ -123,6 +123,8 @@ describe('what the owner can do from here with the turn of a session elsewhere',
   const told = (more: object): Parameters<typeof turnWays>[0] => ({ ...session(more), machine: { id: ID, name: 'x', seenAt: T0 }, reporter: 'r', ...more }) as never, all = { steer: true, queue: true, stop: true, recall: true, model: true }, held = { folder: '/w', asksFirst: true }
   it('is told way by way, with the reason where there is none', () => {
     const both = (why: string): object => ({ steer: why, stop: why, recall: why, model: why }), some = { steer: 'no-server', queue: true, stop: 'no-server', recall: 'no-entry', model: 'dialog' }
+    /** Whether it can be opened to an agent is told beside them, in the table below. */
+    const turn = (...row: Parameters<typeof turnWays>): object => { const { lets: _, ...ways } = turnWays(...row); return ways }
     for (const [more, says, does, ways] of [
       [{ say: true, ways: all }, true, true, all], [{ say: true, ways: some }, true, true, some], [{ say: true, ways: { steer: true, stop: 'no-entry' } }, true, true, { steer: true, stop: 'no-entry', recall: 'older', model: 'older' }],
       // Its machine does not wait here for the one, or for the other.
@@ -135,17 +137,28 @@ describe('what the owner can do from here with the turn of a session elsewhere',
       [{ ways: all }, true, true, { ...both('off'), recall: true }], [{ ways: { steer: true, stop: true } }, true, true, both('off')], [{ ways: all, state: 'stopped', why: 'dialog' }, true, true, both('dialog')],
       // Only Claude Code has a list of models to choose from, in a window of its own: whatever else stands in the way of the others, they have none.
       ...[{ harness: 'codex', delivery: 'native' }, { harness: 'antigravity' }, { delivery: 'native' }, held].flatMap(other => [[{ say: true, ways: all, ...other }, true, true, { ...all, model: 'no-entry' }], [{ ways: all, mute: 'exited', ...other }, true, true, { ...both('exited'), recall: true, model: 'no-entry' }]] as const),
-    ] as ReadonlyArray<readonly [object, boolean, boolean, object]>) expect(turnWays(told(more), says, does), `${JSON.stringify(more)} ${String(says)} ${String(does)}`).toEqual(ways)
+    ] as ReadonlyArray<readonly [object, boolean, boolean, object]>) expect(turn(told(more), says, does), `${JSON.stringify(more)} ${String(says)} ${String(does)}`).toEqual(ways)
+  })
+
+  it('can open it to an agent wherever words of theirs go in, also while a question stands in its window; not by an older program there', () => {
+    for (const [more, does, lets] of [
+      [{ say: true, lets: true }, true, true], [{ say: true, lets: true }, false, 'lost'], [{ say: true }, true, 'older'], [{ say: true }, false, 'older'],
+      [{ say: true, lets: true, harness: 'codex', delivery: 'native' }, true, true], [{ say: true, lets: true, harness: 'pi-web', delivery: 'native' }, true, true], [{ say: true, lets: true, harness: 'antigravity' }, true, true], [{ say: true, lets: true, ...held }, true, true],
+      // Whoever is asked something there can be told of by nobody now, and is still the owner's to open.
+      [{ lets: true, state: 'stopped', why: 'dialog' }, true, true], [{ lets: true, mute: 'dialog' }, true, true],
+      [{ lets: true }, true, 'off'], [{ lets: true, mute: 'window' }, true, 'window'], [{ lets: true, mute: 'exited' }, true, 'exited'], [{ lets: true, mute: 'access' }, true, 'access'],
+      [{ say: true, lets: true, state: 'lost' }, true, 'lost'], [{ say: true, lets: true, ambiguous: true }, true, 'ambiguous'],
+    ] as ReadonlyArray<readonly [object, boolean, true | string]>) expect(turnWays(told(more), true, does).lets, `${JSON.stringify(more)} ${String(does)}`).toBe(lets)
   })
 
   it('stands on the list: the open ways among what can be done, the reasons beside them', () => {
-    const rows = [told({ id: 'claude-code:a', say: true, ways: all }), told({ id: 'claude-code:b', say: true, ways: { steer: 'no-server', queue: true, stop: 'no-server', recall: 'no-entry' } }), told({ id: 'claude-code:c', mute: 'window' })]
+    const rows = [told({ id: 'claude-code:a', say: true, ways: all, lets: true }), told({ id: 'claude-code:b', say: true, ways: { steer: 'no-server', queue: true, stop: 'no-server', recall: 'no-entry' } }), told({ id: 'claude-code:c', mute: 'window' })]
     const list = (does: boolean, says = true): unknown[] => listUserSessions({
       live: () => false, joined: () => true, archived: () => false, agent: () => undefined, role: () => null, taint: () => {}, idem: new PromptIdempotency(), ids: () => [], name: id => id, team: () => null, reported: () => rows, says: () => says, does: () => does,
-    }).sessions.map(row => { expect(row).not.toHaveProperty('ways'); return [row.id.at(-1), row.can, row.cannot] })
-    expect(list(true)).toEqual([['a', ['say', 'steer', 'queue', 'stop', 'recall', 'model'], undefined], ['b', ['say', 'queue'], { steer: 'no-server', stop: 'no-server', recall: 'no-entry', model: 'older' }], ['c', [], { steer: 'window', stop: 'window', recall: 'window', model: 'window' }]])
+    }).sessions.map(row => { expect(row).not.toHaveProperty('ways'); expect(row).not.toHaveProperty('lets'); return [row.id.at(-1), row.can, row.cannot] })
+    expect(list(true)).toEqual([['a', ['say', 'steer', 'queue', 'stop', 'recall', 'model', 'lets'], undefined], ['b', ['say', 'queue'], { steer: 'no-server', stop: 'no-server', recall: 'no-entry', model: 'older', lets: 'older' }], ['c', [], { steer: 'window', stop: 'window', recall: 'window', model: 'window', lets: 'window' }]])
     // Nobody there waits for words, or for something to do: what waits until a turn is over has no reason of its own.
-    expect(list(false)[0]).toEqual(['a', ['say', 'steer', 'queue'], { stop: 'lost', recall: 'lost', model: 'lost' }]); expect(list(true, false)[0]).toEqual(['a', ['stop', 'recall', 'model'], { steer: 'lost' }])
+    expect(list(false)[0]).toEqual(['a', ['say', 'steer', 'queue'], { stop: 'lost', recall: 'lost', model: 'lost', lets: 'lost' }]); expect(list(true, false)[0]).toEqual(['a', ['stop', 'recall', 'model', 'lets'], { steer: 'lost' }])
   })
 })
 
@@ -201,4 +214,62 @@ it('of a list that is cut none of the host\'s own sessions goes for those told o
   const shut = told('shut', { state: 'stopped', why: 'exited', mute: 'exited', mtimeMs: T0 + 9_000 }), all = listUserSessions(deps(3, [shut, ...quiet, ...needs.slice(1)])).sessions.map(row => row.id)
   expect(all).toHaveLength(USER_SESSIONS_MAX + 3); expect(all).not.toContain('claude-code:shut'); expect(all).not.toContain('claude-code:q0'); expect(all).toContain('claude-code:q1'); expect(listUserSessions(deps(3, [shut, ...needs])).sessions[0]).toMatchObject({ id: 'claude-code:shut' })
   const own = listUserSessions(deps(USER_SESSIONS_MAX + 1, needs)); expect(own.truncated).toBe(true); expect(own.sessions).toHaveLength(USER_SESSIONS_MAX + 2); expect(own.sessions.map(row => row.id)).not.toContain('session-00000000')
+})
+
+describe('a session of another machine that its owner has opened to an agent', () => {
+  const A = 'claude-code:a', B = 'claude-code:b', HELPER = { id: 'mcp:helper', name: '小帮手' }, own = reporterOf(ID, HOME), DAY = 24 * 60 * 60_000
+  const open = (id = A, more: object = {}): object => ({ session: id, ...HELPER, at: T0, by: 'd-1', ...more })
+  const told = (lets?: unknown, more: object = {}): MachineReport => { const read = readMachineReport(body([session(), session({ id: B, name: 'b' })], { ...(lets === undefined ? {} : { lets }), ...more })); if (typeof read === 'string') throw new Error(read); return read.report }
+  const opened = (reports: MachineReports): unknown[] => reports.sessions().map(row => row.opened?.map(one => one.id))
+
+  it('says so on its row, with the delegate it was opened with; what is not as it should be is left out, and a program without such a list opens none', () => {
+    const reports = new MachineReports('', () => T0); reports.take(told([open(), open(A, { id: 'mcp:other', name: 'Other', by: 'd-2' }), open('claude-code:gone'), null, 7, open('../a'), open(B, { at: 'x' }), open(B, { by: '' }), open(B, { id: '' }), open(B, { name: 'x'.repeat(33) })]), 'rep')
+    expect(reports.sessions().map(({ lets, opened: its }) => [lets, its])).toEqual([[true, [{ ...HELPER, at: T0, by: 'd-1' }, { id: 'mcp:other', name: 'Other', at: T0, by: 'd-2' }]], [true, undefined]])
+    expect(told(Array.from({ length: 201 }, (_, n) => open(`claude-code:${String(n)}`))).lets).toHaveLength(200); expect(told([open('../a')]).lets).toEqual([]); expect(told('x')).not.toHaveProperty('lets')
+    reports.take(told(), 'rep'); for (const row of reports.sessions()) { expect(row).not.toHaveProperty('lets'); expect(row).not.toHaveProperty('opened') }
+  })
+
+  it('is closed here at once when its owner closes it, and its machine is told so until it has closed it; opened again later it is open', () => {
+    let now = T0; const reports = new MachineReports('', () => now); reports.take(told([open(), open(B)]), 'rep'); expect(reports.closes(own)).toEqual([])
+    reports.lets(A, HELPER.id, false); expect(opened(reports)).toEqual([undefined, [HELPER.id]]); expect(reports.closes(own)).toEqual([{ session: A, agent: HELPER.id, at: T0 }])
+    // A report that was on its way, or a machine that could not be reached: it still has it, and is told once more.
+    now += MACHINE_LOST_MS * 3; reports.take(told([open(), open(B)]), 'rep'); expect(opened(reports)).toEqual([undefined, [HELPER.id]]); expect(reports.closes(own)).toHaveLength(1)
+    // Opened anew while that stands, it is the later one that counts, whatever that machine's clock says of today; as long as it has not got there, the one before stays closed.
+    reports.lets(A, HELPER.id, true); reports.take(told([open(), open(B)]), 'rep'); expect(opened(reports)).toEqual([undefined, [HELPER.id]]); expect(reports.closes(own)).toHaveLength(1); reports.take(told([open(A, { at: T0 + 1 }), open(B)]), 'rep'); expect(opened(reports)).toEqual([[HELPER.id], [HELPER.id]]); expect(reports.closes(own)).toEqual([])
+    reports.take(told([open()]), 'rep'); expect(opened(reports)).toEqual([[HELPER.id], undefined])
+    // Another agent's stays as it is.
+    reports.take(told([open(), open(A, { id: 'mcp:other', name: 'Other' })]), 'rep'); reports.lets(A, HELPER.id, false); expect(opened(reports)).toEqual([['mcp:other'], undefined])
+  })
+
+  it('is closed also when it was opened a moment ago and no report has told of it; what is opened long after that is another matter', () => {
+    let now = T0; const reports = new MachineReports('', () => now); reports.take(told([]), 'rep'); reports.lets(A, HELPER.id, false); expect(reports.closes(own)).toEqual([])
+    now += 60_000; reports.take(told([]), 'rep'); reports.take(told([open()]), 'rep'); expect(opened(reports)).toEqual([undefined, undefined]); expect(reports.closes(own)).toEqual([{ session: A, agent: HELPER.id, at: T0 }])
+    // From now on it is known which one was meant.
+    reports.take(told([open(A, { at: T0 + 1 })]), 'rep'); expect(opened(reports)).toEqual([[HELPER.id], undefined])
+    reports.take(told([]), 'rep'); reports.lets(A, HELPER.id, false); now += 5 * 60_000; reports.take(told([]), 'rep'); reports.take(told([open()]), 'rep'); expect(opened(reports)).toEqual([[HELPER.id], undefined])
+    // Closed and opened again before any report: it is open.
+    reports.take(told([]), 'rep'); reports.lets(A, HELPER.id, false); reports.lets(A, HELPER.id, true); reports.take(told([open()]), 'rep'); expect(opened(reports)).toEqual([[HELPER.id], undefined])
+  })
+
+  it('is closed on a machine that was away for weeks, and over a restart of this host; a machine nobody closed anything on is forgotten after a week as before', () => {
+    let now = T0; const file = join(mkdtempSync(join(tmpdir(), 'a2a-lets-')), 'machine-reports.json'), begin = (): MachineReports => new MachineReports(file, () => now), away = 'aa9876543210', quiet = 'bb9876543210'
+    let reports = begin(); reports.take(told([open()], { home: away }), 'rep'); reports.take(told([open(B)], { home: quiet, sessions: [session({ id: B })] }), 'rep'); reports.lets(A, HELPER.id, false); expect(reports.where(B, HELPER.id)).toHaveLength(2)
+    now += 29 * DAY; reports = begin(); reports.take(told([]), 'rep'); expect(reports.where(A, HELPER.id).map(({ reporter }) => reporter)).toEqual([reporterOf(ID, away), own]); expect(reports.where(B, HELPER.id)).toHaveLength(2)
+    // It is heard of again: it is told before anything is done there, and stands on no row as open meanwhile.
+    reports = begin(); reports.take(told([open()], { home: away }), 'rep'); expect(reports.sessions().flatMap(row => row.opened ?? [])).toEqual([]); expect(reports.closes(reporterOf(ID, away))).toEqual([{ session: A, agent: HELPER.id, at: T0 }])
+    now += 30 * DAY + 1; reports.take(told([]), 'rep'); expect(reports.where(A, HELPER.id).map(({ reporter }) => reporter)).toEqual([own])
+    // What is not as it was written in the file is no note, and the others stand.
+    reports.take(told([open()], { home: away }), 'rep'); reports.lets(A, HELPER.id, false); const rows = JSON.parse(readFileSync(file, 'utf8')) as Array<{ home: string; shut?: unknown[] }>, mine = rows.find(row => row.home === away)!; mine.shut = [null, { session: A }, { session: A, agent: HELPER.id, noted: 'x' }, { session: A, agent: HELPER.id, noted: now, at: 'x' }, ...mine.shut!]
+    writeFileSync(file, JSON.stringify(rows)); expect(begin().closes(reporterOf(ID, away))).toEqual([{ session: A, agent: HELPER.id, at: T0 }]); mine.shut = 'x' as never; writeFileSync(file, JSON.stringify(rows)); expect(begin().closes(reporterOf(ID, away))).toEqual([])
+  })
+
+  it('is closed with the delegate it was opened with, on the row and on its machine, without a word of its owner\'s', () => {
+    const over = new Set<string>(), reports = new MachineReports('', () => T0, id => over.has(id)); reports.take(told([open(), open(B, { by: 'd-2' })]), 'rep'); expect(opened(reports)).toEqual([[HELPER.id], [HELPER.id]])
+    over.add('d-1'); expect(opened(reports)).toEqual([undefined, [HELPER.id]]); expect(reports.closes(own)).toEqual([{ session: A, agent: HELPER.id, at: T0 }]); reports.take(told([open(), open(B, { by: 'd-2' })]), 'rep'); expect(reports.closes(own)).toHaveLength(1)
+  })
+
+  it('is asked to be closed of every machine that tells of it or has it open, and of one that cannot open any it is known', () => {
+    const reports = new MachineReports('', () => T0); reports.take(told([open()], { home: 'aa9876543210', sessions: [] }), 'rep'); reports.take(told(undefined, { home: 'bb9876543210' }), 'rep'); reports.take(told([], { sessions: [session({ id: B })] }), 'rep')
+    expect(reports.where(A, HELPER.id).map(({ reporter, older }) => [reporter, older])).toEqual([[reporterOf(ID, 'aa9876543210'), false], [reporterOf(ID, 'bb9876543210'), true]]); expect(reports.where(A, 'mcp:other')).toHaveLength(1); expect(reports.where('claude-code:none', HELPER.id)).toEqual([])
+  })
 })

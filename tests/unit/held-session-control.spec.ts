@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { registerUserSessionFaces, userSessionRefusalNext } from '../../src/faces/user-sessions.ts'
-import { heldOpen } from '../../src/held-session-control.ts'
+import { heldLets, heldOpen } from '../../src/held-session-control.ts'
 import { heldRow } from '../../src/harness-sessions.ts'
 import { MACHINE_LOST_MS, MachineReports, readMachineReport, REPORT_BODY_MAX_BYTES } from '../../src/machine-reports.ts'
 import { ownerOnlySpeaker, PromptIdempotency } from '../../src/user-sessions.ts'
@@ -40,7 +40,7 @@ function issue(store: string, name: string, id: string, scope?: readonly OwnerAc
   }, scope).token
 }
 
-async function startHost() {
+async function startHost(ended?: (delegate: string) => boolean) {
   const dir = mkdtempSync(join(tmpdir(), 'held-ctl-'))
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
   const store = join(dir, 'delegates.json'), auditPath = join(dir, 'audit.jsonl')
@@ -54,7 +54,7 @@ async function startHost() {
   const tokModel = issue(store, 'model', 'mod1', ['session.model', 'session.owner-voice']), tokModelOnly = issue(store, 'model-only', 'mod2', ['session.model'])
   configureOwnerDelegates(new OwnerDelegates(store, auditPath, () => new Date(1_760_000_000_000)))
 
-  const reports = new MachineReports('', () => 1_760_000_000_000)
+  const reports = new MachineReports('', () => 1_760_000_000_000, ended)
   const dshId = 'session-0000000000000002'
   const dshAnswered: Array<{ id: string; key: string; answers: unknown }> = []
   const dshWaiting = [{
@@ -648,5 +648,109 @@ describe('held remote session control, unified sayInWindow path, host-owned erro
     const attic = (sessions: object[]): ReturnType<typeof h.call> => h.call('POST', '/__dsh_a2a/user/sessions', h.tokens.tokRep, { machine: { id: 'ddeeff001122', name: 'Attic' }, home: '998877665544', sessions })
     await attic([{ ...row, id: 'claude-code:far-1' }]); for (const answer of [await look('claude-code:far-1'), await choose({ id: 'claude-code:far-1', request_id: 'm-far' })]) expect(answer).toMatchObject({ status: 504, json: { code: 'machine-silent', error: 'Attic did not answer in time' } })
     await attic([{ ...row, id: win }]); for (const answer of [await look(win), await choose({ request_id: 'm-two' })]) expect(answer).toMatchObject({ status: 409, json: { code: 'ambiguous-session' } })
+  })
+
+  /** A host that is told of sessions of another machine, one of them in a window there, and the owner who opens that to an agent. */
+  const opening = async (ended?: (delegate: string) => boolean) => {
+    const h = await startHost(ended), win = 'claude-code:win-1', HELPER = { id: 'mcp:helper', name: '小帮手' }, seen: Array<Record<string, any>> = [], row = { harness: 'claude-code', name: 'x', state: 'idle', say: true, ways: { steer: true, queue: true, stop: true, recall: true } }
+    const open = (session = win, more: object = {}): object => ({ session, ...HELPER, at: 1_759_999_000_000, by: 'voc1', ...more }), post = (path: string, body: object, token: string): ReturnType<typeof h.call> => h.call('POST', `/__dsh_a2a/user/${path}`, token, body)
+    return {
+      ...h, win, HELPER, seen, row, open, post,
+      tells: (lets?: object[], sessions: object[] = [{ ...row, id: win }], of: object = { machine: h.machine, home: h.home }) => post('sessions', { ...of, ...(lets === undefined ? {} : { lets }), sessions }, h.tokens.tokRep),
+      rows: async (token = h.tokens.tokVoice): Promise<Record<string, Record<string, any>>> => Object.fromEntries(((await h.call('GET', '/__dsh_a2a/user/sessions', token)).json.sessions as Array<{ id: string }>).map(one => [one.id, one])),
+      opens: (over: Record<string, unknown> = {}, token = h.tokens.tokVoice) => post('session/lets', { id: win, agent: HELPER, on: true, speaker: OWNER_SPEAKER, request_id: 'l-0', browser: BROWSER, ...over }, token),
+      closes: (over: Record<string, unknown> = {}, token = h.tokens.tokVoice) => post('session/lets', { id: win, agent: { id: HELPER.id }, on: false, request_id: 'c-0', ...over }, token),
+      /** What the machine is asked from now on, and what it says to that. */
+      answers: (did: object) => { seen.length = 0; h.setResponder(async ask => { seen.push(ask); return { did } }) },
+      lines: () => readFileSync(h.auditPath, 'utf8').trim().split('\n').map(line => JSON.parse(line) as Record<string, any>).filter(line => line.action === 'lets'),
+    }
+  }
+
+  it('opens a session of another machine to one agent for its owner in person, once for one number; what is refused never reaches that machine', async () => {
+    const h = await opening(), { win, HELPER, row, opens } = h, { tokVoice, tokPrompt, tokLegacy, tokList, tokBoth } = h.tokens; h.answers({ ok: true, opened: [], back: [], going: [] })
+    await h.tells(undefined); expect((await h.rows())[win]!.cannot.lets).toBe('older'); expect(await opens()).toMatchObject({ status: 409, json: { code: 'no-lets', why: 'older', next: expect.stringContaining('install this release') } })
+    const box = 'claude-code:box-1', mute = (id: string, why: string): object => ({ ...row, id: `claude-code:${id}`, say: undefined, mute: why, state: 'stopped', why: why === 'dialog' ? 'dialog' : 'exited' })
+    await h.tells([], [{ ...row, id: win }, mute('box-1', 'dialog'), ...['off', 'window', 'access', 'exited'].map(why => mute(why, why))]); const rows = await h.rows()
+    expect(rows[win]!.can.at(-1)).toBe('lets'); expect(rows[box]!.can).toEqual(['read', 'lets']); for (const why of ['off', 'window', 'access', 'exited']) { expect(rows[`claude-code:${why}`]!.cannot.lets).toBe(why); expect(await opens({ id: `claude-code:${why}` })).toMatchObject({ status: 409, json: { code: 'window', why } }) }
+    for (const [over, status, code, token] of [
+      [{ speaker: { kind: 'agent', ...HELPER } }, 403, 'owner-voice-required'], [{ speaker: DEPUTY_SPEAKER }, 403, 'owner-voice-required', tokBoth], [{ speaker: undefined }, 403, 'owner-voice-required'], [{ speaker: { ...OWNER_SPEAKER, kind: 'colleague' } }, 403, 'owner-voice-required'],
+      [{}, 403, 'owner-voice-required', tokPrompt], [{}, 403, 'owner-voice-required', tokLegacy], [{}, 403, 'owner-delegate-scope', tokList], [{ browser: undefined }, 400, 'browser'], [{ request_id: undefined }, 400, 'request-id'], [{ request_id: 'x y' }, 400, 'request-id'],
+      [{ on: undefined }, 400, 'on'], [{ on: 'yes' }, 400, 'on'], [{ agent: undefined }, 400, 'agent'], [{ agent: { id: HELPER.id } }, 400, 'agent'], [{ agent: { ...HELPER, name: '「」' } }, 400, 'agent'], [{ agent: { ...HELPER, id: 'x'.repeat(65) } }, 400, 'agent'], [{ id: 'session-0000000000000002' }, 400, 'id'], [{ id: 'claude-code:none' }, 404, 'unknown-session'],
+    ] as ReadonlyArray<readonly [object, number, string, string?]>) expect(await opens({ ...over }, token ?? tokVoice), JSON.stringify([over, code])).toMatchObject({ status, json: { ok: false, code } })
+    expect(h.seen).toEqual([]); expect(h.lines().every(line => line.outcome === 'refused')).toBe(true)
+
+    // It goes to that machine with the browser and with the delegate it came with, which is the one the agent will have to come with.
+    const its = [{ ...HELPER, at: 1_760_000_000_000, by: 'voc1' }]; h.answers({ ok: true, opened: [...its, { id: 'nameless' }], back: [], going: [], theirs: 'x' })
+    const done = { ok: true, id: win, opened: its, recalled: [], going: [], request_id: 'l-1' }; expect(await opens({ request_id: 'l-1' })).toEqual({ status: 200, json: done }); expect(await opens({ request_id: 'l-1' })).toEqual({ status: 200, json: { ...done, replayed: true } })
+    expect(h.seen).toMatchObject([{ does: { do: 'lets', session: win, agent: HELPER, on: true, by: 'voc1', speaker: OWNER_SPEAKER }, request: 'l-1', browser: { mark: BROWSER_MARK, name: BROWSER.name } }])
+    expect(await opens({ request_id: 'l-1', agent: { ...HELPER, id: 'mcp:other' } })).toMatchObject({ status: 409, json: { code: 'request-id-conflict' } }); for (const [over, token] of [[{}, tokBoth], [{ id: box }, tokVoice]] as const) expect(await opens({ request_id: 'l-1', ...over }, token)).toMatchObject({ status: 409, json: { code: 'request-id-conflict' } }); expect(h.seen).toHaveLength(1)
+    expect(h.lines().filter(line => line.request_id === 'l-1')).toMatchObject([{ outcome: 'lets-requested', target: win, on: true, agent: HELPER, speaker: OWNER_SPEAKER, browser: { name: BROWSER.name, mark: BROWSER_MARK.slice(0, 8) } }, ...Array.from({ length: 3 }, () => ({ outcome: 'refused', code: 'request-id-conflict' }))]); expect(readFileSync(h.auditPath, 'utf8')).not.toContain(BROWSER.id)
+    // A browser that nobody has let in there yet: the same again asks once more.
+    h.answers({ ok: false, code: 'browser-asks', confirm: 'ABCD' }); for (let n = 1; n <= 2; n++) { expect(await opens({ request_id: 'l-2' })).toMatchObject({ status: 409, json: { code: 'browser-asks', confirm: 'ABCD' } }); expect(h.seen).toHaveLength(n) }
+
+    // Its row says to whom it is open, for whoever may read what is said there.
+    await h.tells([h.open(win, { at: 1_760_000_000_000 })]); expect((await h.rows())[win]!.opened).toEqual(its); expect((await h.rows(tokList))[win]).not.toHaveProperty('opened')
+    const attic = { machine: { id: 'ddeeff001122', name: 'Attic' }, home: '998877665544' }; await h.tells([], [{ ...row, id: 'claude-code:far-1' }], attic); expect(await opens({ id: 'claude-code:far-1', request_id: 'l-3' })).toMatchObject({ status: 504, json: { code: 'machine-silent', error: 'Attic did not answer in time' } })
+    await h.tells([], [{ ...row, id: win }], attic); expect(await opens({ request_id: 'l-4' })).toMatchObject({ status: 409, json: { code: 'ambiguous-session' } })
+  })
+
+  it('opens none with a login at this host itself: the agent could not come with that', async () => {
+    const h = await opening(), commit = vi.fn(() => true), auditRefusal = vi.fn(), proof = { delegate: undefined, scope: undefined, commit } as never, ids = { ok: true, clientRequestId: 'l-1', auditRequestId: 'l-1' } as never
+    expect(await heldLets({ reports: undefined, asks: {}, letsIdem: new PromptIdempotency(), auditRefusal } as never, proof, { id: h.win, agent: h.HELPER, on: true, speaker: OWNER_SPEAKER, browser: BROWSER }, ids)).toMatchObject({ status: 403, response: { code: 'owner-delegate-required' } })
+    expect(commit).not.toHaveBeenCalled(); expect(auditRefusal).toHaveBeenCalledWith(proof, 'lets', h.win, 'l-1', 'owner-delegate-required'); expect(userSessionRefusalNext('owner-delegate-required')).toContain('session.owner-voice')
+  })
+
+  it('closes it for that login, and not before that was written down', async () => {
+    const h = await opening(), lets = vi.fn(), ids = { ok: true, clientRequestId: 'c-1', auditRequestId: 'c-1' } as never, d = { reports: { where: () => [{ reporter: 'r', machine: h.machine, older: true }], lets }, auditRefusal: vi.fn() } as never
+    const closes = async (commit: (line: object) => boolean): Promise<unknown> => await heldLets(d, { delegate: undefined, scope: undefined, commit } as never, { id: h.win, agent: { id: h.HELPER.id }, on: false }, ids)
+    expect(await closes(() => false)).toMatchObject({ status: 503, auditRefused: true }); expect(lets).not.toHaveBeenCalled()
+    const commit = vi.fn(() => true); expect(await closes(commit)).toMatchObject({ status: 200, response: { ok: true, opened: [], recalled: [], going: [] } }); expect(commit).toHaveBeenCalledWith(expect.objectContaining({ action: 'lets', target: h.win, on: false, agent: { id: h.HELPER.id }, outcome: 'lets-requested' })); expect(lets).toHaveBeenCalledWith(h.win, h.HELPER.id, false)
+  })
+
+  it('tells what each machine has that tells of the session, also where another says nothing, or is one of those that open none', async () => {
+    const h = await opening(), other = { id: 'mcp:other', name: 'Other', at: 5, by: 'voc1' }, did = (more: object = {}): object => ({ ok: true, opened: [], back: [], going: [], ...more }), has = did({ opened: [other], back: ['r-1'], going: ['r-2'] }), lists = { opened: [other], recalled: ['r-1'], going: ['r-2'] }, ids = { ok: true, clientRequestId: 'c-1', auditRequestId: 'c-1' } as never
+    const closes = async (...says: Array<object | 'older' | undefined>): Promise<unknown> => {
+      const does = vi.fn(async (reporter: string) => says[Number(reporter)]), reports = { where: () => says.map((said, n) => ({ reporter: String(n), machine: { id: String(n), name: `No. ${String(n)}` }, older: said === 'older' })), lets: () => undefined }
+      const { status, response } = await heldLets({ reports, asks: { does }, letsIdem: new PromptIdempotency(), auditRefusal: () => undefined } as never, { delegate: undefined, scope: undefined, commit: () => true } as never, { id: h.win, agent: { id: h.HELPER.id }, on: false }, ids); return [status, response, does.mock.calls.length]
+    }, good = { ok: true, id: h.win, request_id: 'c-1', ...lists }, silent = { ok: false, code: 'machine-silent', error: 'No. 0 did not answer in time', ...lists }
+    expect(await closes(has, did())).toEqual([200, good, 2]); expect(await closes(did(), has)).toEqual([200, good, 2]); expect(await closes(did({ back: ['r-0'] }), has)).toEqual([200, { ...good, recalled: ['r-0', 'r-1'] }, 2])
+    expect(await closes(undefined, has)).toMatchObject([504, silent, 2]); expect(await closes(has, undefined)).toMatchObject([504, { ...silent, error: 'No. 1 did not answer in time' }, 2]); expect(await closes(has, { ok: false, code: 'failed' })).toMatchObject([502, { ok: false, code: 'failed', ...lists }, 2])
+    expect(await closes('older', has)).toEqual([200, good, 1]); expect(await closes('older')).toEqual([200, { ...good, opened: [], recalled: [], going: [] }, 0]); expect(await closes(undefined)).toMatchObject([504, { ...silent, opened: [], recalled: [], going: [] }, 1])
+  })
+
+  it('closes it at once for whoever speaks for the owner, each time anew, and on a machine that is away with its next report', async () => {
+    const h = await opening(), { win, HELPER, row, closes } = h, { tokVoice, tokPrompt, tokLegacy, tokBoth } = h.tokens; await h.tells([h.open()]); expect((await h.rows())[win]!.opened).toHaveLength(1)
+    for (const [over, status, code, token] of [[{}, 403, 'owner-voice-required', tokPrompt], [{}, 403, 'owner-voice-required', tokLegacy], [{ request_id: undefined }, 400, 'request-id'], [{ agent: {} }, 400, 'agent'], [{ id: 'x' }, 400, 'id'], [{ id: 'claude-code:none' }, 404, 'unknown-session']] as ReadonlyArray<readonly [object, number, string, string?]>) expect(await closes({ ...over }, token ?? tokVoice), code).toMatchObject({ status, json: { code } })
+    expect((await h.rows())[win]!.opened).toHaveLength(1)
+
+    // Nobody has to stand at a browser for that. It is closed here before that machine has said a word, and what waited there is told by its numbers.
+    let meanwhile: unknown; h.seen.length = 0; h.setResponder(async ask => { h.seen.push(ask); meanwhile = (await h.rows())[win]!.opened; return { did: { ok: true, opened: [], back: ['r-1', 'r-2', 7], going: ['r-3'] } } })
+    expect(await closes({ request_id: 'c-1' }, tokBoth)).toEqual({ status: 200, json: { ok: true, id: win, opened: [], recalled: ['r-1', 'r-2'], going: ['r-3'], request_id: 'c-1' } }); expect(meanwhile).toBeUndefined()
+    expect(h.seen).toMatchObject([{ does: { do: 'lets', session: win, agent: { id: HELPER.id }, on: false }, request: 'c-1' }]); expect(h.seen[0]).not.toHaveProperty('browser'); await closes({ request_id: 'c-1' }); expect(h.seen).toHaveLength(2)
+    // A report that still has it does not open it again: that machine is told to close it in the answer.
+    expect((await h.tells([h.open()])).json.close).toEqual([{ session: win, agent: HELPER.id, at: 1_759_999_000_000 }]); expect((await h.rows())[win]).not.toHaveProperty('opened'); expect((await h.tells([])).json).not.toHaveProperty('close')
+    // Closed before this host had heard that it is open, and opened again: then it is open.
+    h.answers({ ok: true, opened: [], back: [], going: [] }); await closes({ request_id: 'c-4' }); await h.opens({ request_id: 'l-9' }); expect(h.seen).toHaveLength(2); expect((await h.tells([h.open()])).json).not.toHaveProperty('close'); expect((await h.rows())[win]!.opened).toHaveLength(1)
+
+    // One that cannot be reached: it is said so, closed here all the same, and there before anything else is done.
+    const attic = { machine: { id: 'ddeeff001122', name: 'Attic' }, home: '998877665544' }, far = 'claude-code:far-1', its = [{ ...row, id: far }]; await h.tells([h.open(far)], its, attic); expect((await h.rows())[far]!.opened).toHaveLength(1)
+    expect(await closes({ id: far, request_id: 'c-2' })).toMatchObject({ status: 504, json: { code: 'machine-silent', error: 'Attic did not answer in time' } }); expect((await h.rows())[far]).not.toHaveProperty('opened'); expect((await h.tells([h.open(far)], its, attic)).json.close).toHaveLength(1)
+    // Two machines that tell of it: both are asked, and one that says nothing is told of.
+    await h.tells([h.open()], undefined, attic); h.seen.length = 0; expect(await closes({ request_id: 'c-5' })).toMatchObject({ status: 504, json: { code: 'machine-silent', error: 'Attic did not answer in time' } }); expect(h.seen).toHaveLength(1)
+    // One whose program opens none has nothing to close.
+    await h.tells(undefined, its, attic); expect(await closes({ id: far, request_id: 'c-3' })).toEqual({ status: 200, json: { ok: true, id: far, opened: [], recalled: [], going: [], request_id: 'c-3' } })
+  })
+
+  it('takes an agent\'s words back for that agent alone, with the delegate it says them with, while the session is open to it', async () => {
+    const h = await opening(), { win, HELPER } = h, { tokVoice, tokBoth, tokPrompt } = h.tokens, speaker = { kind: 'agent', ...HELPER }; h.answers({ ok: true, recalled: true })
+    const recalls = (over: Record<string, unknown> = {}, token = tokVoice): ReturnType<typeof h.call> => h.post('session/recall', { id: win, said: 'r-1', speaker, request_id: 'b-1', ...over }, token); await h.tells([h.open()])
+    expect(await recalls()).toEqual({ status: 200, json: { ok: true, id: win, recalled: true, request_id: 'b-1' } }); expect(h.seen).toMatchObject([{ does: { do: 'recall', session: win, said: 'r-1', speaker, by: 'voc1' } }]); expect(h.seen[0]).not.toHaveProperty('browser')
+    h.answers({ ok: true, recalled: true }); for (const [over, token] of [[{}, tokBoth], [{ speaker: { ...speaker, id: 'mcp:other' } }, tokVoice]] as const) expect(await recalls(over, token), JSON.stringify(over)).toMatchObject({ status: 403, json: { code: 'speaker-not-open' } })
+    expect((await recalls({}, tokPrompt)).status).toBe(403); expect(await recalls({ speaker: { kind: 'agent' } })).toMatchObject({ status: 403, json: { code: 'owner-voice-required' } }); await h.closes(); h.seen.length = 0; expect(await recalls()).toMatchObject({ status: 403, json: { code: 'speaker-not-open' } }); expect(h.seen).toEqual([])
+  })
+
+  it('has it closed with the delegate it was opened with, whoever asks', async () => {
+    const over = new Set<string>(), h = await opening(id => over.has(id)); await h.tells([h.open()]); expect((await h.rows())[h.win]!.opened).toHaveLength(1)
+    over.add('voc1'); expect((await h.rows())[h.win]).not.toHaveProperty('opened'); expect((await h.tells([h.open()])).json.close).toEqual([{ session: h.win, agent: h.HELPER.id, at: 1_759_999_000_000 }])
   })
 })

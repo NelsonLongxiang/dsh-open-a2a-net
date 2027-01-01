@@ -109,6 +109,7 @@ describe('ACP sessions across restarts', () => {
     await vi.waitFor(() => { expect(e.readLog().filter(r => r.event === 'boot')).toHaveLength(boots + 1) }, WAIT)
     expect(await slow.stop(id)).toBe(true)
     expect(await Promise.all(words)).toEqual(['waits', 'waits'])
+    expect(e.readLog().filter(r => r.event === 'boot'), 'nothing is started for them again').toHaveLength(boots + 1)
     expect(sessionOf(slow, id)?.state).toBe('idle')
     expect(waits(slow)).toEqual(['four', 'five'])
     expect(await slow.say(id, 'six')).toBe('waits')

@@ -54,22 +54,25 @@ export function sweepPictures(folder: string, now = Date.now(), maxAgeMs = PICTU
   return removed
 }
 
-/** The owner's words as they go into a window: where each picture lies stands after them. */
-export function formatWindowWithPictures(said: string, paths: readonly string[], fromPage = false): string {
-  const text = !fromPage ? said : said === '' ? FROM_PAGE : `${said}\n${FROM_PAGE}`
+/** Words as they go into a window: behind them a line of this program's own, if there is to be one (`last`), and then where each picture lies. */
+export function formatWindowWithPictures(said: string, paths: readonly string[], last = ''): string {
+  const text = [said, last].filter(line => line !== '').join('\n')
   if (paths.length === 0) return text
   const note = paths.length === 1 ? `${NOTE}：${paths[0]!}）` : [NOTE_OF_SEVERAL, ...paths.map((path, n) => `图 ${String(n + 1)}：${path}`)].join('\n')
   return text === '' ? note : `${text}\n\n${note}`
 }
 
 /** Stands behind words that go into a console of Windows, so that whoever looks at that window, and the session itself, see which way they came. */
-const FROM_PAGE = '（本人从网页发来）', LAST_LINE = new RegExp(`(?:^|\\r\\n?|\\n)${FROM_PAGE}$`)
+export const FROM_PAGE = '（本人从网页发来）'
+/** Stands behind an agent's words in a window: its program may take up several sayings as one, and what comes behind this is not the agent's. */
+export const AGENT_ENDS = '（智能体的话到这里为止。）'
+const LAST_LINE = new RegExp(`(?:^|\\r\\n?|\\n)(?:${FROM_PAGE}|${AGENT_ENDS})$`)
 
 /** Such a note, also in the middle: a program may take up several sayings as one. It names one to four files of `savePicture`; a line that only looks like it stays. */
 const PLACE = '[^\\n]*[/\\\\]pictures[/\\\\][0-9a-f]{24}-[1-4]\\.(?:png|jpg|webp)'
 const NOTES = new RegExp(`(?:^|\\n\\n?)(?:${NOTE}：${PLACE}）|${NOTE_OF_SEVERAL}(?:\\n图 [1-4]：${PLACE}){1,4})(?=\\n|$)`, 'g')
 
-/** The words without those notes, and how many pictures came with them. Of those that went into a console (`lined`) also without the one line that was put behind them there. */
+/** The words without those notes, and how many pictures came with them. Of those that went in with a line of this program's own behind them (`lined`) also without that one. */
 export function stripWindowPictures(all: string, lined = false): { readonly text: string; readonly images: number } {
   let images = 0
   const words = !all.includes(NOTE) ? all : all.replace(/\r\n?/g, '\n').replace(NOTES, note => { images += note.includes(NOTE_OF_SEVERAL) ? note.split('\n图 ').length - 1 : 1; return '' })

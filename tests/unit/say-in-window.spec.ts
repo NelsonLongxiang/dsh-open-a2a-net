@@ -560,7 +560,7 @@ describe('a console window of Windows', () => {
   })
   it('only what its user said themself goes there: nothing of an agent, of a deputy, or of nobody named', async () => {
     const d = await console(), via = { id: 'd-1', name: 'helper' }
-    for (const speaker of [{ kind: 'agent', id: 'a-1', name: 'helper' }, { kind: 'agent' }, { ...MORGAN, via }, { kind: 'colleague', id: 'c-1', name: 'Robin' }, 'owner', undefined]) expect(await d.say('go on', { speaker }), JSON.stringify(speaker)).toEqual(not('off'))
+    for (const speaker of [{ kind: 'agent', id: 'a-1', name: 'helper' }, { kind: 'agent' }, { ...MORGAN, via }, { kind: 'colleague', id: 'c-1', name: 'Robin' }, 'owner', undefined]) expect(await d.say('go on', { speaker }), JSON.stringify(speaker)).toEqual(speaker?.kind === 'agent' ? { code: 'speaker-not-open' } : not('off'))
     expect(d.typed()).toEqual([]); expect(d.helpers()).toEqual([]); expect(await d.say('go on')).toEqual({ delivered: 'steered' })
   })
   it('a browser is let in for that by itself, and has to be so still when its words go in', async () => {
@@ -716,7 +716,7 @@ describe('a browser that is not known yet', () => {
       request_id: 'mix-adv-2',
       browser: MINE,
       speaker: { kind: 'agent', id: 'a-1', name: 'OtherAgent' },
-    })).toMatchObject({ code: 'owner-voice-required' })
+    })).toMatchObject({ code: 'speaker-not-open' })
     expect(await mixedSayer({
       session: 'codex:019b67d2-1071-70a6-b254-0123456789ab',
       text: 'hello',
@@ -849,7 +849,7 @@ describe('a browser that is not known yet', () => {
       request_id: 'pi-adv-2',
       browser: MINE,
       speaker: { kind: 'agent', id: 'a-1', name: 'OtherAgent' },
-    })).toMatchObject({ code: 'owner-voice-required' })
+    })).toMatchObject({ code: 'speaker-not-open' })
     expect(await piSayer({
       session: 'pi-web:019b67d2-1071-70a6-b254-0123456789ab',
       text: 'hello',

@@ -176,6 +176,15 @@ export class OwnerDelegates {
     } catch { return false }
   }
 
+  /** Whether a delegate is the owner's no more: revoked, expired, or gone from the book. As long as the book cannot be read nobody knows. */
+  ended(id: string): boolean {
+    try {
+      const text = readFileSync(this.storePath, 'utf8'), found = parseOwnerDelegates(text).find(row => row.id === id)
+      if (found === undefined) return Array.isArray((JSON.parse(text) as { readonly delegates?: unknown } | null)?.delegates)
+      return found.revokedAt !== null || (found.expiresAt !== null && Date.parse(found.expiresAt) <= this.now().getTime())
+    } catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT' }
+  }
+
   /** Write a release timer audit without presenting a new owner proof. */
   auditReleaseTimer(extra: Readonly<Record<string, unknown>>): boolean {
     return this.audit({ id: null, name: 'host-timer' }, { method: 'TIMER', url: '/__dsh_a2a/user/session/release' }, { ...extra, actor: { id: null, name: 'host-timer' } })

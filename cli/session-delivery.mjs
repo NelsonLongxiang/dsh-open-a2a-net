@@ -156,20 +156,17 @@ async function codexQueueAsk(file, home, method, params, ms) {
   return await askCodexStdio(file, env, method, params, ms)
 }
 
-/** List pending Codex queuedSubmission ids in FIFO order for a thread (works with or without the shared daemon). */
+/** List pending Codex queuedSubmission ids in FIFO order for a thread (works with or without the shared daemon): all of them, or undefined where not all can be told. */
 export async function listCodexQueue(home, file, id, { ask = codexQueueAsk } = {}) {
   const ids = []
-  let cursor = null
-  for (let page = 0; page < 4 && ids.length < 50; page++) {
-    const out = await ask(file, home, 'thread/queue/list', { threadId: id, ...(cursor !== null ? { cursor } : {}), limit: 50 }, 5_000)
-    if (out?.result === undefined || !Array.isArray(out.result.data)) return page === 0 ? undefined : ids
-    for (const item of out.result.data) {
-      if (typeof item?.id === 'string' && ids.length < 50) ids.push(item.id)
-    }
-    cursor = typeof out.result.nextCursor === 'string' && out.result.nextCursor !== '' ? out.result.nextCursor : null
-    if (cursor === null) break
+  for (let page = 0, cursor; page < 20; page++) {
+    const { data, nextCursor } = (await ask(file, home, 'thread/queue/list', { threadId: id, ...(cursor !== undefined ? { cursor } : {}), limit: 50 }, 5_000))?.result ?? {}
+    if (!Array.isArray(data)) return undefined
+    for (const item of data) if (typeof item?.id === 'string') ids.push(item.id)
+    if (typeof nextCursor !== 'string' || nextCursor === '') return ids
+    cursor = nextCursor
   }
-  return ids
+  return undefined
 }
 
 /** Atomically remove one queued submission from Codex by its exact `queuedSubmissionId` (never by text). */
