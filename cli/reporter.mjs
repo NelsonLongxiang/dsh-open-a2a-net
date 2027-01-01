@@ -21,6 +21,7 @@ import { answerCodex } from './asked-codex.mjs'
 import { closedWindows } from './closed-windows.mjs'
 import { filesHere } from './files.mjs'
 import { goalAsked, standingGoals } from './goals.mjs'
+import { windowModels } from './model.mjs'
 import { HARNESSES, recentSessionFolders, reportSources, startedIn } from './report.mjs'
 import { collectFolders, heldSessionRow, insideAnyRoot } from './report-open.mjs'
 import { browserGate, noteSaid, processes, sayer, shownBy, since, terminalAsker } from './say.mjs'
@@ -92,6 +93,8 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
   /** How many of them go into a console window. */
   const typedInto = ways => [...ways.values()].filter(way => way.console !== undefined).length
   const given = shows ? { files: true } : {}, once = get => { let got; return () => got ??= get?.() }
+  /** What can be done with a session beside a box that asks its user for leave: Escape would answer that, and so would the keys for a list that does not open there. */
+  const beside = ways => ({ ...ways, stop: 'dialog', ...(ways.model === undefined ? {} : { model: 'dialog' }) })
   /** Attach standing goal state (`goal`) and eligibility (`goals: true`) to rows that support it: Codex via native `codex queue` and Mac window-typed Claude Code / Antigravity. */
   const goalOn = (row, eligible) => goals === undefined ? row : { ...row, ...(eligible ? { goals: true } : {}), ...goals.of(row.id) }
 
@@ -162,7 +165,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
             ? { ...row, ...given, waiting: row.waiting?.map(({ key, questions, ...matter }) => matter), ...renamed }
             : way.console !== undefined && row.why === 'dialog' && !row.boxed
               ? { ...row, ...given, mute: 'dialog', ...renamed }
-              : { ...row, ...given, say: true, ways: way.console !== undefined && row.boxed ? { ...way.ways, stop: 'dialog' } : way.ways, ...(way.console === undefined ? { delivery: 'native', ...(way.images === true ? { images: true } : {}) } : {}), ...renamed }
+              : { ...row, ...given, say: true, ways: way.console !== undefined && row.boxed ? beside(way.ways) : way.ways, ...(way.console === undefined ? { delivery: 'native', ...(way.images === true ? { images: true } : {}) } : {}), ...renamed }
           return row.harness === 'codex' ? goalOn(built, way !== undefined && way.console === undefined) : built
         })
       } catch (error) {
@@ -239,7 +242,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
       if (by.name === 'Terminal' && !terminals.answers()) return { mute: 'access' }
       if (why === 'dialog' && !boxed) return { mute: 'dialog' }
       // At a box that asks for leave words wait until it is gone. Escape, or a name, would answer it.
-      return { say: true, ...(boxed ? { ways: { ...HARNESSES[harness].ways, stop: 'dialog' } } : { ways: HARNESSES[harness].ways, rename: true }), ...(process.platform !== 'win32' && (harness === 'claude-code' || harness === 'antigravity') ? { goals: true } : {}) }
+      return { say: true, ...(boxed ? { ways: beside(HARNESSES[harness].ways) } : { ways: HARNESSES[harness].ways, rename: true }), ...(process.platform !== 'win32' && (harness === 'claude-code' || harness === 'antigravity') ? { goals: true } : {}) }
     }
     const ended = shut.look(standing, new Set([...rows, ...held].map(row => row.id)))
     works = new Map([...rows, ...ended].map(row => [row.id, once(row.works)]))
@@ -321,7 +324,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
     }
     const found = path === undefined || typeof reader !== 'function' ? { events: [] } : reader(path, asked)
     if (state === undefined) return { ...found, ...queued }
-    return { ...found, ...queued, now: { ...found.now, state, why, ...(held === undefined ? { ...goalOf(session), since } : { since: working ? since : undefined, activeAt: working ? activeAt : undefined, model, effort, context }) } }
+    return { ...found, ...queued, now: { ...(models?.now(session, found.now) ?? found.now), state, why, ...(held === undefined ? { ...goalOf(session), since } : { since: working ? since : undefined, activeAt: working ? activeAt : undefined, model, effort, context }) } }
   }
   /** What the goal of a session is; nothing where that cannot be read, and the page is given all the same. */
   const goalOf = session => { try { return goals?.words(session) } catch (error) { log(`the goal of ${session} is not on its page: ${error instanceof Error ? error.message : String(error)}`); return undefined } }
@@ -371,6 +374,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
   }
   let onGoalRecheck
   const goals = speaking && say !== undefined ? standingGoals(folder, log, { say, letIn, placeOf: say.placeOf, saidAt, after, canGoal: id => goalCapable.has(id), hasHeld: id => say.hasHeld(id), recheck: () => onGoalRecheck?.() }) : undefined
+  const models = say === undefined ? undefined : windowModels(folder, { say, logOf: logFor })
 
   return {
     once: report,
@@ -502,6 +506,16 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
         goals?.doubted(id, said)
         return { ok: true, recalled: false, why: read ? 'read' : 'gone' }
       }
+      /** What a session can run on, or the switch to what was `asked`: of Claude Code in a window of its own. */
+      const modelsOf = async (id, asked, speaker, reqKey) => {
+        if (!told.has(id)) return { ok: false, code: 'unknown-session' }
+        if (!id.startsWith('claude-code:') || acp?.list().some(row => row.id === id) === true) return { ok: false, code: 'window', why: 'window' }
+        if (asked === undefined) return models.of(id)
+        const did = await models.choose(id, asked, speaker, reqKey)
+        // A report that went out meanwhile has it at the open list.
+        changed()
+        return did
+      }
       // What Codex and Antigravity ask stands in their logs: a question that has come or gone is told at once.
       if (sources.includes('codex')) setInterval(() => { if (resolvedReaders.get('codex')?.news()) changed() }, 1_000)
       if (sources.includes('antigravity')) setInterval(() => { if (agy.news()) changed() }, 1_000)
@@ -526,7 +540,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
         })
         doer = new harnessMod.SessionsDoer(acp, acpLog, (id, key, answers) => id.startsWith('codex:')
           ? (!typing() ? Promise.resolve({ ok: false, code: 'window', why: 'off' }) : answerCodex(resolvedReaders.get('codex')?.asks(id.slice('codex:'.length)), routes.get(id), key, answers))
-          : id.startsWith('antigravity:') && told.has(id) ? answerAntigravity(say, id, key, answers) : questions?.answer(id, key, answers) ?? Promise.resolve({ ok: false, code: 'gone' }), endTurn, renameSession, recallSession)
+          : id.startsWith('antigravity:') && told.has(id) ? answerAntigravity(say, id, key, answers) : questions?.answer(id, key, answers) ?? Promise.resolve({ ok: false, code: 'gone' }), endTurn, renameSession, recallSession, modelsOf)
       }
       if (says || openOn || sendTo.length > 0 || process.platform === 'win32') {
         // What it has begun ends with it: the sessions it opened, the resident helper, and a question to the Terminal that still stands open.
@@ -576,7 +590,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
           await bring(ask, { did: { ok: false, code: 'failed' } }).catch(() => undefined)
           return
         }
-        if (what.do !== 'stop') {
+        if (what.do !== 'stop' && what.do !== 'models') {
           const isHeldAcp = what.do === 'open' || what.do === 'permit' || (typeof what.session === 'string' && acp?.list().some(row => row.id === what.session) === true)
           const ccWay = typeof what.session === 'string' && what.session.startsWith('claude-code:') ? routes.get(what.session) : undefined
           const need = isHeldAcp
@@ -603,13 +617,15 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
         const reqKey = typeof ask.request === 'string' ? ask.request : undefined
         const did = await doer.do(what, reqKey)
         if (what.do === 'stop' && did.ok) goals?.pause(what.session)
-        noteSaid(folder, {
+        // Nothing was done for a look.
+        if (what.do !== 'models') noteSaid(folder, {
           ...(reqKey !== undefined ? { request_id: reqKey } : {}),
           ...(ask.browser ? { browser: { name: ask.browser.name, mark: String(ask.browser.mark).slice(0, 8) } } : {}),
           do: what.do,
           ...(what.do === 'open' ? (did.ok && did.id !== undefined ? { session: did.id } : {}) : { session: what.session }),
           ...(what.do === 'rename' ? { characters: [...what.name].length } : {}),
           ...(what.do === 'recall' ? { said: what.said, ...(what.by !== undefined ? { by: what.by } : {}) } : {}),
+          ...(what.do === 'model' ? { model: what.model, ...(what.effort !== undefined ? { effort: what.effort } : {}) } : {}),
           ok: did.ok,
           ...(did.ok ? {} : { code: did.code, ...(did.why === undefined ? {} : { why: did.why }) }),
           ...(what.do === 'stop' && did.ok ? { stopped: did.stopped } : {}),

@@ -46,8 +46,8 @@ export interface OwnerMatter {
 /** What a session in a window of that machine asks its user, when an answer can be handed over there. */
 const asked = (value: unknown): { readonly questions?: readonly AskedQuestion[] } => { const questions = questionsFrom(value as Parameters<typeof questionsFrom>[0]); return questions === undefined ? {} : { questions } }
 
-const TURN = ['steer', 'queue', 'stop', 'recall'] as const
-/** With the turn a session is in: `steer` puts words into it, `queue` keeps them for its end, `stop` ends it, `recall` takes back waiting owner words. `true`, or the word for why it cannot be done. */
+const TURN = ['steer', 'queue', 'stop', 'recall', 'model'] as const
+/** With the turn a session is in: `steer` puts words into it, `queue` keeps them for its end, `stop` ends it, `recall` takes back waiting owner words; and `model`, what it runs on, can be chosen. `true`, or the word for why it cannot be done. */
 export type TurnWays = Partial<Readonly<Record<typeof TURN[number], true | string>>>
 /** One session of a harness, as its machine tells of it. */
 export interface ReportedSession {
@@ -113,22 +113,24 @@ export interface SessionElsewhere extends ReportedSession {
   readonly ambiguous?: true
 }
 /**
- * What the owner can do from here with the turn of a session another machine tells of.
+ * What the owner can do from here with the turn of a session another machine tells of, and with its model.
  * @param says - whether that machine waits here for words, and `does` for something to be done.
  */
 export function turnWays(row: SessionElsewhere, says: boolean, does: boolean): TurnWays {
   const held = isHeldSession(row)
   const not = row.ambiguous ? 'ambiguous' : row.state === 'lost' ? 'lost' : row.mute ?? (row.say === true ? undefined : row.why === 'dialog' ? 'dialog' : 'off')
+  // Only Claude Code has a list to choose from, and in its own window alone.
+  const model = held || row.harness !== 'claude-code' || row.delivery === 'native' ? 'no-entry' : not ?? row.ways?.model ?? 'older'
   if (not !== undefined) {
     // Recalling a held/expired message never types into a window, so neither `off` (no-typing / no `--say`) nor `exited` (it is closed) disables recall when advertised.
     const canRecall = (not === 'off' || not === 'exited') && row.ways?.recall === true ? (does ? true : 'lost') : not
-    return { steer: not, stop: not, recall: canRecall }
+    return { steer: not, stop: not, recall: canRecall, model }
   }
   // A session opened from here takes words when its turn is over, and could be stopped before its machine said so in this field.
   // An older reporter that omits `recall` cannot recall (`older`).
   const base: TurnWays = row.ways ?? (held ? { steer: 'no-entry', queue: true, stop: true, recall: 'older' } : { steer: 'older', stop: 'older', recall: 'older' })
-  const ways: TurnWays = base.recall === undefined ? { ...base, recall: 'older' } : base
-  return Object.fromEntries(TURN.flatMap(way => ways[way] === undefined ? [] : [[way, ways[way] === true && !(way === 'stop' || way === 'recall' ? does : says) ? 'lost' : ways[way]]]))
+  const ways: TurnWays = { ...base, recall: base.recall ?? 'older', model }
+  return Object.fromEntries(TURN.flatMap(way => ways[way] === undefined ? [] : [[way, ways[way] === true && !(way === 'steer' || way === 'queue' ? says : does) ? 'lost' : ways[way]]]))
 }
 /** One reachable machine that runs `user report --open` and can open new or closed ACP sessions in its allowed folders. */
 export interface MachineOpener {

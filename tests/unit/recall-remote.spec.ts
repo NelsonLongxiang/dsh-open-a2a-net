@@ -61,15 +61,15 @@ describe('row can/cannot.recall across harnesses and older reporters', () => {
     const byId = new Map(listed.sessions.map(s => [s.id, s]))
 
     expect(byId.get(`codex:${uuid1}`)!.can).toContain('recall')
-    expect(byId.get(`codex:${uuid1}`)!.cannot).toBeUndefined()
+    expect(byId.get(`codex:${uuid1}`)!.cannot).toEqual({ model: 'no-entry' })
     expect(byId.get(`codex:${uuid2}`)!.can).toContain('recall')
-    expect(byId.get(`codex:${uuid2}`)!.cannot).toEqual({ steer: 'no-server', stop: 'no-server' })
+    expect(byId.get(`codex:${uuid2}`)!.cannot).toEqual({ steer: 'no-server', stop: 'no-server', model: 'no-entry' })
     expect(byId.get(`pi-web:${uuid3}`)!.can).not.toContain('recall')
-    expect(byId.get(`pi-web:${uuid3}`)!.cannot).toEqual({ recall: 'no-entry' })
-    expect(byId.get('claude-code:win-1')!.cannot).toEqual({ recall: 'no-entry' })
+    expect(byId.get(`pi-web:${uuid3}`)!.cannot).toEqual({ recall: 'no-entry', model: 'no-entry' })
+    expect(byId.get('claude-code:win-1')!.cannot).toEqual({ recall: 'no-entry', model: 'older' })
     expect(byId.get('antigravity:held-1')!.can).toContain('recall')
-    expect(byId.get('antigravity:held-1')!.cannot).toEqual({ steer: 'no-entry' })
-    expect(byId.get('claude-code:old-1')!.cannot).toEqual({ recall: 'older' })
+    expect(byId.get('antigravity:held-1')!.cannot).toEqual({ steer: 'no-entry', model: 'no-entry' })
+    expect(byId.get('claude-code:old-1')!.cannot).toEqual({ recall: 'older', model: 'older' })
 
     // When does channel is disconnected, recall degrades to lost
     const lost = turnWays(reports.sessions().find(s => s.id === `codex:${uuid1}`)!, true, false)

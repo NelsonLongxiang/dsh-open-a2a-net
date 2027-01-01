@@ -580,8 +580,8 @@ export interface UserSessionRow extends Omit<ReportedSession, 'state'> {
    * machine also whether words can go into the turn at hand (`steer`) and wait for its end (`queue`): a session of this host takes both.
    */
   readonly can: readonly string[]
-  /** Of a session on another machine (or a DSH host without queue support): why words cannot be steered, stopped, or recalled. */
-  readonly cannot?: { readonly steer?: string; readonly stop?: string; readonly recall?: string }
+  /** Of a session on another machine (or a DSH host without queue support): why words cannot be steered, stopped, or recalled, or its model be chosen. */
+  readonly cannot?: { readonly steer?: string; readonly stop?: string; readonly recall?: string; readonly model?: string }
 }
 
 /** What the list needs beyond UserSessionsDeps. */

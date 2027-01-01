@@ -304,7 +304,7 @@ describe('words that were typed', () => {
   it('leave two lines: when, from which browser, into which window, how many characters, what came of it, and none of the words', async () => {
     const d = await at(); await d.say('a secret plan', { request_id: 'one' })
     const line = { at: expect.any(String), request_id: 'one', session: 'claude-code:one', browser: { name: MINE.name, mark: 'aaaaaaaa' }, characters: 13, words: expect.stringMatching(/^[0-9a-f]{64}$/), window: 'Terminal ttys901', typed: true, out: { at: expect.any(Number), logFrom: 0, words: expect.stringMatching(/^[0-9a-f]{64}$/) } }
-    expect(d.notes()).toEqual([line, { ...line, delivered: 'steered', place: 0, stood: 0 }]); expect(readFileSync(d.file('said.jsonl'), 'utf8')).not.toContain('secret'); expect(statSync(d.file('said.jsonl')).mode & 0o777).toBe(0o600)
+    expect(d.notes()).toEqual([line, { ...line, delivered: 'steered', place: 0 }]); expect(readFileSync(d.file('said.jsonl'), 'utf8')).not.toContain('secret'); expect(statSync(d.file('said.jsonl')).mode & 0o777).toBe(0o600)
   })
 })
 

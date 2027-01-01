@@ -1,6 +1,6 @@
 /**
  * Forward owner `stop`, `answer`, and `open` calls to held remote ACP sessions via `MachineAsks.does`, and the owner's `stop` and answers to what is asked
- * for a session in a window or another program of another machine.
+ * for a session in a window or another program of another machine, and the model they choose for one.
  * Speaking to a held session goes through `sayInWindow` / `sayer` like any other remote session.
  * `open` and `answer` go through the same browser gate (`browserIn` + Mac `browsers.json`); `stop` is exempt.
  * Machine refusals carry only `code` (and `confirm`) on the wire and map to host-owned wording via `NOT_SAID`.
@@ -16,6 +16,7 @@ import { SESSION_ID_SHAPE } from './session-log-page.ts'
 import type { DeferredOwnerProof } from './superagent/host/owner-proof.ts'
 import { thrown } from './unattended.ts'
 import { checkAnswers } from './user-session-answer.ts'
+import { choiceIn, modelNow } from './user-session-model.ts'
 import { cleanSessionName, RENAME_NAME_MAX } from './user-session-rename.ts'
 import { OWNER_REQUEST_ID, ownerOnlySpeaker, PromptIdempotency } from './user-sessions.ts'
 
@@ -28,6 +29,7 @@ export interface HeldDeps {
   readonly openIdem: PromptIdempotency
   readonly renameIdem: PromptIdempotency
   readonly recallIdem: PromptIdempotency
+  readonly modelIdem: PromptIdempotency
   readonly dshOpen?: DshOpenDeps
   readonly warn?: (message: string) => void
   readonly auditRefusal: (proof: DeferredOwnerProof, action: string, target: unknown, requestId: string, code: string) => void
@@ -53,16 +55,16 @@ function findHeld(d: HeldDeps, id: string): Found {
   return { ok: true, row }
 }
 
-/** A session whose turn can be ended from here. */
-function findStoppable(d: HeldDeps, id: string): Found {
+/** A session whose turn can be ended from here (`stop`), whose queued owner words can be taken back (`recall`), or whose model can be chosen (`model`). */
+function findOpenTo(d: HeldDeps, id: string, way: 'stop' | 'recall' | 'model'): Found {
   const no = (status: number, code: string, error: string, why?: string): Found => ({ ok: false, outcome: { status, response: { ok: false, code, error, ...(why === undefined ? {} : { why }) } } })
   const row = d.reports?.sessions().find(r => r.id === id)
   if (row === undefined) return no(404, 'unknown-session', 'no machine tells of this session here')
-  const { stop } = turnWays(row, true, d.asks.hears(row.reporter, 'does'))
-  if (stop === true) return { ok: true, row }
-  if (stop === 'ambiguous') return no(409, 'ambiguous-session', 'several machines report that session; nothing was stopped')
-  if (stop === 'lost') return { ok: false, outcome: silent(row.machine.name) }
-  const { code, error, why } = refusedThere('window', stop) ?? refusedThere('no-stop', stop) ?? refusedThere('no-stop', 'no-entry')!
+  const can = turnWays(row, true, d.asks.hears(row.reporter, 'does'))[way]
+  if (can === true) return { ok: true, row }
+  if (can === 'ambiguous') return no(409, 'ambiguous-session', `several machines report that session; ${{ stop: 'nothing was stopped', recall: 'nothing was recalled', model: 'its model was not changed' }[way]}`)
+  if (can === 'lost') return { ok: false, outcome: silent(row.machine.name) }
+  const { code, error, why } = refusedThere(`no-${way}`, can) ?? refusedThere('window', can) ?? refusedThere(`no-${way}`, 'no-entry')!
   return no(409, code, error, why)
 }
 
@@ -95,21 +97,8 @@ function findRenameable(d: HeldDeps, id: string): Found {
   return { ok: true, row }
 }
 
-/** A session whose queued owner words can be recalled from here. */
-function findRecallable(d: HeldDeps, id: string): Found {
-  const no = (status: number, code: string, error: string, why?: string): Found => ({ ok: false, outcome: { status, response: { ok: false, code, error, ...(why === undefined ? {} : { why }) } } })
-  const row = d.reports?.sessions().find(r => r.id === id)
-  if (row === undefined) return no(404, 'unknown-session', 'no machine tells of this session here')
-  const { recall } = turnWays(row, true, d.asks.hears(row.reporter, 'does'))
-  if (recall === true) return { ok: true, row }
-  if (recall === 'ambiguous') return no(409, 'ambiguous-session', 'several machines report that session; nothing was recalled')
-  if (recall === 'lost') return { ok: false, outcome: silent(row.machine.name) }
-  const { code, error, why } = refusedThere('no-recall', recall) ?? refusedThere('no-recall', 'no-entry')!
-  return no(409, code, error, why)
-}
-
 /** What was done, or may have been: under the same number it is not done again. */
-const isKept = ({ ok, code }: Record<string, unknown>): boolean => ok === true || code === 'stop-unconfirmed' || code === 'rename-unconfirmed' || code === 'recall-unconfirmed'
+const isKept = ({ ok, code }: Record<string, unknown>): boolean => ok === true || String(code).endsWith('-unconfirmed')
 
 /** Sends once per request_id while in flight or after what {@link isKept}; releases on any other failure (including 504) so retries ask the machine again. */
 async function once(d: HeldDeps, idem: PromptIdempotency, requestId: string | undefined, key: string, send: () => Promise<HeldOutcome>, onConflict: () => void): Promise<HeldOutcome> {
@@ -147,7 +136,7 @@ async function forward(
     if (!did.ok) {
       const { status, code, error, why } = refusedThere(did.code, did.why) ?? refusedThere('failed', undefined)!, reason = why === undefined ? {} : { why }
       proof.commit({ ...audit, phase: 'delivery-failed', outcome: 'delivery-failed', code, ...reason })
-      return { status, response: { ok: false, code, error, ...reason, ...(code === 'browser-asks' && did.confirm !== undefined ? { confirm: did.confirm } : {}) } }
+      return { status, response: { ok: false, code, error, ...reason, ...(code === 'browser-asks' && did.confirm !== undefined ? { confirm: did.confirm } : {}), ...(code === 'model-unavailable' && did.models !== undefined ? { models: did.models } : {}) } }
     }
     return { status: 200, response: toOk(did) }
   } catch {
@@ -159,7 +148,7 @@ async function forward(
 export async function heldStop(d: HeldDeps, proof: DeferredOwnerProof, id: string, reqId: ReqIds): Promise<HeldOutcome> {
   const key = JSON.stringify([id, proof.delegate?.id ?? null, proof.onBehalfOf?.id, proof.onBehalfOf?.name])
   return await once(d, d.stopIdem, reqId.clientRequestId, key, async () => {
-    const target = findStoppable(d, id)
+    const target = findOpenTo(d, id, 'stop')
     if (!target.ok) { d.auditRefusal(proof, 'stop', id, reqId.auditRequestId, String(target.outcome.response.code)); return target.outcome }
     const audit = { action: 'stop', target: id, request_id: reqId.auditRequestId, phase: 'accepted', outcome: 'stop-requested' }
     if (!proof.commit(audit)) return { status: 503, response: {}, auditRefused: true }
@@ -209,7 +198,7 @@ export async function heldRecall(d: HeldDeps, proof: DeferredOwnerProof, f: Reco
   const browser = browserIn(f.browser)
   if (browser === undefined) return deny(400, 'browser', NOT_SAID.browser![1])
   const requestId = reqId.clientRequestId
-  const target = findRecallable(d, id)
+  const target = findOpenTo(d, id, 'recall')
   if (!target.ok) { d.auditRefusal(proof, 'recall', id, reqId.auditRequestId, String(target.outcome.response.code)); return target.outcome }
   const audit = { action: 'recall', target: id, said, speaker, browser: browserAudit(browser), request_id: reqId.auditRequestId, phase: 'accepted', outcome: 'recall-requested' }
   if (!proof.commit(audit)) return { status: 503, response: {}, auditRefused: true }
@@ -217,6 +206,42 @@ export async function heldRecall(d: HeldDeps, proof: DeferredOwnerProof, f: Reco
   return await forward(d, target.row, { do: 'recall', session: id, said, speaker, ...(by !== undefined ? { by } : {}) }, requestId, browser, audit, proof, ({ recalled, replayed, why }) => ({
     ok: true, id, recalled: recalled === true, ...(recalled === true && replayed === true ? { replayed: true } : {}), ...(recalled !== true && why !== undefined ? { why } : {}), request_id: requestId,
   }))
+}
+
+/** What a session in a window of another machine can run on, and what it runs on now. */
+export async function heldModels(d: HeldDeps, proof: DeferredOwnerProof, id: string, requestId: string): Promise<HeldOutcome> {
+  const target = findOpenTo(d, id, 'model')
+  if (!target.ok) { d.auditRefusal(proof, 'model-look', id, requestId, String(target.outcome.response.code)); return target.outcome }
+  const audit = { action: 'model-look', target: id, request_id: requestId }
+  if (!proof.commit(audit)) return { status: 503, response: {}, auditRefused: true }
+  // Chosen in its own list, it stays with this session: no setting of its user's is touched.
+  return await forward(d, target.row, { do: 'models', session: id }, undefined, undefined, audit, proof, ({ current, models }) => ({ ok: true, id, ...(current === undefined ? {} : { current }), models, touches: [] }))
+}
+
+/** Gives a session in a window of another machine a model of its list, with a thinking level. */
+export async function heldModel(d: HeldDeps, proof: DeferredOwnerProof, f: Record<string, unknown>, reqId: ReqIds): Promise<HeldOutcome> {
+  const { id } = f, delegate = proof.delegate ?? { id: null, name: 'browser-owner' }
+  const deny = (status: number, code: string, error: string): HeldOutcome => { d.auditRefusal(proof, 'model', id, reqId.auditRequestId, code); return { status, response: { ok: false, code, error } } }
+  const owned = ownerOnlySpeaker(f.speaker, { delegate, scope: proof.scope, callerTaint: '' })
+  if (!owned.ok) return deny(owned.status, owned.code, owned.error)
+  const { speaker } = owned, choice = choiceIn(f)
+  if ('status' in choice) return deny(choice.status, String(choice.response.code), String(choice.response.error))
+  if (typeof id !== 'string' || !REPORTED_ID_SHAPE.test(id)) return deny(400, 'id', 'id must be the id of a session on another machine (<harness>:<id>)')
+  if (!id.startsWith(`${choice.provider}:`)) return deny(400, 'model', 'provider must be the one that the list of this session names')
+  if (reqId.clientRequestId === undefined) return deny(400, 'request-id', 'choosing a model on another machine needs a request_id: under one number it is done once')
+  const browser = browserIn(f.browser)
+  if (browser === undefined) return deny(400, 'browser', NOT_SAID.browser![1])
+  const requestId = reqId.clientRequestId, { model, reasoningEffort: effort } = choice
+  const key = JSON.stringify([id, model, effort, proof.delegate?.id ?? null, proof.onBehalfOf?.id, proof.onBehalfOf?.name, speaker])
+  return await once(d, d.modelIdem, requestId, key, async () => {
+    const target = findOpenTo(d, id, 'model')
+    if (!target.ok) { d.auditRefusal(proof, 'model', id, reqId.auditRequestId, String(target.outcome.response.code)); return target.outcome }
+    const audit = { action: 'model', target: id, model: modelNow(choice), speaker, browser: browserAudit(browser), request_id: reqId.auditRequestId, phase: 'accepted', outcome: 'model-requested' }
+    if (!proof.commit(audit)) return { status: 503, response: {}, auditRefused: true }
+    return await forward(d, target.row, { do: 'model', session: id, model, ...(effort === undefined ? {} : { effort }), speaker }, requestId, browser, audit, proof, ({ was, current, from }) => ({
+      ok: true, id, ...(was === undefined ? {} : { was }), current, ...(from === undefined ? {} : { from }), request_id: requestId,
+    }))
+  }, () => d.auditRefusal(proof, 'model', id, reqId.auditRequestId, 'request-id-conflict'))
 }
 
 /** An `option` for an approval that a held session waits for, or `answers` to what a session in a window asks its user. */

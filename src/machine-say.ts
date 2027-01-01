@@ -59,6 +59,8 @@ export const NOT_SAID: Readonly<Record<string, readonly [status: number, error: 
   'stop-unconfirmed': [503, 'that machine asked for the end of the turn, but nothing shows yet that it is over'],
   'rename-unconfirmed': [503, 'that machine tried to rename the session, but nothing shows yet that the name changed'],
   'recall-unconfirmed': [503, 'that machine tried to take the words back, but nothing confirms whether they were recalled'],
+  'model-unavailable': [409, 'that session cannot run on this model now, or not with this effort: it keeps the one it had'],
+  'model-unconfirmed': [503, 'that machine chose the model in the window, but nothing shows yet that the session has it'],
   older: [409, 'the a2a-net on that machine is of an earlier release and does not support this'],
   'no-images': [409, 'this session does not accept images'],
   'owner-voice-required': [403, "only the owner's own words may do this"],
@@ -80,9 +82,14 @@ const NO_RECALL: Readonly<Record<string, string>> = {
   dialog: WHY.dialog!,
   access: WHY.access!,
 }
+/** Why the model of a session cannot be chosen from here, where its window does not stand in the way. */
+const NO_MODEL: Readonly<Record<string, string>> = {
+  'no-entry': 'that program leaves no way in from outside to choose the model of this session',
+  older: 'the a2a-net on that machine is of an earlier release and does not support choosing a model',
+}
 /** What a machine says stood in the way, in this host's own words: its own never leave it. Undefined for a code nobody here knows. */
 export function refusedThere(code: unknown, why: unknown): { readonly status: number; readonly code: string; readonly error: string; readonly why?: string } | undefined {
-  const words = code === 'window' ? WHY : code === 'no-stop' ? NO_STOP : code === 'no-recall' ? NO_RECALL : undefined
+  const words = code === 'window' ? WHY : code === 'no-stop' ? NO_STOP : code === 'no-recall' ? NO_RECALL : code === 'no-model' ? NO_MODEL : undefined
   if (words !== undefined) return typeof why === 'string' && Object.hasOwn(words, why) ? { status: 409, code: code as string, error: words[why]!, why } : undefined
   if (typeof code !== 'string' || !Object.hasOwn(NOT_SAID, code)) return undefined
   const [status, error] = NOT_SAID[code]!

@@ -57,8 +57,8 @@ describe('a report', () => {
   })
 
   it('says what can be done with the turn of a session, each way by itself; what is not known is left out', () => {
-    const told = (ways: unknown): unknown => taken(session({ ways })).report.sessions[0]!.ways, ways = { steer: true, queue: true, stop: 'no-server' }
-    expect(told({ ...ways, more: true })).toEqual(ways); expect(told({ ...ways, steer: 1, stop: 'No server' })).toEqual({ queue: true }); for (const bad of [undefined, null, 'x', [], {}, { steer: false }]) expect(told(bad), JSON.stringify(bad)).toBeUndefined()
+    const told = (ways: unknown): unknown => taken(session({ ways })).report.sessions[0]!.ways, ways = { steer: true, queue: true, stop: 'no-server', model: true }
+    expect(told({ ...ways, more: true })).toEqual(ways); expect(told({ ...ways, steer: 1, stop: 'No server', model: 'Not now' })).toEqual({ queue: true }); for (const bad of [undefined, null, 'x', [], {}, { steer: false }]) expect(told(bad), JSON.stringify(bad)).toBeUndefined()
   })
 
   it('takes until when a limit has stopped a session, of no other', () => {
@@ -120,19 +120,21 @@ describe('a report', () => {
 })
 
 describe('what the owner can do from here with the turn of a session elsewhere', () => {
-  const told = (more: object): Parameters<typeof turnWays>[0] => ({ ...session(more), machine: { id: ID, name: 'x', seenAt: T0 }, reporter: 'r', ...more }) as never, all = { steer: true, queue: true, stop: true, recall: true }, held = { folder: '/w', asksFirst: true }
+  const told = (more: object): Parameters<typeof turnWays>[0] => ({ ...session(more), machine: { id: ID, name: 'x', seenAt: T0 }, reporter: 'r', ...more }) as never, all = { steer: true, queue: true, stop: true, recall: true, model: true }, held = { folder: '/w', asksFirst: true }
   it('is told way by way, with the reason where there is none', () => {
-    const both = (why: string): object => ({ steer: why, stop: why, recall: why }), some = { steer: 'no-server', queue: true, stop: 'no-server', recall: 'no-entry' }
+    const both = (why: string): object => ({ steer: why, stop: why, recall: why, model: why }), some = { steer: 'no-server', queue: true, stop: 'no-server', recall: 'no-entry', model: 'dialog' }
     for (const [more, says, does, ways] of [
-      [{ say: true, ways: all }, true, true, all], [{ say: true, ways: some }, true, true, some], [{ say: true, ways: { steer: true, stop: 'no-entry' } }, true, true, { steer: true, stop: 'no-entry', recall: 'older' }],
+      [{ say: true, ways: all }, true, true, all], [{ say: true, ways: some }, true, true, some], [{ say: true, ways: { steer: true, stop: 'no-entry' } }, true, true, { steer: true, stop: 'no-entry', recall: 'older', model: 'older' }],
       // Its machine does not wait here for the one, or for the other.
-      [{ say: true, ways: all }, false, true, { steer: 'lost', queue: 'lost', stop: true, recall: true }], [{ say: true, ways: all }, true, false, { ...all, stop: 'lost', recall: 'lost' }], [{ say: true, ways: some }, false, false, { ...some, queue: 'lost' }],
+      [{ say: true, ways: all }, false, true, { steer: 'lost', queue: 'lost', stop: true, recall: true, model: true }], [{ say: true, ways: all }, true, false, { ...all, stop: 'lost', recall: 'lost', model: 'lost' }], [{ say: true, ways: some }, false, false, { ...some, queue: 'lost' }],
       // Its report program is of an earlier release. It could already end the turns of sessions that were opened from here.
-      [{ say: true }, true, true, both('older')], [{ say: true, ...held }, true, true, { steer: 'no-entry', queue: true, stop: true, recall: 'older' }],
+      [{ say: true }, true, true, both('older')], [{ say: true, ...held }, true, true, { steer: 'no-entry', queue: true, stop: true, recall: 'older', model: 'no-entry' }],
       [{ say: true, ways: all, ambiguous: true }, true, true, both('ambiguous')], [{ say: true, ways: all, state: 'lost' }, true, true, both('lost')], [{ ways: all, mute: 'window' }, true, true, both('window')],
       // What waits for a window that is closed can be taken back all the same.
-      [{ ways: { recall: true }, mute: 'exited' }, true, true, { steer: 'exited', stop: 'exited', recall: true }], [{ ways: { recall: true }, mute: 'exited' }, true, false, { steer: 'exited', stop: 'exited', recall: 'lost' }], [{ mute: 'exited' }, true, true, both('exited')],
-      [{ ways: all }, true, true, { steer: 'off', stop: 'off', recall: true }], [{ ways: { steer: true, stop: true } }, true, true, both('off')], [{ ways: all, state: 'stopped', why: 'dialog' }, true, true, both('dialog')],
+      [{ ways: { recall: true }, mute: 'exited' }, true, true, { ...both('exited'), recall: true }], [{ ways: { recall: true }, mute: 'exited' }, true, false, { ...both('exited'), recall: 'lost' }], [{ mute: 'exited' }, true, true, both('exited')],
+      [{ ways: all }, true, true, { ...both('off'), recall: true }], [{ ways: { steer: true, stop: true } }, true, true, both('off')], [{ ways: all, state: 'stopped', why: 'dialog' }, true, true, both('dialog')],
+      // Only Claude Code has a list of models to choose from, in a window of its own: whatever else stands in the way of the others, they have none.
+      ...[{ harness: 'codex', delivery: 'native' }, { harness: 'antigravity' }, { delivery: 'native' }, held].flatMap(other => [[{ say: true, ways: all, ...other }, true, true, { ...all, model: 'no-entry' }], [{ ways: all, mute: 'exited', ...other }, true, true, { ...both('exited'), recall: true, model: 'no-entry' }]] as const),
     ] as ReadonlyArray<readonly [object, boolean, boolean, object]>) expect(turnWays(told(more), says, does), `${JSON.stringify(more)} ${String(says)} ${String(does)}`).toEqual(ways)
   })
 
@@ -141,9 +143,9 @@ describe('what the owner can do from here with the turn of a session elsewhere',
     const list = (does: boolean, says = true): unknown[] => listUserSessions({
       live: () => false, joined: () => true, archived: () => false, agent: () => undefined, role: () => null, taint: () => {}, idem: new PromptIdempotency(), ids: () => [], name: id => id, team: () => null, reported: () => rows, says: () => says, does: () => does,
     }).sessions.map(row => { expect(row).not.toHaveProperty('ways'); return [row.id.at(-1), row.can, row.cannot] })
-    expect(list(true)).toEqual([['a', ['say', 'steer', 'queue', 'stop', 'recall'], undefined], ['b', ['say', 'queue'], { steer: 'no-server', stop: 'no-server', recall: 'no-entry' }], ['c', [], { steer: 'window', stop: 'window', recall: 'window' }]])
+    expect(list(true)).toEqual([['a', ['say', 'steer', 'queue', 'stop', 'recall', 'model'], undefined], ['b', ['say', 'queue'], { steer: 'no-server', stop: 'no-server', recall: 'no-entry', model: 'older' }], ['c', [], { steer: 'window', stop: 'window', recall: 'window', model: 'window' }]])
     // Nobody there waits for words, or for something to do: what waits until a turn is over has no reason of its own.
-    expect(list(false)[0]).toEqual(['a', ['say', 'steer', 'queue'], { stop: 'lost', recall: 'lost' }]); expect(list(true, false)[0]).toEqual(['a', ['stop', 'recall'], { steer: 'lost' }])
+    expect(list(false)[0]).toEqual(['a', ['say', 'steer', 'queue'], { stop: 'lost', recall: 'lost', model: 'lost' }]); expect(list(true, false)[0]).toEqual(['a', ['stop', 'recall', 'model'], { steer: 'lost' }])
   })
 })
 

@@ -11,6 +11,7 @@ import { createHash } from 'node:crypto'
 import { closeSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { zstdDecompressSync } from 'node:zlib'
+import { choiceSaid, effortsOf, modelOf } from './claude-models.ts'
 import type { IndexedEvents } from './session-events.ts'
 import { questionLine } from './owner-asks.ts'
 import { chatReader } from './session-chat-log.ts'
@@ -113,8 +114,8 @@ export type LogReader = (line: string, at: number) => {
   /** A tool's result; before it in the log the calls the tool made while it ran, as a run of code does; and where it `began`: all by the tool's own call. */
   readonly within?: { readonly tool: unknown; readonly call?: Block; readonly began?: true }
 }
-/** `choice`: the model with its effort, which are chosen together. */
-type Tells = { readonly choice?: { readonly model: unknown; readonly effort?: unknown } | undefined; readonly used?: unknown; readonly window?: unknown; readonly todos?: unknown }
+/** `choice`: the model with its effort, which belong together; `model`, `level`: either of them alone, chosen anew after that. */
+type Tells = { readonly choice?: { readonly model: unknown; readonly effort?: unknown } | undefined; readonly model?: unknown; readonly level?: unknown; readonly used?: unknown; readonly window?: unknown; readonly todos?: unknown }
 /** The lines of a log from the last to the first, each with the place it begins at. */
 export type LinesBack = Iterable<{ readonly text: string; readonly at: number }>
 
@@ -142,6 +143,14 @@ export function standing(value: unknown): Standing {
     ...(count(used) ? { context: { used, ...(count(window) ? { window } : {}) } } : {}), ...(list.length > 0 ? { todos: list } : {}),
     ...(typeof objective === 'string' && objective.trim() !== '' ? { goal: { ...word('id', id, 128), objective: objective.slice(0, GOAL_MOST).replace(/[\uD800-\uDBFF]$/, ''), ...(cut === true || objective.length > GOAL_MOST ? { cut: true } : {}) } } : {}),
   }
+}
+/**
+ * The model and the effort by now, each as it was chosen last. An effort that was chosen stays with whatever model comes after it, and one that nobody chose goes with its model. Where
+ * the model has no such effort (`auto` is none either) the next answer says which it is.
+ */
+function byNow({ choice, model, level }: Tells): { readonly model: unknown; readonly effort: unknown } {
+  const last = object(choice), its = model ?? last.model
+  return { model: its, effort: level === undefined ? (its === last.model ? last.effort : undefined) : effortsOf(String(its)).find(({ id }) => id === level)?.id }
 }
 const withBlocks = (event: PageEvent, content: readonly Block[]): PageEvent => ({
   ...event, data: event.type === 'user/message' ? { ...event.data, content } : { ...event.data, message: { ...object(event.data.message), content } },
@@ -185,12 +194,12 @@ function wholePage(lines: LinesBack, read: LogReader, asked: EventsAsked): Event
   const page = (next?: number): EventsPage => ({
     events: back.reverse().map(({ event, calls, short }) => calls.length === 0 && short === undefined ? event : { ...event, data: { ...event.data, calls: calls.reverse(), ...(short ? { callsCut: true } : {}) } }),
     ...(next !== undefined ? { next } : {}), ...(steps > 0 ? { steps } : {}),
-    ...(asked.before === undefined ? { now: standing({ ...object(told.choice), context: told, todos: told.todos }) } : {}),
+    ...(asked.before === undefined ? { now: standing({ ...byNow(told), context: told, todos: told.todos }) } : {}),
   })
   for (const { text, at } of lines) {
     const { place, events, tells = {}, within: inner } = read(text, at)
     // What the last line says of it stands.
-    for (const [what, said] of Object.entries(tells)) told[what] ??= said
+    for (const [what, said] of Object.entries(tells)) if ((what !== 'model' && what !== 'level') || told.choice === undefined) told[what] ??= said
     // What stands at the place asked for or after it was read only to get there: it is not what this page costs.
     if (asked.before !== undefined && place !== undefined && place >= asked.before) continue
     if (inner?.began === true) open.delete(inner.tool)
@@ -412,7 +421,7 @@ export function readEventsPage(value: unknown): EventsPage | undefined {
       const { type, seq } = event, data = object(event.data), message = object(data.message), source = object(data.source)
       if (!count(seq)) throw new TypeError('no place')
       const at = { seq, ...counts(event, 'time', 'steps') }
-      if (type === 'user/message') return { type, ...at, data: { content: content(data.content), ...(source.kind === undefined ? {} : { source: { ...words(source, 'kind'), ...saidBy(source.speaker, source.request_id) } }) } }
+      if (type === 'user/message') return { type, ...at, data: { content: content(data.content), ...(source.kind === undefined ? {} : { source: { ...words(source, 'kind'), ...(source.command === true ? { command: true } : {}), ...saidBy(source.speaker, source.request_id) } }) } }
       if (type === 'assistant/message') return { type, ...at, data: { message: { role: 'assistant', content: content(message.content) } } }
       if (type === 'tool/result') return { type, ...at, data: { message: { role: 'tool', ...words(message, 'toolCallId'), ...(message.isError === true ? { isError: true } : {}), content: content(message.content) } } }
       throw new TypeError('no event')
@@ -657,6 +666,13 @@ export function dshLast(from: IndexedEvents | string, most: number, ms = Infinit
 }
 
 type EventsOf = (row: Record<string, unknown>, at: number) => readonly PageEvent[]
+/** What a command in Claude Code, or a line for the shell, leaves in its log, without the marks and the colours around it: the words it was typed in, or those that its user was `told`. */
+function commandIn(text: string): { readonly words: string; readonly told: boolean } | undefined {
+  const of = (mark: string): string => new RegExp(`<${mark}>([^]*?)</${mark}>`).exec(text)?.[1] ?? ''
+  if (/^<(local-command|bash)-std(out|err)>/.test(text)) return { words: [...text.matchAll(/<((?:local-command|bash)-std(?:out|err))>([^]*?)<\/\1>/g)].map(([, , words = '']) => words).join('\n').replace(/\x1b\[[0-9;]*m/g, '').trim(), told: true }
+  if (text.startsWith('<bash-input>')) return { words: `!${of('bash-input')}`, told: false }
+  return /^<command-(name|message)>/.test(text) ? { words: `${of('command-name')} ${of('command-args')}`.trim(), told: false } : undefined
+}
 const claudeCodeEvents: EventsOf = (row, at) => {
   // What comes while the session is at work waits for it, and stands in the log in a form of its own.
   const waited = row.type === 'attachment' && object(row.attachment).type === 'queued_command' ? object(row.attachment) : undefined
@@ -671,14 +687,15 @@ const claudeCodeEvents: EventsOf = (row, at) => {
   }
   const results = parts.filter(part => part.type === 'tool_result'), said = blocks(parts.filter(part => part.type !== 'tool_result'))
   const { origin, isMeta } = waited ?? row, { kind } = object(origin)
-  // Where it put the pictures of the row before, said to the model: the pictures themselves stand in that row.
-  if (isMeta === true && said.length > 0 && said.every(({ text }) => typeof text === 'string' && text.startsWith('[Image: source: '))) return []
+  // Where it put the pictures of the row before, or that a command comes next, said to the model: the pictures themselves stand in that row, the command in its own.
+  if (isMeta === true && said.length > 0 && said.every(({ text }) => typeof text === 'string' && /^(\[Image: source: |<local-command-caveat>)/.test(text))) return []
   // What a plan brings is marked as the host's own is, and only its turn says whose it was. That its user ended a turn it says in words nobody typed.
   const from = said.length === 1 && /^\[Request interrupted by user( for tool use)?\]$/.test(String(said[0]!.text)) ? 'host' : kind === 'human' ? 'user' : typeof kind === 'string' ? kind : row.isCompactSummary === true ? 'host' : isMeta !== true ? 'user' : row.turnOrigin === 'scheduled' ? 'schedule' : 'host'
+  const command = from === 'user' && said.length === 1 ? commandIn(String(said[0]!.text)) : undefined, shown = command === undefined ? said : command.words === '' ? [] : [{ type: 'text', text: command.words }]
   return [
     ...results.map((part, n): PageEvent => ({ type: 'tool/result', seq: at + n, ...time, data: { message: { role: 'tool', toolCallId: String(part.tool_use_id), ...(part.is_error === true ? { isError: true } : {}), content: blocks(typeof part.content === 'string' ? [{ type: 'text', text: part.content }] : part.content) } } })),
-    ...(said.length === 0 ? [] : [{ type: 'user/message', seq: at + results.length, ...time,
-      data: { content: said, source: { kind: from } } } satisfies PageEvent]),
+    ...(shown.length === 0 ? [] : [{ type: 'user/message', seq: at + results.length, ...time,
+      data: { content: shown, source: command === undefined ? { kind: from } : command.told ? { kind: 'host' } : { kind: from, command: true } } } satisfies PageEvent]),
   ]
 }
 
@@ -701,12 +718,58 @@ const antigravityEvents: EventsOf = (row, at) => {
 
 const EVENTS_OF: Readonly<Record<string, EventsOf>> = { 'claude-code': claudeCodeEvents, antigravity: antigravityEvents }
 
-/** An answer names its model and says what the conversation takes. Words the program itself puts in the session's mouth name none. */
+/**
+ * An answer names its model and says what the conversation takes. Words the program itself puts in the session's mouth name none. When its user has chosen another model or level the
+ * program says so in a row of its own, before the next answer.
+ */
 const claudeCodeTells = (row: Record<string, unknown>): Tells => {
   const { model, usage, content } = object(row.message)
+  if (row.type === 'user' && row.isSidechain !== true && typeof content === 'string') {
+    const { name, effort } = choiceSaid(/^<local-command-stdout>((?:Set|Effort) .*?)(?:\n[^]*)?<\/local-command-stdout>$/.exec(content.replace(/\x1b\[[0-9;]*m/g, ''))?.[1] ?? '') ?? {}
+    return { ...(name === undefined ? {} : { model: modelOf(name) }), ...(effort === undefined ? {} : { level: effort }) }
+  }
   if (row.type !== 'assistant' || row.isSidechain === true || model === '<synthetic>') return {}
   const list = (Array.isArray(content) ? content : []).map(object).find(part => part.name === 'TodoWrite')
   return { choice: { model, effort: row.effort }, used: sum(object(usage), 'input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens', 'output_tokens'), todos: object(list?.input).todos }
+}
+/** A model and an effort that were chosen in the window of a Claude Code session. At work nothing in its log says so. */
+export interface Chosen {
+  readonly model: unknown; readonly effort?: unknown
+  /** Somebody named the effort: it does not just come with the model. */
+  readonly named?: boolean
+  /** The place in the log from which on this counts. */
+  readonly from: number
+  /** Whether its user has said something since, and whether an answer was made with this model. */
+  readonly said?: boolean; readonly took?: boolean
+}
+/**
+ * What stands of such a choice by now, with what its user has changed of it since, for the next time. Nothing once the answers say more: one to words that came after it, or one that was
+ * made with another model after this one had answered. Until then they may still be made with what it had before.
+ */
+export function choiceSince(path: string, { from, ...chosen }: Chosen): Chosen | undefined {
+  const rows: Array<Record<string, unknown>> = []
+  let end: number | undefined
+  for (const { text, at } of plainLinesBack(path)) {
+    const row = rowOf(text)
+    // The last line may be in the middle of being written.
+    end ??= Object.keys(row).length === 0 ? at : at + Buffer.byteLength(text) + 1
+    if (at < from) break
+    rows.push(row)
+  }
+  let { model, effort, named = false, said = false, took = false } = chosen
+  for (const row of rows.reverse()) {
+    const { choice, model: other, level } = claudeCodeTells(row)
+    if (choice !== undefined) {
+      if (said || (took && choice.model !== model)) return undefined
+      took ||= choice.model === model
+    } else if (other !== undefined || level !== undefined) {
+      took &&= (other ?? model) === model;
+      ({ model, effort } = byNow({ choice: { model, effort }, model: other, level: level ?? (named ? effort : undefined) }))
+      named = effort !== undefined && (named || level !== undefined)
+    }
+    said ||= row.type === 'user' && claudeCodeEvents(row, 0).some(({ type, data }) => type === 'user/message' && object(data.source).kind !== 'host')
+  }
+  return { model, effort, named, said, took, from: end ?? from }
 }
 /** Its models have the effort in their name. */
 const antigravityTells = (row: Record<string, unknown>): Tells => {
