@@ -70,7 +70,7 @@ function file(bytes: Buffer) {
 
 export class DiskNode {
   readonly #policy: Policy
-  // Recovery runs once, before the first mutation and before this node can have any in-flight saves.
+  // Keep successful startup. A failed check must not block the next independent mutation.
   readonly #startup = new Map<string, Promise<void>>()
   readonly #closeCheck = new CloseCheck()
   readonly #repaired = new Set<string>()
@@ -270,7 +270,8 @@ export class DiskNode {
           && (!main || !!main.roster(team)) && !!this.#policy.members(team, who)?.includes(caller)
       }
       const args = { team, members, admitted, main, publisher: who, track: trackEdit(directory, who, action, inbound), ...binding }
-      let ready = this.#startup.get(directory.toLowerCase())
+      const key = directory.toLowerCase()
+      let ready = this.#startup.get(key)
       if (!ready) {
         const exists = existsSync(directory)
         if (act === 'look' && !exists) {
@@ -289,10 +290,13 @@ export class DiskNode {
               await disk.recover()
             } else await TeamDisk.create(args)
           })()
-          this.#startup.set(directory.toLowerCase(), ready)
+          this.#startup.set(key, ready)
         }
       }
-      await ready
+      try { await ready } catch (error) {
+        if (this.#startup.get(key) === ready) this.#startup.delete(key)
+        throw error
+      }
       const disk = await TeamDisk.connect(args)
       const member = disk.forMember(caller)
       const remote = inbound && disk.authority(caller, inbound.site)

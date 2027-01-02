@@ -5,6 +5,7 @@ import type { IncomingMessage } from 'node:http'
 import { browserOwnerProof } from '../../src/superagent/host/owner-proof.ts'
 import { diskMainOwner, localOwnerId, type DiskOwnerAction } from '../../src/faces/disk-main.ts'
 import { existsSync, linkSync, statSync, mkdirSync, readFileSync, writeFileSync, unlinkSync, readdirSync } from 'node:fs'
+import * as fsPromises from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -479,6 +480,33 @@ describe('team main publication', () => {
     expect(contents(latest.path, 'mine')).toBe('v2')
     await ok(c, 'close', { work: latest.work })
     expect(world.spaces.size).toBe(0)
+  })
+
+  it('recovers on the next mutation after a failed startup repair without restarting or replaying', async () => {
+    const p = await publish(a, await write(a, 'edit/note', 'remember'))
+    const record = join(directory, 'main', 'proposals', p.proposal + '.json')
+    const part = record + '.' + 'a'.repeat(32) + '.part'
+    const original = readFileSync(record)
+    linkSync(record, part)
+    node = start()
+    const remove = vi.spyOn(fsPromises, 'unlink').mockRejectedValueOnce(Object.assign(Error('test lock'), { code: 'EBUSY' }))
+    try {
+      const failed = await ask(b, 'write', { at: 'other/unpublished', text: 'blocked', ifVersion: null })
+      expect(failed).toMatchObject({ ok: false, code: 'unresolved' })
+      expect(remove.mock.calls).toEqual([[part]])
+      expect(statSync(record).nlink).toBe(2)
+      expect(count()).toBe(1)
+      expect(await ask(c, 'review')).toMatchObject({ ok: false, code: 'unavailable' })
+      expect(remove).toHaveBeenCalledTimes(1)
+    } finally { remove.mockRestore() }
+    expect(await accept(p.proposal)).toMatchObject({ state: 'accepted', proposal: p.proposal })
+    expect(existsSync(part)).toBe(false)
+    expect(readFileSync(record)).toEqual(original)
+    expect(statSync(record).nlink).toBe(1)
+    expect(count()).toBe(2)
+    expect((await ok(c, 'review', { view: 'history' })).revision).toBe(1)
+    await expect(write(b, 'other/unpublished', 'new request')).resolves.toMatchObject({ ok: true })
+    expect(count()).toBe(3)
   })
 
   it('repairs an interrupted record installation on restart without touching unrelated partial records', async () => {
