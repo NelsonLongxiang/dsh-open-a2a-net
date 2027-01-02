@@ -117,7 +117,8 @@ export function peerDirectoryRows(card: A2aPeerCard, peer: string, includeCanvas
     // A foreign canvas-shaped claim cannot masquerade as a session. A valid
     // own-zone session stays visible even if its zone ends in /canvas.
     if (!sessionAliasAllowed(card, entry.team)) continue
-    rows.push({ ...((card.capabilities as {canvasMemberProvenance?:unknown})?.canvasMemberProvenance===true && qualifiedSessionMember(entry.team,card.publicKey) ? {memberRef:qualifiedSessionMember(entry.team,card.publicKey)} : {}), team: entry.team, session: card.session, name: entry.name, description: entry.description, origin, via: peer, /* a client says it of itself, a session runs in its host's */ harness: CLI_HANDLE_RE.test(entry.team) ? entry.harness : harness, ...(entry.workspace !== undefined ? { workspace: entry.workspace } : {}), ...(legacy ? { legacy } : {}) })
+    const ownerRef = qualifiedSessionMember(entry.team, card.publicKey)
+    rows.push({ ...(ownerRef !== undefined ? { ownerRef } : {}), ...((card.capabilities as {canvasMemberProvenance?:unknown})?.canvasMemberProvenance===true && qualifiedSessionMember(entry.team,card.publicKey) ? {memberRef:qualifiedSessionMember(entry.team,card.publicKey)} : {}), team: entry.team, session: card.session, name: entry.name, description: entry.description, origin, via: peer, /* a client says it of itself, a session runs in its host's */ harness: CLI_HANDLE_RE.test(entry.team) ? entry.harness : harness, ...(entry.offline === true ? { offline: true } : {}), ...(entry.workspace !== undefined ? { workspace: entry.workspace } : {}), ...(legacy ? { legacy } : {}) })
   }
   const publishedSessions = new Set((card.sessionTeams ?? []).map(entry => entry.team))
   if (includeCanvas) for (const entry of advertisedCanvasTeams(card)) {

@@ -54,6 +54,8 @@ export interface CliDeposit {
   readonly expiresAt: number
   /** When the identity signed its last publish, by its own clock; absent from an older client. */
   readonly signedAt?: number
+  /** The session it speaks for, by its id on the owner's list, as its last publish said. Told to this host alone: it stands in no card. */
+  readonly session?: string
   /**
    * gh#47 tombstone: set when the deposit expired — the row stays (offline)
    * so the directory/board keeps the member visible and team refs never
@@ -265,6 +267,9 @@ export const cliDepositActionPayload = (action: 'inbox' | 'revoke' | 'publish', 
     ? JSON.stringify(['a2a-cli-inbox/2', handle, ts, afterSeq])
     : JSON.stringify([`a2a-cli-${action}`, handle, ts])
 
+/** What an identity signs beside its publish to say which session it speaks for: a card is public, and whoever has one could say it otherwise. */
+export const cliSessionPayload = (handle: string, ts: number, session: string): string => JSON.stringify(['a2a-cli-session', handle, ts, session])
+
 /**
  * Extract the SPKI public key (base64) for a deposited handle (live or offline tombstone),
  * also supporting partial test doubles that expose only `get()`.
@@ -289,10 +294,14 @@ export function verifyCliDepositAction(
   q: { action: 'inbox' | 'revoke' | 'publish'; handle: string; ts: number; sig: string; afterSeq?: number },
   now: number,
 ): boolean {
+  return signedJustNow(publicKeySpkiBase64, q, cliDepositActionPayload(q.action, q.handle, q.ts, q.afterSeq), now)
+}
+
+const signedJustNow = (publicKeySpkiBase64: string | undefined, q: { readonly handle: string; readonly ts: number; readonly sig: string }, payload: string, now: number): boolean => {
   if (publicKeySpkiBase64 === undefined || publicKeySpkiBase64 === '' || q.handle === '' || !Number.isFinite(q.ts) || Math.abs(now - q.ts) > ADMISSION_QUERY_WINDOW_MS || q.sig === '') return false
   try {
     const publicKey = createPublicKey({ key: Buffer.from(publicKeySpkiBase64, 'base64'), format: 'der', type: 'spki' })
-    return verify(null, Buffer.from(cliDepositActionPayload(q.action, q.handle, q.ts, q.afterSeq)), publicKey, Buffer.from(q.sig, 'base64'))
+    return verify(null, Buffer.from(payload), publicKey, Buffer.from(q.sig, 'base64'))
   } catch {
     return false
   }
@@ -401,8 +410,11 @@ export class CliDepositStore {
     else this.persist()
   }
 
-  /** Deposit (or refresh) one CLI card. TTL is clamped to the 4h ruling. */
-  deposit(cardJson: string, signedAt = 0): { ok: true; handle: string; expiresAt: number } | { ok: false; error: string } {
+  /**
+   * Deposit (or refresh) one CLI card. TTL is clamped to the 4h ruling.
+   * @param its - the session the identity speaks for now, and its signature of that; without a good one the deposit names none.
+   */
+  deposit(cardJson: string, signedAt = 0, its: { readonly session?: unknown; readonly sig?: unknown } = {}): { ok: true; handle: string; expiresAt: number } | { ok: false; error: string } {
     let parsed: unknown
     try {
       parsed = JSON.parse(cardJson)
@@ -431,7 +443,9 @@ export class CliDepositStore {
     // the card — same handle, same key, back online.
     // A clock far from ours says nothing: kept, it would hold up what this identity signs once its clock is right.
     const signed = Math.max(prior?.signedAt ?? 0, Math.abs(at - signedAt) <= ADMISSION_QUERY_WINDOW_MS ? signedAt : 0)
-    const row: CliDeposit = { handle, name, cardJson, depositedAt: at, expiresAt: at + ttl, ...(signed > 0 ? { signedAt: signed } : {}) }
+    const { session, sig } = its
+    const speaks = typeof session === 'string' && session.length <= 200 && typeof sig === 'string' && !this.publishedSince(handle, signedAt) && signedJustNow(verdict.card.publicKey, { handle, ts: signedAt, sig }, cliSessionPayload(handle, signedAt, session), at)
+    const row: CliDeposit = { handle, name, cardJson, depositedAt: at, expiresAt: at + ttl, ...(signed > 0 ? { signedAt: signed } : {}), ...(speaks ? { session } : {}) }
     this.deposits.set(handle, row)
     this.pruneTombstones()
     this.requestPersist()
@@ -489,19 +503,24 @@ export class CliDepositStore {
    */
   directoryRows(): Array<{ team: string; name: string; description: string; offline: boolean; harness?: string }> {
     this.sweep()
-    const rows = [...this.deposits.values()]
-      .map(row => row.expiresAt <= this.now()
-        ? (row.expiredAt === undefined ? this.markExpired(row) : row)
-        : row)
-    return rows.map(row => ({
-      team: row.handle,
-      name: row.name,
-      description: row.expiredAt !== undefined
+    return this.seats().map(({ handle, name, harness, offline }) => ({
+      team: handle,
+      name,
+      description: offline
         ? 'cli — offline (deposit expired; re-publish to return)'
         : 'cli — deposited identity (no wake; mailbox)',
-      offline: row.expiredAt !== undefined,
-      harness: harnessIn(row.cardJson),
+      offline,
+      harness,
     }))
+  }
+
+  /** Who is deposited here, also those that are offline, each with the session it speaks for. Only a look: nothing is marked and nothing written. */
+  seats(): Array<{ readonly handle: string; readonly name: string; readonly harness?: string; readonly session?: string; readonly offline: boolean }> {
+    const now = this.now()
+    return [...this.deposits.values()].map(({ handle, name, cardJson, session, expiredAt, expiresAt }) => {
+      const harness = harnessIn(cardJson)
+      return { handle, name, ...(harness !== undefined ? { harness } : {}), ...(session !== undefined ? { session } : {}), offline: expiredAt !== undefined || expiresAt <= now }
+    })
   }
 
   /**

@@ -735,6 +735,30 @@ describe('a2a-net CLI: inbox --wait', () => {
     expect(caps().at(-1)?.piSeat).toBeUndefined()
   })
 
+  it('a publish tells the home in which session it was called, signed beside the card; a renewal from elsewhere says it again, one from another session the new one', async () => {
+    if (!existsSync(join(process.cwd(), 'lib', 'card.js'))) return
+    const host = await mailHost(), HOME = tmpHomeDir(), base = { HOME, A2A_CLI_HOME: HOME, A2A_HOME: host.url, A2A_HARNESS: 'claude-code' }; expect((await runCli(['init', 'scout', '--uuid', '0123456789abcdef'], base)).code).toBe(0)
+    const key = createPublicKey(createPrivateKey((JSON.parse(readFileSync(join(HOME, 'cli.json'), 'utf8')) as { privateKeyPem: string }).privateKeyPem))
+    const says = async (args: string[], env: Record<string, string>): Promise<string | undefined> => {
+      expect((await runCli(['publish', ...args], { ...base, ...env })).code).toBe(0); const { ts, session, session_sig: sig, card } = host.seen.filter(r => r.body.action === 'publish').at(-1)!.body as { ts: number; session?: string; session_sig?: string; card: string }
+      expect(card).not.toContain('claude-code:'); if (session === undefined) { expect(sig).toBeUndefined(); return undefined }
+      expect(edVerify(null, Buffer.from(JSON.stringify(['a2a-cli-session', 'scout/0123456789abcdef', ts, session])), key, Buffer.from(sig!, 'base64'))).toBe(true); return session
+    }
+    const ONE = { CLAUDE_CODE_SESSION_ID: 'one' }, TWO = { CLAUDE_CODE_SESSION_ID: 'two' }
+    expect(await says([], {})).toBeUndefined(); expect(await says(['--renew'], ONE)).toBe('claude-code:one'); expect(await says(['--renew'], {})).toBe('claude-code:one')
+    expect(await says(['--renew'], TWO)).toBe('claude-code:two'); expect(await says(['--renew'], { CODEX_THREAD_ID: 'three' })).toBe('claude-code:two')
+    // An explicit publish says what is so where it is called.
+    expect(await says([], ONE)).toBe('claude-code:one'); expect(await says([], {})).toBeUndefined(); expect(await says(['--renew'], {})).toBeUndefined()
+  })
+
+  it.each([{ CLAUDE_CODE_SESSION_ID: 'one' }, {}])('an identity that never published owes what each of its renewals says, in a shell with %j', async env => {
+    if (!existsSync(join(process.cwd(), 'lib', 'card.js'))) return
+    const host = await mailHost(), HOME = tmpHomeDir(), shell = { HOME, A2A_CLI_HOME: HOME, A2A_HOME: host.url, A2A_HARNESS: 'claude-code', ...env }; await runCli(['init', 'scout', '--uuid', '0123456789abcdef'], shell)
+    for (const more of [['--owes'], [], ['--owes'], ['--declare', 'teamRoster']]) expect((await runCli(['publish', '--renew', ...more], shell)).code).toBe(0)
+    const said = host.seen.filter(r => r.body.action === 'publish').map(r => { const { owes, teamRoster } = (JSON.parse(String(r.body.card)) as { capabilities: { owes?: boolean; teamRoster?: boolean } }).capabilities; return [owes, teamRoster, r.body.session] })
+    const its = 'CLAUDE_CODE_SESSION_ID' in env ? 'claude-code:one' : undefined; expect(said).toEqual([[true, undefined, its], [undefined, undefined, its], [true, undefined, its], [undefined, true, its]])
+  })
+
   /** A host that answers the inbox read with the given statuses in turn, then with real mail. */
   async function flakyMailHost(statuses: Array<{ status: number; body: unknown }>) {
     const replies = [...statuses]

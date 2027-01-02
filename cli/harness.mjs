@@ -18,6 +18,9 @@ const SIGNS = {
   dsh: ['DSH_SESSION_ID'],
 }
 
+/** The variable that names the session a command runs in, for the harnesses whose sessions stand on the owner's list as `<harness>:<its number>`. */
+const SESSION = { 'claude-code': 'CLAUDE_CODE_SESSION_ID', codex: 'CODEX_THREAD_ID' }
+
 /** Other names of the same harness, so that a list of agents shows one. */
 export const ALSO = {
   claude: 'claude-code', agy: 'antigravity', gemini: 'gemini-cli', 'cursor-cli': 'cursor', 'copilot-cli': 'copilot',
@@ -31,6 +34,12 @@ export const HARNESS_IDS = [...Object.keys(SIGNS), 'script']
 export function harnessId(text) {
   const id = String(text ?? '').trim().toLowerCase()
   return !/^[a-z0-9][a-z0-9-]{0,31}$/.test(id) ? undefined : Object.hasOwn(ALSO, id) ? ALSO[id] : id
+}
+
+/** The session of that harness in which this environment stands, by its id on the owner's list; undefined when nothing says. */
+export function sessionIn(harness, env) {
+  const number = env[SESSION[harness]] ?? ''
+  return /^[\w-]{1,128}$/.test(number) ? `${harness}:${number}` : undefined
 }
 
 /**

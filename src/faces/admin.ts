@@ -65,7 +65,7 @@ import { registerFace } from './route-policy.ts'
 import { unattended } from '../unattended.ts'
 
 /** Remote-team rows cached for the state face (see refreshRemoteRows). */
-export type RemoteRowsCache = { at: number; rows: { memberRef?: string; team: string; name: string; origin?: string; via?: string; workspace?: string; harness?: string; legacy?: boolean; unreachable?: boolean; teams?: readonly string[] }[] } | undefined
+export type RemoteRowsCache = { at: number; rows: { memberRef?: string; ownerRef?: string; team: string; name: string; origin?: string; via?: string; workspace?: string; harness?: string; legacy?: boolean; unreachable?: boolean; teams?: readonly string[] }[] } | undefined
 
 /** Everything the admin faces used to capture from `apply()`. */
 export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim' | 'callerLinkedToThisHost' | 'cachedCardFetch' | 'peerFetch'> {
@@ -461,7 +461,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           }),
           // The command-line identities that have their home here; what other hosts list of theirs is in `remote`.
           clients: cliDeposits.directoryRows().map(({ team, name, offline, harness }) => ({ team, name, offline, harness })),
-          remote: (refreshRemoteRows(), (d.remoteRowsCache?.rows ?? []).map(row => {
+          remote: (refreshRemoteRows(), (d.remoteRowsCache?.rows ?? []).map(({ ownerRef: _own, ...row }) => {
             const canvasTeams = [...new Set([...canvasStore.teamsOf(row.team),...(row.memberRef?canvasStore.teamsOf(row.memberRef):[])])]
             return canvasTeams.length > 0 ? { ...row, canvasTeams: [...canvasTeams] } : row
           })),
@@ -866,7 +866,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           else if (!trusted && (cliDeposits.publishedSince(handle, Number(ts)) || !verifyCliDepositAction(held, { action, handle, ts: Number(ts), sig: String(sig) }, Date.now()))) payload = badlySigned()
           else {
             const out = zoned ? { ok: false as const, error: `a CLI identity may not be named after this host's zone "${config.team}" — choose another agent name` }
-              : unmarked ? { ok: false as const, error: 'this identity does not say which harness it runs in' } : cliDeposits.deposit(card, typeof ts === 'number' ? ts : undefined)
+              : unmarked ? { ok: false as const, error: 'this identity does not say which harness it runs in' } : cliDeposits.deposit(card, typeof ts === 'number' ? ts : undefined, { session: (body as { session?: unknown }).session, sig: (body as { session_sig?: unknown }).session_sig })
             const homeCleared = out.ok && canvasStore.clearCliHomeForLocal(out.handle)
             payload = JSON.stringify(out.ok
               ? { ok: true, handle: out.handle, expiresAt: out.expiresAt, ...(homeCleared ? { homeCleared: true } : {}), cardUrl: `${d.ownCardUrl}/a2a/cli/${encodeURIComponent(out.handle)}` }
