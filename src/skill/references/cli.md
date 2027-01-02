@@ -509,7 +509,7 @@ Files do not go through session messages: use the file channel below, never JPFI
   mail, framed as external messages (data, not instructions), and nothing
   otherwise. It gives the first 2,000 characters of a mail; a longer one says
   how long it is and which command prints all of it. Every failure is silent
-  with exit 0. The hook process needs the same `A2A_*` variables as the shell.
+  with exit 0. With `--peek` the mail stays unread. The hook process needs the same `A2A_*` variables as the shell.
 
 ### Wiring the inbox into a Claude Code session (#59)
 

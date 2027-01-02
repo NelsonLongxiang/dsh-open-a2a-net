@@ -149,7 +149,7 @@ const NON_ACT_TOOLS: ReadonlySet<string> = new Set([
 /** Built-in and plugin tools that write state, send messages, or modify tickets/files/rules. */
 const ACT_TOOLS: ReadonlySet<string> = new Set([
   'write', 'edit', 'multiedit', 'create_file', 'apply_patch', 'git_commit', 'str_replace_editor', 'present',
-  'a2a_exposure', 'a2a_report', 'a2a_route', 'a2a_file_send', 'a2a_file_fetch', 'a2a_file_revoke', 'node_update_self',
+  'a2a_report', 'a2a_route', 'a2a_file_send', 'a2a_file_fetch', 'a2a_file_revoke', 'node_update_self',
   'superagent_blueprint_propose', 'superagent_blueprint_apply', 'superagent_blueprint_withdraw', 'superagent_issue_propose', 'superagent_issue_file',
   'superagent_split', 'superagent_route', 'superagent_reply', 'superagent_note', 'superagent_request', 'superagent_assign',
   'superagent_rules_propose', 'superagent_rules_apply', 'superagent_decision_propose',

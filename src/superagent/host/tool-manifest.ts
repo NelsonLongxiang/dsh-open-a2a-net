@@ -14,8 +14,8 @@ import { TEAM_TOOLS, blockableTool, roleToolRefusal, type Role } from './role-to
 export const A2A_DISPATCH_CONTRACT = 'a2a-tools/1' as const
 /** Candidate single-entry tool name (#909 §2.1). */
 export const A2A_ROOT_TOOL_NAME = 'a2a' as const
-/** Local manifest revision pinned to the 48-tool baseline documented in docs/design/909-a2a-tool-progressive-disclosure.md. */
-export const A2A_MANIFEST_REVISION = '2026-12-04-48' as const
+/** Local manifest revision of the 47 tools; it began with the 48 of docs/design/909-a2a-tool-progressive-disclosure.md. */
+export const A2A_MANIFEST_REVISION = '2027-01-03-47' as const
 
 /** Hard payload budgets from #909 §2.1 & §4.3. */
 export const A2A_BUDGETS = Object.freeze({
@@ -104,7 +104,7 @@ function entry(
 }
 
 /**
- * Closed 48-entry canonical manifest matching Appendix A of docs/design/909-a2a-tool-progressive-disclosure.md.
+ * Closed 47-entry canonical manifest: Appendix A of docs/design/909-a2a-tool-progressive-disclosure.md without `a2a_exposure`.
  * No dynamic reflection, no fuzzy/prefix/case-insensitive fallback.
  */
 export const A2A_TOOL_MANIFEST: readonly CanonicalActionEntry[] = Object.freeze([
@@ -115,7 +115,6 @@ export const A2A_TOOL_MANIFEST: readonly CanonicalActionEntry[] = Object.freeze(
   entry('a2a_status', 'network', 'status', 's3-core', 'Read host A2A network, peer link, and queue status.'),
   entry('a2a_tasks', 'network', 'tasks', 's3-core', 'List in-flight and recent A2A tasks in the task ledger.'),
   entry('a2a_probe', 'network', 'probe', 's3-core', 'Probe a peer or team reachability and live card state.'),
-  entry('a2a_exposure', 'network', 'exposure', 's3-core', 'Inspect or adjust this session exposure rules.'),
   entry('a2a_report', 'network', 'report', 's3-core', 'Send an A2A progress or formal receipt for an owed task.'),
   entry('a2a_route', 'network', 'route', 's5-high-risk', 'Route a task message to another A2A team or peer.'),
   entry('a2a_task_read', 'network', 'task-read', 's3-core', 'Read details of a single A2A task ledger entry.'),

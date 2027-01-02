@@ -1,16 +1,16 @@
 /**
  * #909 Slice 3f (S3f) — remaining `s3-core` write/side-effect actions on the progressive-disclosure dispatcher:
- * `network/task-read` (`a2a_task_read`), `network/exposure` (`a2a_exposure`), `network/report` (`a2a_report`),
+ * `network/task-read` (`a2a_task_read`), `network/report` (`a2a_report`),
  * `builder/issue-propose` (`superagent_issue_propose`), and `builder/issue-file` (`superagent_issue_file`).
  *
- * Paired with wiring S3c (`file-dispatch.ts`: `file/fetch`, `file/grants`, `file/revoke`), this completes all 16
+ * Paired with wiring S3c (`file-dispatch.ts`: `file/fetch`, `file/grants`, `file/revoke`), this completes all 15
  * `s3-core` wave actions on `A2aToolDispatcher` behind `superagentProgressiveDisclosure` (default `false`).
  *
  * Each canonical action delegates directly to the already-registered legacy tool's `execute` under the same
  * capability id so legacy and root paths cannot drift apart; `ctx.signal` is forwarded untouched so cancellation
  * on `builder/issue-file` (and `file/fetch`) matches direct legacy calls identically. `peerContent` marking comes
  * strictly from `A2A_TOOL_MANIFEST` via the dispatcher (`network/task-read` is `remote-capable` -> `a2aPeerContent: true`;
- * the other four are `local`).
+ * the other three are `local`).
  *
  * Opt-in only behind `superagentProgressiveDisclosure` (default `false`).
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/core-write-dispatch
@@ -21,14 +21,12 @@ import type { RegisteredLegacyTool } from './ticket-dispatch.ts'
 
 export const CORE_WRITE_PILOT_ACTIONS = [
   ['network', 'task-read'],
-  ['network', 'exposure'],
   ['network', 'report'],
   ['builder', 'issue-propose'],
   ['builder', 'issue-file'],
 ] as const
 export type CoreWriteKey =
   | 'network/task-read'
-  | 'network/exposure'
   | 'network/report'
   | 'builder/issue-propose'
   | 'builder/issue-file'
@@ -48,18 +46,6 @@ export const CORE_WRITE_ACTION_HELP: Readonly<Record<CoreWriteKey, ActionHelpSpe
     preconditions: ['Only the session the task was delivered to may read its body.'],
     sideEffects: 'Marks the inbound task delivery as consumed; result counts as peer content.',
     example: { task_id: 'direct-0123456789ab' },
-  }),
-  'network/exposure': Object.freeze({
-    summary: 'Set this joined session\'s network exposure tier (linked floor or voluntary opt-up fleet).',
-    requiredParams: ['tier'],
-    paramsSchema: {
-      type: 'object',
-      properties: { tier: { type: 'string', enum: ['linked', 'fleet'] } },
-      required: ['tier'],
-    },
-    preconditions: ['Session must be joined to the A2A network.'],
-    sideEffects: 'Updates this session\'s persisted exposure tier.',
-    example: { tier: 'linked' },
   }),
   'network/report': Object.freeze({
     summary: 'Report a one-way status message to this host\'s A2A reports ring (exempt from join gate; rate-limited 1/30s, <=4000 chars).',
@@ -134,7 +120,7 @@ function wrap(key: CoreWriteKey, raw: unknown): EnrolledHandlerResult {
   }
 }
 
-/** Enroll the five remaining `s3-core` actions from already-registered legacy tools. */
+/** Enroll the four remaining `s3-core` actions from already-registered legacy tools. */
 export function enrollCoreWritePilot(
   dispatcher: A2aToolDispatcher,
   lookup: (capabilityId: string) => RegisteredLegacyTool | undefined,

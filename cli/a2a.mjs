@@ -10,7 +10,6 @@
  *   a2a tasks     ↔ a2a_tasks      账本三层：pending/dead/archived
  *   a2a probe     ↔ a2a_probe      可达性：peer 评分/链接/验证状态
  *   a2a tell-host                  投给宿主进程队信箱的单向消息（与 a2a_report 的报告环不是一回事）
- *   a2a exposure  ↔ a2a_exposure   会话暴露档 —— CLI 无会话面，见 N/A 说明
  *   入队 —— 名册自入队已退役（2026-11-18）；CLI 以「拉卡入队」
  *                                  等价：属主把 CLI 成员卡拖进 canvas 队
  *   a2a skills    （插件面无此工具）加载本机技能目录并输出
@@ -98,7 +97,7 @@ route:    async by default (delivered + task id; the receipt comes to 'a2a inbox
 inbox:    bare 'inbox' lists the whole mailbox (newest first, the host keeps 64; mail it pushed out is counted)
           --task ID     one read of retained mail matching task_id or receipt_for; leaves the cursor alone
           --new         only mail newer than the local cursor (~/.a2a/inbox.cursor), then advance it
-          --peek        with --new: show unread mail without advancing the cursor
+          --peek        with --new, --wait or --hook: show unread mail without advancing the cursor
           --wait        block until unread mail arrives, print it and exit 0; exit 3 on --timeout
                         (default 30m; --interval polls, default 15s; --renew re-publishes an expiring deposit)
           --hook        for a Claude Code hook: unread mail as hookSpecificOutput.additionalContext JSON,
@@ -433,7 +432,6 @@ const TOOL_CATALOG = [
   ['a2a_tasks', '账本三层对账：pending（欠回执）/dead（超期）/archived（已结算）'],
   ['a2a_task_read', '按任务号读回投递给本会话的任务原文（只限接收会话；CLI 的原文本就在 inbox 里）'],
   ['a2a_probe', '探活整个 tracked fleet 或单 peer：可达性+往返延迟+失败原因'],
-  ['a2a_exposure', '设本会话的网络可见档：linked（下限）/fleet（自愿上调）'],
   ['a2a_file_send', '把文件暂存在本宿主并授权给目标队，只路由一条引用消息（字节不进消息）'],
   ['a2a_file_fetch', '按引用从暂存宿主拉取文件，核对大小与 sha256 后落到 a2a-inbox/'],
   ['a2a_file_grants', '列出自己发出、仍有效的文件授权（是否已被取走、所属任务）及暂存区占用与上限'],
@@ -454,7 +452,6 @@ function printAlignment() {
     ['a2a tell-host', '（无对应工具）', '投给宿主进程队信箱的单向消息；a2a_report 写的是宿主的报告环，二者不同'],
     ['a2a file send/fetch', 'a2a_file_send/fetch', '文件通道（CLI 只能从自己的 home 宿主拉取）'],
     ['a2a file grants/revoke', 'a2a_file_grants/revoke', '管理自己在 home 宿主上的文件授权（签名证明身份）'],
-    ['（N/A）', 'a2a_exposure', '暴露档是会话面概念——CLI 无会话；户口即其可见性'],
     ['a2a skills', '（插件无）', '加载本机技能目录输出（CLI 专有）'],
     ['a2a init/publish/inbox/revoke/tools', '（插件无）', '户口制自有：建钥/落户/收信箱/撤户/本表'],
   ]
@@ -2597,7 +2594,7 @@ async function cmdInbox() {
     if (unread.length === 0 && lost === 0) return
     const event = typeof input.hook_event_name === 'string' ? input.hook_event_name : 'PostToolUse'
     console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: event, additionalContext: hookContext(handle, unread, lost) } }))
-    writeCursor(handle, unread, cursor, box, lost)
+    if (!has('--peek')) writeCursor(handle, unread, cursor, box, lost)
     return
   }
   if (has('--wait')) {

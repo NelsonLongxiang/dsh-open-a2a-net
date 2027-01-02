@@ -632,6 +632,8 @@ describe('a2a-net CLI: inbox --hook', () => {
     const quiet = await runCli(['inbox', '--hook'], env, CLI, JSON.stringify({ hook_event_name: 'UserPromptSubmit' }))
     expect(quiet).toMatchObject({ code: 0, stdout: '' })
     host.mail.push({ at: Date.UTC(2026, 9, 24, 12), from: 'cargo/22222222', text: 'please review PR 37' })
+    // Only looked at: it is unread still.
+    expect((await runCli(['inbox', '--hook', '--peek'], env, CLI, '{}')).stdout).toContain('please review PR 37')
     const out = await runCli(['inbox', '--hook'], env, CLI, JSON.stringify({ hook_event_name: 'UserPromptSubmit' }))
     expect(out.code).toBe(0)
     const parsed = JSON.parse(out.stdout) as { hookSpecificOutput: { hookEventName: string; additionalContext: string } }

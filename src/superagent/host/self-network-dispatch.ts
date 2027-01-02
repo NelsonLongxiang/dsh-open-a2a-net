@@ -11,7 +11,7 @@
  * consumed => resend the original text once" branch in reconciliation reminders. Making it side-effect free would change
  * delivery semantics, so it belongs with the write actions rather than being silently dropped here.
  *
- * Left for later slices: `network/exposure` (it can change exposure rules), `network/report` (it sends receipts),
+ * Left for later slices: `network/report` (it sends receipts),
  * `network/route` (s5-high-risk) and `network/task-read` (writes the ledger, see above). Nothing calls
  * `enrollSelfNetworkPilot` by default; like S1/S2 it is opt-in until the owner picks the switch-over version.
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/self-network-dispatch

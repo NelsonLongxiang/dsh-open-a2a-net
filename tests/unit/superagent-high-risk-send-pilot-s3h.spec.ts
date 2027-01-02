@@ -4,7 +4,7 @@
  * `file/send` / `a2a_file_send`) on `A2aToolDispatcher` behind `superagentProgressiveDisclosure` (default OFF).
  *
  * Verifies:
- *  - `network/*` (8/8) and `file/*` (4/4) reach 100% manifest coverage in `PILOT_ALIASES`;
+ *  - `network/*` (7/7) and `file/*` (4/4) reach 100% manifest coverage in `PILOT_ALIASES`;
  *  - switch OFF preserves full `a2a_route` & `a2a_file_send` descriptions; switch ON cuts them by ≥80% to ≤58-char aliases;
  *  - real `createActTools().registerRoute()` equivalence: remote reply (`a2aPeerContent: true`), same-host `LOCAL_ROUTE`
  *    (`a2aPeerContent: false`), a refusal by this host (`code: -32000`), `AbortSignal`
@@ -24,7 +24,6 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import { BlobStore } from '../../src/blob-store.ts'
-import { ExposureStore } from '../../src/exposure-store.ts'
 import { JoinedSessions } from '../../src/joined-store.ts'
 import { LOCAL_ROUTE } from '../../src/node-self.ts'
 import { ActionJournal } from '../../src/superagent/host/action-identity.ts'
@@ -72,7 +71,7 @@ const caller = (
 })
 
 describe('#909 S3h network/route & file/send — manifest accounting, budgets, and switch discipline', () => {
-  it('completes 8/8 network/* and 4/4 file/* manifest coverage in PILOT_ALIASES and stays within A2A_BUDGETS', () => {
+  it('completes 7/7 network/* and 4/4 file/* manifest coverage in PILOT_ALIASES and stays within A2A_BUDGETS', () => {
     expect(HIGH_RISK_SEND_PILOT_ACTIONS).toEqual([
       ['network', 'route'],
       ['file', 'send'],
@@ -96,7 +95,7 @@ describe('#909 S3h network/route & file/send — manifest accounting, budgets, a
     expect(() => highRiskSendCapabilityId('network', 'teams')).toThrow(/not an S3h high-risk send action/)
 
     const networkEntries = A2A_TOOL_MANIFEST.filter(e => e.domain === 'network')
-    expect(networkEntries).toHaveLength(8)
+    expect(networkEntries).toHaveLength(7)
     for (const item of networkEntries) {
       expect(PILOT_ALIASES.has(item.capabilityId), `network/${item.action}`).toBe(true)
     }
@@ -127,7 +126,6 @@ describe('#909 S3h network/route & file/send — manifest accounting, budgets, a
         logger: { info: () => {}, warn: () => {}, error: () => {} } as never,
         sessionNodes: new Map(),
         joinedSessions: new JoinedSessions(join(dir, 'joined.json')),
-        exposureStore: new ExposureStore(join(dir, 'exposure.json')),
         reportRing: [],
         recordTeamAudit: () => {},
         a2aJoinGateRefusal: () => {},
@@ -193,7 +191,6 @@ describe('#909 S3h network/route & file/send — real tool equivalence, taint, r
       logger: { info: () => {}, warn: () => {}, error: () => {} } as never,
       sessionNodes: new Map(),
       joinedSessions: new JoinedSessions(join(dir, 'joined.json')),
-      exposureStore: new ExposureStore(join(dir, 'exposure.json')),
       reportRing: [],
       recordTeamAudit: () => {},
       a2aJoinGateRefusal: () => {},
@@ -399,7 +396,6 @@ describe('#909 S3h network/route & file/send — real tool equivalence, taint, r
       logger: { info: () => {}, warn: () => {}, error: () => {} } as never,
       sessionNodes: new Map(),
       joinedSessions: new JoinedSessions(join(dir, 'joined.json')),
-      exposureStore: new ExposureStore(join(dir, 'exposure.json')),
       reportRing: [],
       recordTeamAudit: () => {},
       a2aJoinGateRefusal: () => {},
@@ -530,7 +526,6 @@ describe('#909 S3h network/route & file/send — real tool equivalence, taint, r
       logger: { info: () => {}, warn: () => {}, error: () => {} } as never,
       sessionNodes: new Map(),
       joinedSessions: new JoinedSessions(join(dir, 'joined-fail.json')),
-      exposureStore: new ExposureStore(join(dir, 'exposure-fail.json')),
       reportRing: [],
       recordTeamAudit: () => {},
       a2aJoinGateRefusal: () => {},

@@ -30,7 +30,6 @@ function mountReportHarness() {
     logger: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} } as never,
     sessionNodes: new Map(),
     joinedSessions: { has: () => false } as never,
-    exposureStore: { setTier: () => {} } as never,
     reportRing,
     recordTeamAudit: (action, team, id, ok, reason) => { audits.push({ action, team, id, ok, reason }) },
     a2aJoinGateRefusal: () => {},

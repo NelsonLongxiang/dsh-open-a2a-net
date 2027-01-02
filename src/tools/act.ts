@@ -1,6 +1,6 @@
 /**
  * The action-plane model tools (gh#77 B3-W): team_join / team_leave /
- * exposure / report / route-shell moved verbatim out of apply() in
+ * report / route-shell moved verbatim out of apply() in
  * src/index.ts. Registration order is preserved by the caller invoking each
  * registrar at the original tool position; routeTrunk stays in index.ts (the
  * quick-dispatch control route shares it) and arrives as a dep, and so do
@@ -15,7 +15,6 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Config } from '../index.ts'
 import type { A2aRouteResult } from '../types.ts'
 import { peerContentMeta, routeAnswer } from '../node-self.ts'
-import type { ExposureStore } from '../exposure-store.ts'
 import type { JoinedSessions } from '../joined-store.ts'
 import type { DescriptionAlias } from '../superagent/host/tool-manifest.ts'
 
@@ -42,7 +41,6 @@ export interface ActToolsDeps {
   readonly config: Config
   readonly logger: ReturnType<Context['logger']>
   readonly joinedSessions: JoinedSessions
-  readonly exposureStore: ExposureStore
   readonly reportRing: { at: number; level: 'info' | 'warning' | 'error'; message: string; session: string; task?: string }[]
   readonly recordTeamAudit: (action: 'join' | 'leave' | 'archive-prune' | 'agent-less', team: string, id: string, ok: boolean, reason?: string) => void
   readonly id8: (id: string) => string
@@ -103,7 +101,7 @@ function pruneReportDedup(
 export function createActTools(deps: ActToolsDeps) {
   const {
     ctx, config, logger, joinedSessions,
-    exposureStore, reportRing, recordTeamAudit,
+    reportRing, recordTeamAudit,
     id8, routeTrunk,
   } = deps
   const alias: DescriptionAlias = deps.alias ?? ((_id, full) => full)
@@ -115,66 +113,6 @@ export function createActTools(deps: ActToolsDeps) {
   const reportLoopCooldown = new Map<string, number>()
 
   // A team is a canvas team, composed by the owner on the board or by the team builder's blueprints (roster teams are removed).
-
-  function registerExposure(): void {
-    ctx.tools.register(defineTool({
-      name: 'a2a_exposure',
-      description: alias(
-        'a2a_exposure',
-        '#19 exposure tiers: set THIS session\'s network visibility. \'linked\' (the default '
-        + 'floor) — visible to linked callers per the card-face link gate; \'fleet\' — a voluntary '
-        + 'opt-UP making the session\'s team visible to any fleet peer. Members may raise and lower '
-        + 'their own tier freely; nothing exists below linked (no private tier in v1), and group '
-        + 'visibility always derives from the strictest member (no group knobs). Requires the '
-        + 'session to be joined to the network.',
-      ),
-      parameters: {
-        tier: { type: 'string', enum: ['linked', 'fleet'], required: true, description: 'The exposure tier to set for this session.' },
-      },
-      output: {
-        schema: {
-          type: 'object',
-          additionalProperties: false,
-          properties: {
-            ok: { type: 'boolean', required: true },
-            id: { type: 'string' },
-            tier: { type: 'string' },
-            error: { type: 'string', description: 'Refusal reason when ok is false (not joined, or no agent context).' },
-            next: { type: 'string', description: 'One actionable next step when ok is false (#282).' },
-          },
-        },
-        render: (_args, value) => [{
-          type: 'text',
-          text: value.ok === true
-            ? `Session ${String(value.id)} exposure tier set to ${String(value.tier)}`
-            : `Exposure refused: ${String(value.error)}${typeof value.next === 'string' && value.next.trim() !== '' ? `\nNext: ${value.next.trim()}` : ''}`,
-        }],
-      },
-      presentCall: () => ({ card: 'generic', title: 'A2A exposure tier', kind: 'other', rawInput: null }),
-      execute: async (args, exec): Promise<{ ok: boolean; id?: string; tier?: string; error?: string; next?: string }> => {
-        const agent = exec.agent
-        if (agent === undefined) {
-          return {
-            ok: false,
-            error: 'no agent context — the exposure tier is a per-session fact; call from a session',
-            next: 'call a2a_exposure from inside a joined session rather than a host-level context',
-          }
-        }
-        const id = String(agent.id)
-        if (!joinedSessions.has(id)) {
-          return {
-            ok: false,
-            error: 'session is not joined to the A2A network — join first (the sidebar control or the host join route)',
-            next: 'join this session via the A2A sidebar control or POST /__dsh_a2a/join, then retry a2a_exposure',
-          }
-        }
-        const tier = args.tier === 'fleet' ? 'fleet' : 'linked'
-        exposureStore.setTier(id, tier)
-        logger.info(`a2a: ${id8(id)} exposure tier -> ${tier}`)
-        return { ok: true, id, tier }
-      },
-    }))
-  }
 
   function registerReport(): void {
     ctx.tools.register(defineTool({
@@ -316,7 +254,6 @@ export function createActTools(deps: ActToolsDeps) {
   }
 
   return {
-    registerExposure,
     registerReport,
     registerRoute,
     reportDedupStats: (): { readonly loopEntries: number; readonly lastAtEntries: number; readonly cooldownEntries: number } => ({
