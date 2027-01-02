@@ -293,6 +293,17 @@ export function interruptedReturnedBatch(events: IndexedEvents, nextTurn: readon
   return classifyReturnedBatch(scanInterruptedClaims(events), nextTurn)
 }
 
+/**
+ * Puts words back into a session's queue, behind what waits there, and begins a turn with them when it is at rest.
+ * @param wake - whether to begin one; what is not woken for waits there as said.
+ */
+export function putBack(agent: Agent, messages: readonly UserMessage[], wake: boolean, taint?: () => void): void {
+  for (const message of messages) if (!pendingMessage(agent, String(message.id))) agent.inbox.append('next-turn', message)
+  if (!wake || readSeatStatus(agent) !== 'idle') return
+  const woke = wakeQueuedTurn(agent, messages.some(isRelayMessage) ? taint : undefined)
+  if (!woke.ok && woke.code !== 'running') throw new Error(woke.error)
+}
+
 /** Outcome of checking and optionally resuming a session whose last turn ended before `step/start`. */
 export type InterruptedResumeOutcome =
   | { readonly ok: true; readonly woken: true; readonly ids: readonly string[]; readonly attempts: number }

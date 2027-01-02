@@ -1587,7 +1587,7 @@ export class SuperagentHost {
   /** #965 T08: host-issued local message ids bound to the exact `{ ticketId, run }` delivered by the host (consumed once on inbox claim). */
   private readonly deliveredMessageRuns = new Map<string, { readonly ticketId: string; readonly run: string }>()
   /** #965 T08: per-turn execution runs bound strictly by `(sessionId, turn)` from host-recognized inbox claims (never crosses turns). */
-  private readonly turnRuns = new Map<string, Map<number, { readonly ticketId: string; readonly run: string }>>()
+  private readonly turnRuns = new Map<string, Map<number, { readonly ticketId: string; readonly run: string; readonly messageId?: string | undefined }>>()
   /** #965 T08: latest claimed runtime turn number per session (cleared only when that exact turn settles). */
   private readonly openTurns = new Map<string, number>()
   /** #965 T08: turns announced by `agent/turn-stopping` awaiting their paired `agent/status(idle)`. */
@@ -1674,7 +1674,7 @@ export class SuperagentHost {
     }
   }
 
-  private turnMapOf(sessionId: string): Map<number, { readonly ticketId: string; readonly run: string }> {
+  private turnMapOf(sessionId: string): Map<number, { readonly ticketId: string; readonly run: string; readonly messageId?: string | undefined }> {
     let map = this.turnRuns.get(sessionId)
     if (map === undefined) {
       map = new Map()
@@ -1719,6 +1719,11 @@ export class SuperagentHost {
     if (this.deliveredMessageRuns.size > 2048) {
       this.deliveredMessageRuns.delete(this.deliveredMessageRuns.keys().next().value!)
     }
+  }
+
+  /** Whether a message to a session is a run's, what a ticket says to its member: it waits, or the turn that is open took it. */
+  carriesRun(sessionId: string, messageId: string): boolean {
+    return this.deliveredMessageRuns.has(`${sessionId}\u0000${messageId}`) || this.turnRuns.get(sessionId)?.get(this.openTurns.get(sessionId) ?? -1)?.messageId === messageId
   }
 
   /** #965 T08: record the exact runtime turn number announced by `agent/turn-stopping` before `agent/status(idle)`. */
@@ -1915,7 +1920,7 @@ export class SuperagentHost {
       }
       if (key !== undefined && delivered !== undefined) {
         this.deliveredMessageRuns.delete(key)
-        map.set(numbered, delivered)
+        map.set(numbered, { ...delivered, messageId })
         if (map.size > 64) map.delete(map.keys().next().value!)
         this.memberEvent(sessionId, 'read', delivered.run)
         return
