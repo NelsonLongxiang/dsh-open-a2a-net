@@ -1,6 +1,6 @@
 import type { IncomingMessage } from 'node:http'
 
-const ACTIONS = ['state.read', 'session.list', 'session.report', 'session.read', 'session.files', 'session.handed', 'session.prompt', 'session.owner-voice', 'session.owner-deputy', 'session.stop', 'session.queue', 'session.reset', 'session.model', 'member.accept', 'team.read', 'decision.decide', 'deliverable.score', 'lesson.read', 'builder.read', 'builder.request', 'builder.review', 'builder.withdraw'] as const
+const ACTIONS = ['state.read', 'session.list', 'session.report', 'session.read', 'session.files', 'disk.read', 'session.handed', 'terminal.read', 'session.prompt', 'session.owner-voice', 'session.owner-deputy', 'session.stop', 'session.queue', 'session.reset', 'session.model', 'member.accept', 'team.read', 'decision.decide', 'deliverable.score', 'lesson.read', 'builder.read', 'builder.request', 'builder.review', 'builder.withdraw'] as const
 export const DESK_NAME_RE = /^[a-z0-9-]{1,32}$/
 export const DESK_ASK_PREFIX = 'desk.ask:'
 export type DeskAskAction = `${typeof DESK_ASK_PREFIX}${string}`
@@ -49,6 +49,12 @@ const routes = new Map<string, OwnerAction>([
   ['GET /__dsh_a2a/user/session/templates', 'session.read'],
   ['GET /__dsh_a2a/user/session/files', 'session.files'],
   ['GET /__dsh_a2a/user/session/file', 'session.files'],
+  ['GET /__dsh_a2a/user/terminals', 'terminal.read'],
+  ['GET /__dsh_a2a/user/terminal/screen', 'terminal.read'],
+  ['GET /__dsh_a2a/user/terminal/ledger', 'terminal.read'],
+  ['GET /__dsh_a2a/user/disks', 'disk.read'],
+  ['GET /__dsh_a2a/user/disk', 'disk.read'],
+  ['GET /__dsh_a2a/user/disk/file', 'disk.read'],
   ['POST /__dsh_a2a/user/session/prompt', 'session.prompt'],
   ['POST /__dsh_a2a/user/session/image', 'session.owner-voice'],
   ['POST /__dsh_a2a/user/session/answer', 'session.owner-voice'],
@@ -80,7 +86,7 @@ const routes = new Map<string, OwnerAction>([
   ['POST /__dsh_a2a/superagent/deliverables', 'deliverable.score'],
 ])
 
-// POST /a2a/terminal intentionally has no owner-delegate action. A signed team member
+// POST /a2a/terminal and /a2a/terminal/peer intentionally have no owner-delegate action. A signed team member
 // must be admitted by the terminal's own host, even when a delegate can prompt a session.
 /** Read-only view of all mapped owner-scope routes (`METHOD /path` -> `OwnerAction`), shared with tests so new routes are automatically covered. */
 export const OWNER_SCOPE_ROUTES: ReadonlyMap<string, OwnerAction> = routes
@@ -102,6 +108,7 @@ const PROMPT_ACTIONS: readonly OwnerAction[] = ['session.prompt', 'session.owner
 const ANSWER_ACTIONS: readonly OwnerAction[] = ['session.prompt', 'session.owner-voice']
 
 /** The actions that open a route's door: one, or any of those the body may ask for; none for an unmapped route. */
+// POST /a2a/disk and /a2a/disk-sync never map to a delegated owner action. A member signs the exact request.
 export function ownerRouteActions(req: Partial<Pick<IncomingMessage, 'method' | 'url'>>): readonly OwnerAction[] {
   if (req.method === 'POST' && req.url?.split('?')[0] === '/__dsh_a2a/superagent/builder') return BUILDER_POST_ACTIONS
   const action = ownerRouteAction(req)

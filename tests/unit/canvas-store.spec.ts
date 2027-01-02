@@ -14,6 +14,29 @@ function tmpFile(): string {
 }
 
 describe('CanvasStore', () => {
+  it('keeps explicit team roles through unrelated writes and rollback without inferring either role', () => {
+    const file = tmpFile(), first = 'alpha/0123456789abcdef', lead = 'beta/fedcba9876543210'
+    mkdirSync(join(file, '..'), { recursive: true })
+    writeFileSync(file, JSON.stringify({ teams: [
+      { name: 'one', members: [first, lead], lead, projectOwner: 'named-owner' },
+      { name: 'two', members: [first, lead] },
+      { name: 'three', members: [first], lead, projectOwner: ['coerced'] },
+    ] }))
+    const store = new CanvasStore(file)
+    expect(store.rolesOf('one')).toEqual({ lead, projectOwner: 'named-owner' })
+    expect(store.rolesOf('two')).toEqual({})
+    expect(store.rolesOf('three')).toEqual({})
+    expect(store.rolesOf('unknown')).toBeUndefined()
+    const rollback = store.captureRevokeRollback()
+    store.restoreRevokeRollback(rollback)
+    expect(store.create('four')).toBe('four')
+    const reload = new CanvasStore(file)
+    expect(reload.rolesOf('one')).toEqual({ lead, projectOwner: 'named-owner' })
+    expect(reload.removeMember('one', lead)).toBe(true)
+    expect(reload.rolesOf('one')).toEqual({ projectOwner: 'named-owner' })
+    expect(new CanvasStore(file).rolesOf('one')).toEqual({ projectOwner: 'named-owner' })
+  })
+
   it('creates teams with trimmed names; rejects empty, slash, overlong, and pure-digit names', () => {
     const store = new CanvasStore(tmpFile())
     expect(store.create('  alpha ')).toBe('alpha')

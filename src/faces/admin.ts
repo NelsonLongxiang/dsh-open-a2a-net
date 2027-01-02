@@ -75,6 +75,7 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   readonly home: string
   readonly session: string
   readonly lanIp: string
+  readonly diskOwnerAction?: import('./disk-main.ts').DiskOwnerAction
   readonly PLUGIN_VERSION: string
   /** index.ts's `import.meta.url` — the base the asset roots resolve against. */
   readonly indexUrl: string
@@ -388,6 +389,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
               id: `${canvasTeamOf(name)}@${d.ownCanvasFingerprint}`,
               // #953: the display label, when the owner set one; the name above stays the address.
               ...(canvasStore.labelOf(name) !== undefined ? { label: canvasStore.labelOf(name) } : {}),
+              ...canvasStore.rolesOf?.(name),
               // gh#152: members as the local tiers read them (gh#131). One
               // of this host's own handles renders as the local session it
               // names — join/live facts instead of an opaque remote chip — and
@@ -1192,7 +1194,11 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
         const action = body.action
         let payload: string
         try {
-          if (action === 'confirm-member') {
+          if (action === 'disk-main' && d.diskOwnerAction) {
+            // The disk independently requires the host's browser-owner proof for every request.
+            res.setHeader('Cache-Control', 'no-store')
+            payload = JSON.stringify(await d.diskOwnerAction(req, body))
+          } else if (action === 'confirm-member') {
             const name = typeof body.name === 'string' ? body.name : '', id = typeof body.id === 'string' ? body.id : ''
             const request = body as { replacement?: unknown; peer?: unknown; revision?: unknown; expectedOwner?: unknown }
             const replacement = typeof request.replacement === 'string' ? request.replacement : ''

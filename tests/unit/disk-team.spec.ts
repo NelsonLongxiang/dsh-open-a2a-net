@@ -10,6 +10,8 @@ import { World } from '../fixtures/disk-cli.ts'
 const io = vi.hoisted(() => ({
   world: undefined as World | undefined,
   pending: undefined as string[] | undefined,
+  beforeList: undefined as ((path: string) => void) | undefined,
+  afterListing: undefined as ((path: string) => void) | undefined,
   onRead: undefined as ((path: string) => void) | undefined,
   onWrite: undefined as ((path: string) => void) | undefined,
 }))
@@ -37,7 +39,9 @@ vi.mock('node:fs/promises', async original => {
   return {
     ...real, default: real,
     async readdir(path: string, ...options: never[]) {
+      io.beforeList?.(path)
       const entries = await real.readdir(io.world?.local(path) ?? path, ...options)
+      io.afterListing?.(path)
       const order = io.pending
       if (order && basename(path) === 'pending') entries.sort((a, b) => order.indexOf(a) - order.indexOf(b))
       return entries
@@ -53,7 +57,7 @@ let world: World, config: { directory: string; executable: string; team: string;
 beforeEach(() => {
   const base = mkdtempSync(join(tmpdir(), 'disk-team-'))
   io.world = world = new World(base)
-  io.onRead = io.onWrite = io.pending = undefined
+  io.beforeList = io.afterListing = io.onRead = io.onWrite = io.pending = undefined
   config = { directory: join(base, 'team'), executable: join(base, 'layerfs.exe'), team: 'trial', members: ['alice', 'bob'] }
 })
 
@@ -440,4 +444,193 @@ describe('lost replies and new commands', () => {
       expect(query).toEqual(['commit', 'get', 'team/disk', '--branch', 'v-' + result.attempt, '--attempt', result.attempt])
     }
   })
+})
+
+describe('CLI calls for one staged save', () => {
+  it('checks every word, including both branch origins, the host flags and the exact query', async () => {
+    const alice = (await create()).forMember('alice')
+    const first = await alice.write({ at: 'demo/note', text: 'old', ifVersion: null })
+    const parent = [...world.attempts.values()][0]!.branch
+    const cli = vi.spyOn(world, 'run')
+    const draft = await alice.open({ piece: 'demo' })
+    const source = [...world.spaces.values()][0]!.id
+    fs.writeFileSync(join(draft.path, 'note'), 'new')
+    let staging = ''
+    world.after = (args, response) => {
+      if (args[1] === 'mount') staging = String(response.workspace)
+    }
+    const saved = await alice.save({ work: draft.work, message: '甲 的修改' })
+    const version = [...world.attempts.values()].find(row => row.commit === saved.version)!.branch
+    const attempt = version.slice(2)
+    expect(attempt).toMatch(/^[0-9a-f]{32}$/)
+    expect(staging).toMatch(/^host:[0-9a-f]{64}$/)
+    expect(staging).not.toBe(source)
+    expect(cli.mock.calls.map(([args]) => args)).toEqual([
+      ['branch', 'fork', 'team/disk', 'work-' + draft.work, parent, '--at', first.version, '--detail', '--json'],
+      ['workspace', 'mount', 'team/disk', 'work-' + draft.work, '--host', '--writable', '--detail', '--json'],
+      ['workspace', 'status', source, '--detail', '--json'],
+      ['branch', 'fork', 'team/disk', version, parent, '--at', first.version, '--detail', '--json'],
+      ['workspace', 'mount', 'team/disk', version, '--host', '--volume-only', '--writable', '--detail', '--json'],
+      ['workspace', 'status', source, '--detail', '--json'],
+      ['workspace', 'commit', staging, '--attempt', attempt, '--message', 'disk 甲 的修改', '--detail', '--json'],
+      ['commit', 'get', 'team/disk', '--branch', version, '--attempt', attempt, '--detail', '--json'],
+      ['workspace', 'unmount', staging, '--detail', '--json'],
+    ])
+    await alice.close({ work: draft.work })
+  })
+
+  it('checks an expired commit once on the same live host before publishing, without resubmitting', async () => {
+    const team = await create(), alice = team.forMember('alice')
+    const draft = await alice.open({ piece: 'demo' })
+    fs.writeFileSync(join(draft.path, 'note'), 'saved')
+    let attempt = ''
+    world.after = (a, reply) => {
+      if (a[1] !== 'commit') return
+      attempt = String(reply.attempt)
+      throw Object.assign(Error('deadline'), { code: 'ETIMEDOUT', stderr: '{"error":"Busy"}' })
+    }
+    const saved = await alice.save({ work: draft.work })
+    expect(attempt).toMatch(/^[0-9a-f]{32}$/)
+    expect(world.calls.filter(a => a[0] === 'commit')).toEqual([
+      ['commit', 'get', 'team/disk', '--branch', 'v-' + attempt, '--attempt', attempt],
+    ])
+    expect(saved.version).toBe(world.attempts.get('v-' + attempt + ' ' + attempt)!.commit)
+    expect(await text(alice, 'demo/note')).toBe('saved')
+    expect(await team.recover()).toEqual([])
+    expect(commitCount()).toBe(1)
+    await alice.close({ work: draft.work })
+    expect(drives()).toEqual([])
+  })
+
+  it.each(['absent', 'other branch', 'different base', 'same version', 'two parents', 'lookup timed out'] as const)(
+    'leaves the original intent when the one deadline lookup cannot confirm it: %s', async failure => {
+      const team = await create(), alice = team.forMember('alice')
+      const old = await alice.write({ at: 'demo/note', text: 'old', ifVersion: null })
+      const draft = await alice.open({ piece: 'demo' })
+      fs.writeFileSync(join(draft.path, 'note'), 'new')
+      let attempt = ''
+      const expired = () => { throw Object.assign(Error('deadline'), { code: 'ETIMEDOUT' }) }
+      world.before = a => {
+        if (a[1] === 'commit') {
+          attempt = a[4]!
+          if (failure === 'absent') expired()
+        }
+      }
+      world.after = (a, row) => {
+        if (a[1] === 'commit') expired()
+        if (a[0] !== 'commit') return
+        if (failure === 'lookup timed out') expired()
+        if (failure === 'same version') return { ...row, commit: old.version }
+        if (failure === 'two parents') return { ...row, second_parent: old.version }
+        if (failure === 'different base') return { ...row, parent: '12' + 'a'.repeat(64) }
+        return { ...row, branch: 'someone-else' }
+      }
+      const offset = world.calls.length
+      const outcome = await say(alice.save({ work: draft.work }))
+      expect(outcome).toMatchObject({ code: 'unresolved', last: old.version, attempt })
+      expect(world.calls.slice(offset).filter(a => a[0] === 'commit')).toEqual([
+        ['commit', 'get', 'team/disk', '--branch', 'v-' + attempt, '--attempt', attempt],
+      ])
+      expect(fs.readdirSync(join(config.directory, 'pending'))).toEqual([attempt + '.json'])
+      expect(await text(alice, 'demo/note')).toBe('old')
+      expect(fs.readFileSync(join(draft.path, 'note'), 'utf8')).toBe('new')
+      expect(commitCount()).toBe(2)
+      expect(drives()).toEqual(['work rw'])
+    })
+
+  it.each(['external signal', 'overflow'] as const)('does not parse incomplete output as a refusal: %s', async how => {
+    const alice = (await create()).forMember('alice')
+    world.before = a => {
+      const failure = how === 'external signal' ? { signal: 'SIGTERM', killed: false } : { code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' }
+      if (a[1] === 'fork') throw Object.assign(Error('incomplete'), failure, { stderr: '{"error":"Busy"}' })
+    }
+    await expect(alice.open({ piece: 'demo' })).rejects.toMatchObject({ code: 'unresolved' })
+    expect(world.calls.some(a => a[0] === 'commit')).toBe(false)
+    expect(commitCount()).toBe(0)
+  })
+})
+
+describe('edits between inspection and opening a path', () => {
+  it.each(['unchanged', 'during scan', 'during copy'] as const)('classifies WinFsp EINVAL only with a path change: %s', async when => {
+    const alice = (await create()).forMember('alice')
+    const draft = await alice.open({ piece: 'demo' })
+    const file = join(draft.path, 'note')
+    fs.writeFileSync(file, 'draft')
+    let reads = 0
+    io.onRead = path => {
+      if (path !== file) return
+      if (++reads === 1 && when === 'during copy') return
+      io.onRead = undefined
+      if (when !== 'unchanged') {
+        fs.renameSync(file, file + '.kept')
+        fs.mkdirSync(file)
+      }
+      throw Object.assign(new Error('invalid argument, read'), { code: 'EINVAL', syscall: 'read' })
+    }
+    const answer = await say(alice.save({ work: draft.work }))
+    expect(answer).toMatchObject(when === 'unchanged'
+      ? { name: 'Error', code: 'EINVAL' }
+      : { name: 'DiskError', code: 'dirty', paths: ['note'] })
+    expect(reads).toBe(when === 'during copy' ? 2 : 1)
+    expect(fs.readFileSync(when === 'unchanged' ? file : file + '.kept', 'utf8')).toBe('draft')
+    expect(commitCount()).toBe(0)
+    expect(drives()).toEqual(['work rw'])
+  })
+
+  it.each(['removed', 'now a directory', 'parent replaced', 'moved during copy', 'folder replaced'] as const)(
+    'reports only the affected relative path and never commits: %s', async change => {
+      const team = await create(), alice = team.forMember('alice')
+      const published = await alice.write({ at: 'demo/note', text: 'published', ifVersion: null })
+      const draft = await alice.open({ piece: 'demo' })
+      const dir = join(draft.path, 'folder'), file = join(dir, 'body')
+      fs.mkdirSync(dir)
+      fs.writeFileSync(file, 'draft')
+      const parent = change === 'folder replaced' || change === 'parent replaced'
+      const moved = parent ? dir : file
+      let seen = 0
+      const changePath = (path: string) => {
+        if (path !== moved && (change !== 'parent replaced' || path !== file)) return
+        if (++seen === 1 && change === 'moved during copy') return
+        io.onRead = io.beforeList = undefined
+        fs.renameSync(moved, moved + '.moved')
+        if (parent) fs.writeFileSync(dir, 'now a file')
+        if (change === 'now a directory') fs.mkdirSync(file)
+      }
+      if (change === 'folder replaced') io.beforeList = changePath
+      else io.onRead = changePath
+      const answer = await say(alice.save({ work: draft.work }))
+      expect(seen).toBe(change === 'moved during copy' ? 2 : 1)
+      expect(answer).toMatchObject({
+        name: 'DiskError', code: 'dirty', message: 'dirty', paths: [change === 'folder replaced' ? 'folder' : 'folder/body'],
+      })
+      expect(commitCount()).toBe(1)
+      expect(drives()).toEqual(['work rw'])
+      expect(fs.readdirSync(join(config.directory, 'pending'))).toEqual([])
+      expect(fs.readFileSync(parent ? join(dir + '.moved', 'body') : file + '.moved', 'utf8')).toBe('draft')
+      expect(await text(alice, 'demo/note')).toBe('published')
+      expect(await alice.look({ at: 'demo' })).toMatchObject({ version: published.version })
+    })
+})
+
+it('skips a completed pending record removed after listing while assigning a sequence', async () => {
+  const { History } = await import('../../src/disk/history.ts')
+  const history = new History(config.directory)
+  await fs.promises.mkdir(config.directory)
+  await history.initialize()
+  const proposal = (digit: string) => {
+    const attempt = digit.repeat(32)
+    return { member: 'alice', piece: 'demo', order: 1, previous: null, message: 'saved', attempt,
+      branch: 'v-' + attempt, base: '32' + 'a'.repeat(64), workspace: 'host:' + '1'.repeat(64) }
+  }
+  const one = proposal('1'), two = proposal('2')
+  await history.begin(one)
+  const path = join(config.directory, 'pending', one.attempt + '.json')
+  io.afterListing = folder => {
+    if (folder !== dirname(path)) return
+    io.afterListing = undefined
+    fs.unlinkSync(path)
+  }
+  await history.begin(two)
+  expect(io.afterListing).toBeUndefined()
+  expect(await history.pending()).toEqual([two])
 })

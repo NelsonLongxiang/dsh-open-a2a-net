@@ -45,6 +45,24 @@ describe('disk addresses and mount replies', () => {
     for (const name of ['x'.repeat(21), 'D', 'x-', '-x', '.', '']) expect(() => pieceName(name)).toThrow('invalid')
   })
 
+  it('keeps private WinFsp device paths out of interactive folders and validates staging roots exactly', () => {
+    const pin = { branch: 'v-test', commit: first }
+    const path = '\\\\?\\GLOBALROOT\\Device\\Volume{ABcd1122-1345-abcD-aBcD-0123456789AE}\\'
+    const reply = { ...pin, read_only: true, project: 'team/disk', outcome: 'mounted', path,
+      workspace: 'host:' + '7'.repeat(64) }
+    expect(volume(reply, pin, true, 'internal').path).toBe(path)
+    expect(volume(reply, pin, true, 'recovery').path).toBe(path)
+    expect(volume({ ...reply, path: 'Y:\\' }, pin, true, 'recovery').path).toBe('Y:\\')
+    expect(() => volume(reply, pin, true)).toThrow('unresolved')
+    for (const wrong of ['Y:\\', path + 'files', path.slice(0, -1), path.replace('1345', '134X'),
+      path.replace('Volume', 'Disk'), path.replace('GLOBALROOT', 'other'), '\\\\remote\\share\\', path + '\n']) {
+      expect(() => volume({ ...reply, path: wrong }, pin, true, 'internal')).toThrow('unresolved')
+    }
+    for (const change of [{ commit: next }, { branch: 'other' }, { workspace: 'host:bad' }, { read_only: false }]) {
+      expect(() => volume({ ...reply, ...change }, pin, true, 'internal')).toThrow('unresolved')
+    }
+  })
+
   it('never treats an unrelated drive, a stale version or a host path as the requested volume', () => {
     const pin = { branch: 'v-test', commit: first }
     const value = { ...pin, read_only: true, project: 'team/disk', outcome: 'mounted',
@@ -95,6 +113,30 @@ describe('one saved successor, even in different processes', () => {
     const retained = join(dir, 'conflicts', intent.attempt + '.json')
     expect(JSON.parse(await readFile(retained, 'utf8'))).toEqual({ ...intent, commit: next })
     expect(await store.list()).toEqual([])
+  })
+
+  it('skips torn JSON only while assigning a new sequence, never during recovery', async () => {
+    const dir = home(), store = new History(dir)
+    await store.initialize()
+    const torn = proposal(1, null), valid = proposal(1, null)
+    const path = join(dir, 'pending', torn.attempt + '.json')
+    await writeFile(path, '{"attempt":')
+    await store.begin(valid)
+    const record = JSON.parse(await readFile(join(dir, 'pending', valid.attempt + '.json'), 'utf8'))
+    expect(record.sequence).toBe(1)
+    await expect(new History(dir).pending()).rejects.toBeInstanceOf(SyntaxError)
+    expect(await readFile(path, 'utf8')).toBe('{"attempt":')
+  })
+
+  it.each([-1, 1.5, Number.MAX_SAFE_INTEGER + 1, null])('rejects an invalid pending sequence %s', async sequence => {
+    const dir = home(), store = new History(dir)
+    await store.initialize()
+    const corrupt = proposal(1, null)
+    const file = corrupt.attempt + '.json'
+    await writeFile(join(dir, 'pending', file), JSON.stringify({ ...corrupt, sequence }))
+    await expect(store.begin(proposal(1, null))).rejects.toMatchObject({ code: 'unresolved' })
+    await expect(store.pending()).rejects.toMatchObject({ code: 'unresolved' })
+    expect(await readdir(join(dir, 'pending'))).toEqual([file])
   })
 
   it('orders pending saves across restarts, including an older record without a sequence', async () => {

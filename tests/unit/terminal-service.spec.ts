@@ -421,6 +421,110 @@ describe('idle keyboard handoff', () => {
   })
 })
 
+describe('resuming a shared screen', () => {
+  it('follows a half written line and older pages in order without duplicating the boundary', async () => {
+    const f = setup()
+    let history = 'first\n进度 1'
+    f.bash.read.mockImplementation(async (offset, count) => {
+      const lines = history.split('\n'), end = lines.length - offset
+      const slice = lines.slice(Math.max(0, end - count), end)
+      return { text: slice.join('\n'), totalLines: lines.length, lineBegin: offset, lineEnd: offset + slice.length, truncated: false }
+    })
+    await f.start({ next: B })
+    const read = async (after?: string) => {
+      const reply = await f.call(B, 'read', { after, count: 2 })
+      expect(reply.ok).toBe(true)
+      return (reply as { screen: { text: string; cursor: string; more?: boolean; gap?: boolean } }).screen
+    }
+    const first = await read()
+    expect(first.cursor).toEqual(expect.any(String))
+    expect((await read(first.cursor)).text).toBe('')
+    history += '0%\n第二行\n\nfour\nfive\nsix🎯'
+    let next = await read(first.cursor)
+    expect(next.more).toBe(true)
+    let received = first.text + next.text
+    for (let i = 0; next.more && i < 6; i++) {
+      next = await read(next.cursor)
+      received += next.text
+    }
+    expect(received).toBe(history)
+    expect((await read(next.cursor)).text).toBe('')
+    const taken = await f.call(B, 'take', { epoch: 1 }) as { screen: { cursor: string } }
+    history += '\ncontinued'
+    expect((await read(taken.screen.cursor)).text).toBe('\ncontinued')
+    await f.call(B, 'stop')
+    expect((await read(taken.screen.cursor)).text).toBe('\ncontinued')
+    expect(readFileSync(f.ledger).includes('进度')).toBe(false)
+  })
+
+  it('resumes while new lines arrive between every size probe and page read', async () => {
+    const f = setup()
+    const lines = ['anchor']
+    let growing = false
+    f.bash.read.mockImplementation(async (offset, count) => {
+      if (growing) lines.push('new-' + lines.length)
+      const end = lines.length - offset
+      const page = lines.slice(Math.max(0, end - count), end)
+      return { text: page.join('\n'), totalLines: lines.length, lineBegin: offset, lineEnd: offset + page.length, truncated: false }
+    })
+    await f.start()
+    const read = async (after?: string) => (await f.call(B, 'read', { after, count: 5 }) as {
+      screen: { text: string; cursor: string; more?: boolean; gap?: boolean }
+    }).screen
+    let page = await read()
+    let content = page.text
+    lines.push(...Array.from({ length: 24 }, (_, i) => 'old-' + i))
+    growing = true
+    for (let i = 0; i < 18; i++) {
+      page = await read(page.cursor)
+      expect(page.gap).toBeUndefined()
+      expect(page.text.split('\n').length - 1).toBeLessThanOrEqual(5)
+      content += page.text
+      if (!page.more) break
+    }
+    expect(content).toBe(lines.join('\n'))
+  })
+
+  it('reports a gap for trimmed, changed or unrelated screens and rejects ambiguous cursors', async () => {
+    const f = setup()
+    await f.start()
+    const { screen: { cursor } } = await f.call(A, 'read') as { screen: { cursor: string } }
+    expect(cursor).toEqual(expect.any(String))
+    const resume = () => f.call(A, 'read', { after: cursor })
+    f.screen.truncated = true
+    expect(await resume()).toMatchObject({ screen: { gap: true, text: '' } })
+    f.screen.truncated = false
+    f.screen.text = 'replaced line of the same size'
+    expect(await resume()).toMatchObject({ screen: { gap: true, text: '' } })
+    f.screen.text = 'private_output_1788'
+    await f.start()
+    expect(await resume()).toMatchObject({ screen: { gap: true, text: '' } })
+    for (const extra of [{ after: cursor, offset: 0 }, { after: 'malformed' }, { check: 'malformed' }]) {
+      expect(parseAction({ act: 'read', address: f.address(), requestId: randomUUID(), ...extra })).toBeUndefined()
+    }
+  })
+
+  it('checks my receipt at this address, not someone else’s or another terminal’s', async () => {
+    const f = setup()
+    await f.start()
+    const check = randomUUID(), text = 'one secret input'
+    const input = { requestId: check, epoch: 1, seq: 1, text }
+    const probe = (actor = A) => f.call(actor, 'read', { check })
+    expect(await probe()).toMatchObject({ receipt: { outcome: 'not-recorded' } })
+    await f.call(A, 'type', input)
+    expect(await probe()).toMatchObject({ nextSeq: 2, receipt: { act: 'type', outcome: 'sent', epoch: 1, seq: 1 } })
+    expect(JSON.stringify(await probe())).not.toContain(text)
+    expect(await probe(B)).toMatchObject({ receipt: { outcome: 'not-recorded' } })
+    await f.call(A, 'type', input)
+    expect(f.bash.send).toHaveBeenCalledTimes(1)
+    await f.call(A, 'stop')
+    await f.restart()
+    expect(await probe()).toMatchObject({ running: false, receipt: { outcome: 'sent' } })
+    await f.start()
+    expect(await probe()).toMatchObject({ receipt: { outcome: 'not-recorded' } })
+  })
+})
+
 describe('on-demand audit and end-of-life', () => {
   it('stores only lengths and fixed summaries including errors, and never repeats an uncertain send', async () => {
     const f = setup()

@@ -78,6 +78,22 @@ describe('#1450 the declared host policy does not open a face (real server, real
   beforeEach(() => { vi.stubGlobal('WebSocket', function throwOnSocket() { throw new Error('the decentralized client opens no socket') }) })
   afterEach(() => { vi.unstubAllGlobals() })
 
+  it('does not register a disk route on an ordinary host, even with its owner key', async () => {
+    const node = await mount()
+    try {
+      const res = await fetch(node.baseUrl + '/a2a/disk', {
+        method: 'POST', headers: { 'X-API-Key': 'sekrit', 'Content-Type': 'application/json' }, body: '{}',
+      })
+      expect(res.status).toBe(404)
+      expect(await res.text()).not.toContain('published identity')
+      const link = await fetch(node.baseUrl + '/a2a/disk-sync', {
+        method: 'POST', headers: { 'X-API-Key': 'sekrit', 'Content-Type': 'application/json' }, body: '{}',
+      })
+      expect(link.status).toBe(404)
+      expect(await link.text()).not.toContain('published identity')
+    } finally { await node.dispose() }
+  })
+
   describe('the owner plane still needs the key', () => {
     for (const path of ['/__dsh_a2a/state', '/__dsh_a2a/user/sessions', '/__dsh_a2a/nodes']) {
       it(`${path}: no key is 401 naming the key, and a wrong key is 401`, async () => {
@@ -117,11 +133,14 @@ describe('#1450 the declared host policy does not open a face (real server, real
   describe('the signed host-to-host faces refuse what they always refused', () => {
     it('shared terminals have no route by default and never admit control keys or owner delegates alone', async () => {
       const path = '/a2a/terminal'
+      const peer = path + '/peer'
       const dshHome = tmpHome()
       expect(ownerRouteActions({ method: 'POST', url: path })).toEqual([])
+      expect(ownerRouteActions({ method: 'POST', url: peer })).toEqual([])
       const off = await mount({ dshHome })
       try {
         expect((await fetch(off.baseUrl + path, { method: 'POST' })).status).toBe(404)
+        expect((await fetch(off.baseUrl + peer, { method: 'POST' })).status).toBe(404)
       } finally { await off.dispose() }
       mkdirSync(join(dshHome, 'a2a'), { recursive: true })
       writeFileSync(join(dshHome, 'a2a', 'shared-terminals.json'), '{"on":true}')
@@ -134,6 +153,12 @@ describe('#1450 the declared host policy does not open a face (real server, real
           })
           expect(res.status).toBe(403)
           expect(await res.json()).toMatchObject({ ok: false, code: 'untrusted-origin', next: expect.any(String) })
+          const forwarded = await fetch(node.baseUrl + peer, {
+            method: 'POST', headers: { 'x-api-key': 'sekrit', ...(token ? { 'x-dsh-owner-delegate': token } : {}) },
+            body: '{}',
+          })
+          expect(forwarded.status).toBe(404)
+          expect(await forwarded.json()).toMatchObject({ ok: false, code: 'not-found', next: expect.any(String) })
         }
       } finally { await node.dispose() }
     })

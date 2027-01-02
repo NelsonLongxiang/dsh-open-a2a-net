@@ -24,7 +24,7 @@ export class World {
 
   // Translate a validated drive root before any path join or directory read.
   local(path: string): string {
-    if (!/^[A-Z]:\\$/.test(path)) return path
+    if (!/^[A-Z]:\\$/.test(path) && !path.startsWith('\\\\?\\GLOBALROOT\\Device\\Volume{')) return path
     return [...this.spaces.values()].find(s => s.drive === path)?.path ?? World.fail('NotFound')
   }
 
@@ -88,8 +88,10 @@ export class World {
       const branch = a[3]!, commit = this.branches.get(branch)
       if (!commit) World.fail('NotFound')
       const used = new Set([...this.spaces.values()].map(s => s.drive))
-      const drive = [...'ZYXWVUTSRQPONMLKJIHGFED'].map(c => c + ':\\').find(p => !used.has(p)) ?? World.fail('Unavailable')
-      const path = join(this.base, 'drives', drive[0]!)
+      const drive = a.includes('--volume-only')
+        ? '\\\\?\\GLOBALROOT\\Device\\Volume{fedcba98-7654-3210-abcd-' + this.n.toString(16).padStart(12, '0') + '}\\'
+        : [...'ZYXWVUTSRQPONMLKJIHGFED'].map(c => c + ':\\').find(p => !used.has(p)) ?? World.fail('Unavailable')
+      const path = join(this.base, 'drives', a.includes('--volume-only') ? 'vol-' + this.n : drive[0]!)
       fs.cpSync(this.commits.get(commit)!.dir, path, { recursive: true })
       const s = { id: 'host:' + hex('ws' + this.n++), branch, commit, drive, path, readOnly: !a.includes('--writable') }
       this.spaces.set(s.id, s)

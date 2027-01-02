@@ -1,6 +1,6 @@
-# 共享终端（单机接力，2026-12-31）
+# 共享终端与跨机接力
 
-本次实现提供宿主入口、CLI、MCP 和按需查询的持久账本，默认关闭。团队共享盘由 [#1789](https://github.com/NelsonLongxiang/dsh-open-a2a-net/issues/1789) 单独实现，跨机和网页验收见文末。
+本次实现提供宿主入口、CLI、MCP 和按需查询的持久账本，默认关闭。已配对的队员可以跨机接力，终端目录仍在托管机。团队共享盘由 [#1789](https://github.com/NelsonLongxiang/dsh-open-a2a-net/issues/1789) 单独实现，联测安排见文末。
 
 ## 要做成什么
 
@@ -38,13 +38,14 @@
 ### 宿主准备
 
 1. 使用有终端插件的 DSH。需要已加载的 `tools`、`terminals`、`tool-terminal`、工作目录、子进程和沙箱策略服务，以及 DSH 自己的 `terminal-bash` 模块。旧宿主缺能力时拒绝打开。不改 DSH 源码、默认 shell 或现有沙箱策略。
-2. 在宿主建立画布队。选一个已加入、已加载的本机 DSH 根会话作为托管成员。各家用各自的 `A2A_CLI_HOME` 和同一个 `A2A_HOME`，完成 `a2a-net init`、`a2a-net publish` 并加入该队。第一阶段只认本机发布的有效 CLI 身份。不要把同一份 CLI 密钥交给两家。
+2. 在宿主建立画布队。选一个已加入、已加载的本机 DSH 根会话作为托管成员。单机时各家用各自的 `A2A_CLI_HOME` 和同一个 `A2A_HOME`，完成 `a2a-net init`、`a2a-net publish` 并加入该队。跨机配置见下文。不要把同一份 CLI 密钥交给两家。
 3. 主人在 DSH 的 home 下创建 `a2a/shared-terminals.json`。首装在下次宿主启动时注册。以下值是示例，先保留 `on: false`，再按本机情况填入绝对路径、完整团队名、托管会话 ID 和可信写入者完整 handle。配置文件、账本和运行目录不要放入团队盘。
 4. Windows 指向独立的 Git for Windows 安装目录，例如单独解压的 PortableGit，选择 `usr/bin/bash.exe`。需要 64 位 Python 3.10 或更新版本，监管程序只用标准库。Linux 和 macOS 省略 `python` 和 `gitBash`。能直接解析宿主的 `@deepseek-ai/dsh-terminal-bash` 时也省略 `backend`。没有新增 npm 依赖。
 
 ```json
 {
   "on": false,
+  "ownerRead": false,
   "backend": "C:/DSH/packages/terminal/terminal-bash/lib/index.js",
   "gitBash": "C:/SharedGit/usr/bin/bash.exe",
   "python": "C:/Python312/python.exe",
@@ -89,15 +90,70 @@ a2a-net terminal ledger "$ADDRESS" --member codex/2222222222222222 --limit 10
 - `ledger` 用返回的 `before` 继续翻页，每页最多 100 行。在 `a2a/terminal-ledger.sqlite` 里只记结构化动作和结果。日志不保存输入、输出、初始路径或工具错误。账本没有自动清理或总容量限制，宿主需留意磁盘空间。异常中断留下的 `pending` 需要核对，不能据此重发。账本只在主动请求时返回，状态和结果通过原请求和后续查询取得，托管成员没有自动推送。
 - 宿主对 `POST /a2a/terminal` 强制核验本机 CLI 登记、v3 正文签名、当前生效的画布名单和已有的席位公钥。配置了 API key 时还必须带上它。不接收转发者代签、属主委托令牌或正文中自报的角色。地址中团队名按 URL 组件编码。
 
+### 两台机器接力
+
+甲机开 Bash，乙机的队员接手同一地址。只在甲机调用 `start`。两边仍用各自的 CLI 身份和本机 `A2A_HOME`。乙机只转发 `read`、`type`、`take`、`stop` 和 `ledger`，这五个动作在甲机进入原有权限检查和同一个终端队列。乙机无需托管第二个 Bash。
+
+1. 两台 A2A 节点已有双方确认且生效的配对，各自开启 `originClaimPinnedKeys`，节点的 `isolated` 选项关闭。两边使用对方已配对的规范源地址，例如甲机 `https://a.example.org` 和乙机 `https://b.example.org`。配置 `originClaimUrl` 或每个对端的声明地址。若配置了宿主 API 密钥，按既有流程设置专用 `linkKeys`。不要把宿主密钥、CLI 私钥、会话令牌交给对端。签名不能隐藏屏幕或输入内容，使用受信网络和加密传输。
+2. 乙机队员在乙机发布自己的 CLI 身份。若 CLI 通过回环地址访问本机且当地声明的是对端可见地址，把 `A2A_CLAIM_AUDIENCE` 设成乙机的声明源地址。甲机主人把该队员加入甲机的画布队，成员归属地址设成乙机的配对地址。独立核对队员签名卡的 `publicKey`（Ed25519，SPKI 的 Base64），将它按完整 handle 固定在甲机。禁止用转发机器的公钥代替。若画布另有席位公钥，两处必须一致。
+3. 甲机在上面例子的 `teams["lab/canvas/report"]` 里增加如下字段。示例中的公钥占位符无法使用。读取也要在本队且能证明身份，打字和接手还要在 `trusted` 中。`owner` 只供本机主人使用。
+
+```json
+{
+  "remoteKeys": {
+    "codex/2222222222222222": "<经甲机主人核对的乙机队员公钥>"
+  }
+}
+```
+
+4. 乙机的 `a2a/shared-terminals.json` 如下。两边核对完再各自打开总开关。首次配置在下一次正常启动生效。不要为这一步打断在用的宿主。
+
+```json
+{
+  "on": false,
+  "teams": {
+    "lab/canvas/report": { "peer": "https://a.example.org" }
+  }
+}
+```
+
+5. 甲机开启终端时用 `--next codex/2222222222222222` 点名。乙机将返回的终端地址放入 `ADDRESS`，按下面的顺序操作。每次使用返回的实际轮次、序号和游标。停止前确认队员已完成工作。
+
+```bash
+HOST=https://a.example.org
+a2a-net terminal read "$ADDRESS" --host "$HOST"
+a2a-net terminal take "$ADDRESS" --host "$HOST" --epoch "$EPOCH"
+printf 'pwd' | a2a-net terminal type "$ADDRESS" --host "$HOST" --epoch "$NEW_EPOCH" --seq "$NEXT_SEQ" --request-id "$REQUEST_ID" --stdin
+a2a-net terminal read "$ADDRESS" --host "$HOST" --after "$CURSOR" --check "$REQUEST_ID"
+a2a-net terminal ledger "$ADDRESS" --host "$HOST" --limit 10
+a2a-net terminal stop "$ADDRESS" --host "$HOST"
+```
+
+`--host`（MCP 的 `host`）是调用者在正文中签名确认的托管源地址，必须与乙机给该队配置的目标完全一致。乙机验证本机 CLI 登记和正文签名，通过 `POST /a2a/terminal/peer` 传递原始签名正文。甲机分别核验配对节点的 v3 签名和队员对原操作的 v3 签名，查自己当前生效的名单、归属、席位和持键权限。只允许一跳，不接受属主委托、代签或重定向。每次投递使用独立随机数，甲机签回这次投递的摘要与结果。移出本队或撤销配对后，下一个请求无法读取状态或操作。关闭跨机配置会阻断远程访问，必要时由甲机本地成员按原有权限收尾。
+
+### 断线后怎么继续
+
+保存 `screen.cursor`。用 `read --after` 传回它，按原样追加 `screen.text`，不要自行补换行。`screen.more` 为真时用新游标继续。游标只适用于这个地址和这次宿主运行。偏移量 `--offset` 和 `--after` 二选一。返回 `screen.gap` 时保留缺口标记，去掉旧游标重新读一屏。已截断的历史、被改写的行或过快的滚屏可能无法准确续接。输出已截断时不会生成可误用的新游标。
+
+| 收到的结果 | 下一步 |
+|---|---|
+| `not-sent` | 连接建立前就失败了。恢复后需要重试时，保持原请求号、轮次、序号和输入。 |
+| `no-receipt` 或 `uncertain` | 操作可能已经到达。先用新的读取请求执行 `read ADDRESS --check 原请求号`，查看 `receipt.outcome`、屏幕、`nextSeq` 和账本。不会自动重发。 |
+| `sent` 或 `interrupted` | 输入或中断操作已投递。继续核对运行结果，避免重复输入。 |
+| `not-recorded` 或 `pending` | 查不到此人的这条记录或结果尚未落账。请求仍可能在途，不能据此换号再发。 |
+
+原操作的 `--request-id` 是 UUID v4，查回执的读取本身要用另一个请求号。托管端只返回该签名人在指定地址的操作摘要。屏幕和按键原文不进入账本。
+
 ### 进程边界
 
 - Windows 在进程创建时就加入本终端的作业对象，监管进程握住唯一作业句柄。内存按整棵树的提交大小限制，在硬上限 95% 处提前通知。宿主退出、到时或超限都触发回收。独立控制目录只交换启动和停止状态。Git Bash 分配不到控制台时可能刚启动就退出，因此等 Bash 第一次显示提示符后才返回成功。遇到系统 Git 的控制台名额耗尽，换独立安装目录，不要关闭别人的窗口。
 - Linux 同时有 `/usr/bin/bwrap` 和 `/usr/bin/script` 时，每次打开前先按实际参数在独立进程号空间里试跑一次 `/bin/true`，成功才用这条路启动 Bash。文件系统和网络保持可用，仍按无沙箱处理。此时中断操作会通过 DSH 发送 Ctrl+C 按键，让内层终端中断前台命令，避免误停外层进程。macOS 以及缺组件、系统拒绝创建命名空间或探测超时（2 秒）的 Linux 直接使用 DSH 的 Bash。此时无法靠进程号空间兜底清理脱离进程树的后台任务。探测不会执行或重试用户的命令，也不需要改变系统策略。Unix 以进程快照抽样统计整棵树的 RSS，和 Windows 作业对象的硬上限有区别。Linux 按 PID 和内核记录的启动刻度跟踪，macOS 固定为 UTC 读取启动时间。如果仍存在的 PID 全都对不上，收尾报 `cleanup-unconfirmed`。未进入进程号空间时，在两次抽样之间脱离的进程可能漏掉。
-- 常规巡检连续三次取不到结果时才尝试收尾，成功一次就重新计数。确认宿主离开、达到时限或超出内存限制时立即处理。没收干净且终端仍在线时，宿主每隔 3 秒重试一次，期间不再接受按键。即使关闭回信丢失，也会核对 DSH 登记、终端清单和进程收尾证据。发现残留返回 `cleanup-unconfirmed`，可观测的残留只返回进程号和程序名。无法取得可靠结果也不报正常结束。禁止按名称、用户名或全局 PID 范围杀进程。
+- 常规巡检连续三次取不到结果时才尝试收尾，成功一次就重新计数。确认宿主离开、达到时限或超出内存限制时立即处理。没收干净且终端仍在线时，宿主每隔 3 秒重试一次，期间不再接受按键。即使关闭回信丢失，也会核对 DSH 登记、终端清单和进程收尾证据。连续漏采只触发收尾。后续核实终端和进程均已退出，才释放工作副本的占用，自动收尾不给任何成员签发接手凭据。监督进程的明确失败及残留记录仍须保留。发现残留返回 `cleanup-unconfirmed`，可观测的残留只返回进程号和程序名。无法取得可靠结果也不报正常结束。禁止按名称、用户名或全局 PID 范围杀进程。
 
 ### 可复跑检查
 
-- `pnpm typecheck`、`pnpm verify:docs`、`pnpm verify -- node node_modules/vitest/vitest.mjs run tests/unit/terminal- tests/wire/terminal.spec.ts tests/wire/route-admission-1450.spec.ts`。合入前在合成树跑完整 `pnpm verify`。
+- `pnpm typecheck`、`pnpm verify:docs`、`pnpm verify -- node node_modules/vitest/vitest.mjs run tests/unit/terminal- tests/wire/terminal.spec.ts tests/wire/route-admission-1450.spec.ts tests/mesh/terminal-peer.spec.ts`。合入前在合成树跑完整 `pnpm verify`。
+- 跨机复现使用支持非特权用户命名空间的 Linux，需有 `unshare`、`nsenter`、`ip`、`bwrap`、`script` 和已构建的 DSH。先 `pnpm build`，再运行 `pnpm verify -- node scripts/verify-terminal-peers.mjs <DSH 的 packages 绝对路径>`。脚本在本机建两个独立的文件系统、进程和网络环境，只读挂载运行依赖。两边各自运行 DSH、A2A 和合成身份，网络只有一条测试直连。先在甲机完成记账后丢弃回信，再断开乙机的测试网卡至少 60 秒。验收同一 Bash、原序号去重、从断点续读、即时撤权与两边的模型输入对照。仅验证终端，团队盘另行联测。
 - 有已构建的 DSH 时，先 `pnpm build`，再运行 `pnpm verify -- node scripts/verify-shared-terminal.mjs <DSH 的 packages 绝对路径> [Git Bash 绝对路径] [Python 绝对路径]`。后两项仅 Windows 需要。脚本只建一次性宿主，用受控模型比较空白组和操作组的事件及模型输入，不连接在用宿主。同一脚本适配 DSH `0.2.2-rc.5`、`0.3.0-rc.5` 和 `0.4.0-rc.2`，按实际模块及服务接口选择插件和创建会话的方式。Linux 上会打印本次实际启动方式。只有使用独立进程号空间且装有 Python 3 时，才会从宿主分别核对 `nohup` 和两次 fork 加 `setsid` 的进程在关停前后是否存在。
 - 脚本还会启动专用的 MCP 写入进程，在它查看长命令时尝试接手，再强制结束这个子进程，保留登记。只推进宿主的空闲计时，验证 599 秒拒绝、600 秒允许、同一个 Bash 中的任务自然完成，旧持键人的拒答与账本相符。
 
@@ -175,15 +231,66 @@ a2a-net terminal ledger "$ADDRESS" --member codex/2222222222222222 --limit 10
 |---|---|---|
 | 0 | 方案、规则、用例 | 用例全过 |
 | 1 | 一个团队、一台机器。DSH 成员托管 Bash，先从团队普通目录开，接盘时换目录 | Claude Code 干到一半关掉，Codex 接着干完；没被允许的接不了手；重发的键只进一次；停了进程一个不剩；托管成员正忙时别家照样能用，它的对话和模型内容一字不多 |
-| 2 | 跨机器，和共享盘一起 | 别的机器的成员接着打字、停、存一版。真实断网 60 秒后原编号不重放，从断点续读。换成全部放行的中转仍拒绝外人。两端分别改过同一文件时，主机给版本号并保留两份 |
+| 2a | 跨机终端接力 | 乙机接手、打字、看屏、停、查账。断网 60 秒后原编号只进一次，从断点续读。乙机放行时甲机仍拒绝外人。 |
+| 2b | 待 #1789 第 2 步完成后合测共享盘 | 接手人停干净后，盘给他独立的工作区。他自己保存。两端分别改过同一文件时，主机给版本号并保留两份。 |
 | 3 | 托管的那位退出 | 队里看得到「终端没了」；另开一个，从共享盘接着做 |
 | 4 | 接进网页，先只读 | 和终端里看到的是同一个画面 |
 
+### 从团队盘的工作区接手
+
+在本机从盘工作区成功启动后，回执里的 `handoff` 给出可交给队友的 `address` 和 `host`。需要交班时，保持该终端和工作区打开。用 `disk look` 找团队约定的交班单，再用 `disk write` 和刚读到的版本发布这两项。工具不会自行发送消息或转录屏幕，工作区号、交接号和凭据都留在本人手里。普通目录、启动失败或无法确认宿主时不提供这一项。
+
+接手人从交班单取得地址。异机调用时只用团队已配置并核对过的宿主。按现有规则接手同一终端，做完后查看自己的 `stop` 结果。仅在终端确认关闭、没有残留且本人取得有效交接号后，按[接手后保存自己的版本](shared-disk-handoff.md#用户怎样保存)保存、读回、关闭并发回执。停机结果不确定时，先用原请求号补查。
+
+**接手的人能把这里的内容存成他自己的一版。** 从团队盘开终端时，甲会在打开回执的 `diskNotice` 看到这句话。仅在盘和终端由同一台主机托管且接入[盘侧服务](../../src/terminal/workspace.ts)时生效。具体字段见 [#1789 第 4 步](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1789#issuecomment-8264437693)。
+
+在该队的 `shared-terminals.json` 配置中，普通目录沿用 `root`，启动时仍需指定 `folder`。使用团队盘时去掉 `root`，在同一项设 `"disk": true`，保留 `agent`、`trusted` 和原有的跨机验签配置。不能同时设置两种根目录。
+
+先用 `disk open` 打开自己的工作，把本次返回的 `work` 交给 `terminal start`。CLI 和 MCP 省略 `folder` 时，从这份工作的根目录开始，等同于填 `.`。同时打开多份工作时，按本次传入的工作号选择。工作号缺失、失效或属于别人时，终端不会启动，也不会改用宿主目录。
+
+**起始目录只防误操作。** 能打字的人仍能做宿主当前用户能做的一切，包括切换目录和改动其他文件。指定子目录时，只接受工作区内已有的相对目录，拒绝盘符、绝对路径、上级路径和链接。Windows 的 WinFsp 目录使用 `realpathSync` 逐级核对。切勿把可回收的盘符当成队伍的固定配置。
+
+```bash
+a2a-net terminal start --team lab/canvas/report --work "$WORK" --next "$NEXT"
+```
+
+终端和盘通过宿主进程内的 `a2aTerminalWorkspaces` 合作。命令行与 MCP 共用同一组动作。客户端只能在启动时提交自己的工作区号，不能填写停机证明。
+
+1. 宿主调用 `await attach(team, who, work)`，保留返回的原对象。按 `lease.root` 核对初始目录，在打开前后、接手和打字时复验 `await lease.verify(actor)`。成功打开后先执行一次 `lease.bindTerminal(address)`，再送初始输入。挂载失效、成员资格变动或盘侧撤销授权后，拒绝新的操作，但仍允许按原规则清理。
+2. 只保留最后实际接手的人和轮次。点名接手记录此前的 `nominee`。按空闲时限接手记录当时的整毫秒 `idleMs` 及生效时限 `requiredMs`，两者由宿主按单调时钟计算。只因前手离队、主人强制接管、被点名但未接手，都得不到保存资格。
+3. 宿主收到该接手人亲自签名的 `stop` 后，核对完整签名身份、来源主机、配对、当前轮次和写权限。先收进程并写终端账本，再在同一个队列内等待 `lease.stopped(event)`。传入原地址、工作区号、开机人、停机请求号、签名者、持键人、换手依据、终止原因和残留列表。盘侧用 `event.current()` 在固定内容前后复查。该检查在回调结束后失效。网络中的来源映射和 `site` 由盘侧确定。
+4. 只有 `closed` 且没有残留时才可交接。若答「终端还没停干净」，保留盘占用，不授予资格。确认收干净后才调用 `lease.release()`。甲或主人代停、自然退出、超限、宿主卸载及系统发起后由人补关都只清理。正常关停后即使盘侧失败，终端仍然已关。保存资格和实际保存分别看盘的回执。
+5. 乙在私有答复里得到 `grant.ok`、`grant.work`、`grant.piece` 和 `grant.openedFrom`。成功时用乙的新工作区号单独 `save`，由盘分配版本。不得把编号贴到共享屏幕。盘保留甲的工作区、未存内容和分支，保存时仍须复核权限并过滤 `.env` 和钥匙。
+
+关停回信丢失时，用原身份执行 `terminal read ADDRESS --check STOP_REQUEST_ID`，或用完全相同的请求号重投原 `stop`。跨机仍须带 `--host ORIGIN`。只有签名者、地址、请求号、已关的停机记录和关闭原因全部相符，才调用 `stopReceipt(team, who, { address, requestId })`。不再次关闭、不重新取稿。已被消费的回执不再返回 `grant`。普通读屏与公用账本都不带这些编号。原答复为 `cleanup-unconfirmed` 时，确认有条件补关后使用新的请求号。
+
 ### 和团队盘联测
 
-- [#1789 的 Windows 对接记录](https://github.com/NelsonLongxiang/dsh-open-a2a-net/issues/1789#issuecomment-8256667760)说明，盘符由挂载回执给出。把本次可写挂载路径交给宿主核对后设为该队的 `root`，再用 `start --folder .` 或相对目录。CLI 无权自行切换到其他盘。终端关闭只收进程，保存、版本分配和卸载由盘负责，不能把关终端当成已经保存。配置和账本留在宿主本地。
-- 终端侧牵头做一次双机联测。甲开终端，乙读、接手、修改并保存。单独断开测试链路至少 60 秒，核对旧编号只执行一次，输出从断点衔接，超出保留范围要能识别缺口。中转全部放行时，终端宿主仍须自己验签、查队。
-- 主机离线时两端分别修改同一文件，重连后核对版本都由主机分配，两份都能读回。把保存行为换成覆盖写时用例应失败。单机临时目录、回环代理或测试监听器的断开均不能替代这次验收。
+- 终端侧先跑上文的 `verify-terminal-peers.mjs`。默认点名，末尾加 `--idle` 则等待真实的 10 分钟。两个隔离宿主验证断线恢复、原签名人的私有回执、一次关停和一次释放。这里的盘使用测试服务，不能据此判断真实版本已落盘。
+- 由盘侧在独立环境接上同名服务。甲开终端写到一半，断开甲客户端，保持宿主和挂载。乙接手同一个 Bash，继续写，停干净后保存自己的版本。甲回来另存。核读起点、乙版和甲版，确认未存文件和原分支都在。丢弃第一次停机回信并重启宿主，仍能凭原请求号领回同一份未消费回执。
+- 主机离线时两端分别修改同一文件，重连后核对版本都由主机分配，两份都能读回。单机临时目录、回环代理或测试监听器的断开均不能代替这次验收。
+
+## 主人在网页上查看
+
+查看默认关闭。主人在托管机的 `a2a/shared-terminals.json` 明确设 `"ownerRead": true`，并启用共享终端和相应的队。修改开关不需要重启已有的终端。仅为主人本人登录的浏览器或明确取得 `terminal.read` 的主人委托开放。市场可通过原来的配对流程单独申请这项权限。授权会话、授权看盘、旧的无范围委托、控制密钥、团队成员身份都不会附带这项权限。请只把它授予可信的查看者。屏幕可能包含无法识别的敏感信息。
+
+各节点只列本机托管的终端。市场按已有的节点授权分别取清单，点开一项才向原节点读取当前一屏。完整地址作为单个查询参数交给 `URLSearchParams` 编码，团队名中的斜杠在地址内已编码。不要拆地址或自己解两次码。三个 GET 的前缀都是 `/__dsh_a2a/user`。
+
+与盘的只读接口一样，三个 GET 都可传一个合法的 `request_id` 查询参数，或用 `X-DSH-Request-Id` 请求头。查询参数优先，重复或格式错误的查询参数会被拒绝。该编号只用于查看审计，从响应头取回，不选择停机回执，也不改变可见范围。
+
+| 请求 | 成功响应 |
+|---|---|
+| `GET /terminals?team=…` | `{ items, asOf }`。省略团队时列出本机所有可见的活动终端。每项给 `team, address, host, hostName, opener, hand, openedAt, folder, next, handAway, idleMs, handIdleMs, disk, piece`。清单不读屏。 |
+| `GET /terminal/screen?address=…` | `{ address, hand, idleMs, text, truncated, asOf }`。只返回最下面的 40 行，最多 32 KiB。去除终端控制序列，复用会话的 `hideSecrets` 遮盖可识别的令牌、口令和私钥。遮盖时另给 `hidden` 表示处数，为零时省略。页面必须作为纯文本显示。 |
+| `GET /terminal/ledger?address=…&limit=25&cursor=…` | `{ items, nextCursor, asOf }`。用 `team` 代替 `address` 可找回关闭过的终端。按操作从新到旧，每页 1 至 100 条，默认 25。原样传回上一页的 `nextCursor`，为 `null` 时结束。每项给 `address, at, actor, act, outcome`，成功换手附 `fromHand, toHand`，已结束的终端附 `reason`。 |
+
+- `team` 是名单中的完整团队地址，例如 `lab/canvas/report`。查询时传同一个值。`opener, hand, next, actor, fromHand, toHand` 都用完整 handle，显示名由市场从名单取。`host` 沿用会话的 `{ id, name }`，读不到机器编号时为 `null`。`hostName` 仍提供本机名称，只作显示，不能用来合并节点。`at, openedAt, asOf` 为 Unix 毫秒时间戳。
+- `folder` 为打开时相对团队根或盘工作区根的目录，根本身用 `.`，无法安全给出时为 `null`。`next` 是被点名者，未点名时为 `null`。`handAway` 表示前手已离队、登记失效或空闲满时限，其他获准写入的成员可以主动接手。被点名者、开终端者和主人仍按原规则判断。`idleMs` 是按宿主单调时钟计算的空闲毫秒数，`handIdleMs` 是当前生效的时限。页面直接显示宿主的判定。
+- `disk` 表示是否从本队的团队盘工作区打开。`piece` 仅取盘侧原始租约上的公开名称 `lease.piece`，用 `team + opener + piece` 与盘里的同名作品对应。普通目录返回 `false` 和 `null`。旧版盘服务没有名字时返回 `true` 和 `null`。不得用文件路径、盘符或工作区编号替代。
+- 只有 GET。有效的主人委托缺少 `terminal.read` 时，在查找团队或终端之前统一答 `403 owner-delegate-scope`，可提示主人单独开通。无效、过期或撤销的凭据、非主人、查看关闭、查不到目标都答 `404` 和 `{"ok":false,"code":"not-found"}`。审计写入失败时不返回数据。关停后清单不再列出，屏幕不可读，账本仍能查。访问禁缓存，拒绝后页面应清空旧画面。
+- 主人查看只写主人访问审计，不追加队员操作账，不发按键，不唤醒成员，不重置空闲时间，不续期。账本不含按键原文。这里没有私有回执补查、输入、接手或停止的入口。已在读屏时换手、撤权或关闭，会丢弃这次画面。
+
+上面的 `verify-terminal-peers.mjs` 用两套隔离 DSH 宿主演证。点名模式核对工作区名称、脱敏、权限拒绝、停后查账和托管成员上下文。`--idle` 模式还会每 5 秒看屏一次、每分钟取一次清单，检查 10 分钟的接手时限保持有效。每次访问都重新核验并单独审计。建议只在页面可见时轮询，收起屏幕、切换终端或离开页面时停止相应轮询。
 
 ## 不做
 

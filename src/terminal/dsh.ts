@@ -3,6 +3,7 @@
  * Register a fresh backend type for the duration of terminal_open. Never change "shell".
  */
 import { randomUUID } from 'node:crypto'
+import { open, type FileHandle } from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
 import { Guard } from './guard.ts'
 import type { End } from './ledger.ts'
@@ -73,6 +74,12 @@ export function dshOpen(host: DshHost): TerminalDeps['open'] {
       BashTerminalBackend: new (ctx: object, config: Data) => Backend
     }
     const guard = await Guard.prepare(binding, host.directory, folder)
+    let directory: FileHandle | undefined
+    const dropDirectory = async () => {
+      const handle = directory
+      directory = undefined
+      await handle?.close()
+    }
     let claimed = false, closing = false, released = false
     let monitor: NodeJS.Timeout | undefined
     const list = async () => {
@@ -104,13 +111,24 @@ export function dshOpen(host: DshHost): TerminalDeps['open'] {
         }
         released = true
         guard.release()
+        await dropDirectory()
         return await guard.confirm(end)
       } catch {
-        if (!online()) guard.release()
+        if (!online()) {
+          guard.release()
+          await dropDirectory().catch(() => { /* already reporting an unconfirmed close */ })
+        }
         return end.reason === 'cleanup-unconfirmed' ? end : { reason: 'cleanup-unconfirmed' }
       }
     }
     try {
+      // Keep one explicit read handle across the lifetime of the Windows PTY. WinFsp can
+      // delay Close on a process working directory after that process has already exited.
+      // Drop our own handle before returning the lease. Other readers still block unmount.
+      if (process.platform === 'win32' && binding.disk) {
+        if (!online() || !allowed()) throw Error()
+        directory = await open(folder, 'r')
+      }
       const backend = new BashTerminalBackend(host.context, {
         backendType: type, shellDialect: 'bash', shellPath: guard.shellPath, shellArgs: guard.shellArgs,
         rows: 40, cols: 160, scrollbackLines: 1000, scrollbackMaxBytes: 256 * 1024, maxReadBytes: 32_768,
@@ -132,10 +150,16 @@ export function dshOpen(host: DshHost): TerminalDeps['open'] {
       } finally { unregister() }
       if (!allowed() || !online()) throw Error()
     } catch {
-      if (!claimed && !sessionId) guard.release()
-      else {
+      if (!claimed && !sessionId) {
+        guard.release()
+        await dropDirectory()
+      } else {
         const cleanup = await close()
-        if (cleanup.reason === 'cleanup-unconfirmed') throw new TerminalOpenFailure(cleanup)
+        if (cleanup.reason === 'cleanup-unconfirmed') {
+          // No session will be returned for retries. The service keeps its independent workspace lease.
+          await dropDirectory().catch(() => { /* preserve the original cleanup evidence */ })
+          throw new TerminalOpenFailure(cleanup)
+        }
       }
       throw Error()
     }

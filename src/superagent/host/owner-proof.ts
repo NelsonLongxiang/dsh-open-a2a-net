@@ -178,6 +178,8 @@ export function scopedOwnerControl(request: Pick<IncomingMessage, 'headers' | 'u
   if (desk) return found?.ok === true ? false : undefined
   const actions = ownerRouteActions(request)
   if (actions.length === 0) return undefined
+  // A valid legacy credential can ask to be upgraded, but cannot learn whether a terminal or disk exists.
+  if ((actions[0] === 'terminal.read' || actions[0] === 'disk.read') && found?.ok && scope === undefined) return false
   if (scope === undefined) return undefined
   const allowed = actions.some(action => scope.includes(action))
   if (allowed) scopedControlRequests.add(request)
@@ -266,14 +268,14 @@ export function browserOwnerProof(connection: unknown, request: Pick<IncomingMes
     const action = routeAction
     // Scoring a delivery is the owner's judgement of the team's work, so it is never inherited: an unscoped (legacy) token
     // that is held by an agent must not be able to grade that agent's own team. Only an explicit 'deliverable.score' scope opens it.
-    // The files of a session's folder are the same: such a token was allowed before there was a way to read them.
+    // Reading session files, shared disks or shared terminals also requires the explicit scope. Never widen an older token.
     // Reception-desk scopes (`desk.ask:<name>`) are completely isolated: they open only desk routes (checked by exact desk name in the face), and nothing else opens desk routes.
     if (isDeskRoute(request)) {
       if (!isDeskOnlyScope(found.scope)) { keepRefusal(request, 403, 'owner-delegate-scope', 'desk.ask'); return scopeRefusal }
     } else if (isDeskOnlyScope(found.scope)) {
       keepRefusal(request, 403, 'owner-delegate-scope', 'desk.ask')
       return scopeRefusal
-    } else if (action === 'deliverable.score' || action === 'session.files') { if (found.scope?.includes(action) !== true) { keepRefusal(request, 403, 'owner-delegate-scope', action); return scopeRefusal } }
+    } else if (action === 'deliverable.score' || action === 'session.files' || action === 'terminal.read' || action === 'disk.read') { if (found.scope?.includes(action) !== true) { keepRefusal(request, 403, 'owner-delegate-scope', action); return scopeRefusal } }
     else if (found.scope !== undefined && !ownerRouteActions(request).some(each => found.scope?.includes(each) === true)) { keepRefusal(request, 403, 'owner-delegate-scope', action === undefined ? 'unmapped-route' : 'action-not-in-scope'); return scopeRefusal }
     const onBehalfOf = readOnBehalfOf(request.headers[ON_BEHALF_OF_HEADER])
     if (onBehalfOf === null) return { ok: false, status: 400, code: 'on-behalf-of', error: '代办人请求头必须包含有效的 id 和 name。' }
