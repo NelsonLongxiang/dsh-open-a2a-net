@@ -18,7 +18,7 @@ import { chatReader } from './session-chat-log.ts'
 import { OWNER_REQUEST_ID, readSpeaker, type Speaker } from './superagent/host/owner-delegate-scope.ts'
 import { stripWindowPictures } from './session-pictures.ts'
 import { hideSecrets } from './session-templates.ts'
-import { scanZstdFramesFromFd, TRANSCRIPT_MAX_DECOMPRESSED_BYTES, TRANSCRIPT_MAX_STREAMING_TAIL_BYTES } from './session-transcript.ts'
+import { scanZstdFramesFromFd, TRANSCRIPT_MAX_DECOMPRESSED_BYTES } from './session-transcript.ts'
 
 /** How much of a log one page may cost to read, up to its first event and from there on, and how much text it may hold. A page that ends for it says where to go on. */
 const READ_MOST = 16 * 1024 * 1024
@@ -303,11 +303,10 @@ function piecesOf(path: string, file: number, size: number): readonly number[] {
 }
 
 /** The host's log is a row of packed pieces, each of whole lines. The one to begin with is looked for by the places in it. */
-function* packedLinesBack(path: string, before?: number, most = TRANSCRIPT_MAX_STREAMING_TAIL_BYTES): Generator<{ text: string; at: number }> {
+function* packedLinesBack(path: string, before?: number): Generator<{ text: string; at: number }> {
   const file = openSync(path, 'r')
   try {
     const { size } = fstatSync(file)
-    if (size > most) throw Object.assign(new Error('session log exceeds the size cap'), { code: 'too-large' })
     const cuts = piecesOf(path, file, size)
     const linesOf = (index: number): string[] => {
       const start = cuts[index]!, packed = Buffer.allocUnsafe(cuts[index + 1]! - start)
@@ -505,12 +504,12 @@ interface Part {
 const SEEK_MOST = 4 * READ_MOST
 const HISTORIES_MOST = 64
 const histories = new Map<string, { readonly as: string; readonly parts: readonly Part[] }>()
-const linesIn = (path: string, before?: number, most?: number): LinesBack => basename(path).includes('.zstd') ? packedLinesBack(path, before, most) : plainLinesBack(path)
+const linesIn = (path: string, before?: number): LinesBack => basename(path).includes('.zstd') ? packedLinesBack(path, before) : plainLinesBack(path)
 
 /** The last compaction of a log, or the last before a place in it. */
 function compactionIn(path: string, before?: number): { readonly at: number; readonly name: unknown } | undefined {
   let read = 0
-  for (const { text } of linesIn(path, before, Infinity)) {
+  for (const { text } of linesIn(path, before)) {
     if (text.includes('"compaction/summary"')) {
       const { type, seq, data } = rowOf(text)
       if (type === 'compaction/summary' && count(seq) && !(seq >= before!)) return { at: seq, name: object(data).compactionId }
@@ -587,7 +586,7 @@ function* dshLinesBack(path: string, before = Infinity, parts = historyOf(path))
     if (upTo <= from) continue
     let last = upTo
     try {
-      for (const { text } of linesIn(log, upTo === Infinity ? undefined : upTo, n > 0 ? Infinity : undefined)) {
+      for (const { text } of linesIn(log, upTo === Infinity ? undefined : upTo)) {
         const place = from > 0 || to < Infinity || ends !== undefined ? placeOf(text) : undefined
         if (place !== undefined && place < from) break
         if (place !== undefined && place >= to) continue

@@ -508,7 +508,7 @@ describe('sessions and read', () => {
     expect(await call('GET', `/__dsh_a2a/user/session?id=${UNKNOWN}&format=events`)).toMatchObject({ status: 404, json: { code: 'no-log' } })
     expect(await read('&limit=101')).toMatchObject({ status: 400, json: { code: 'limit' } })
     const large = join(dir, 'sessions', 'b1', COLD, 'session.jsonl.zstd'); mkdirSync(join(large, '..'), { recursive: true }); writeFileSync(large, ''); truncateSync(large, TRANSCRIPT_MAX_STREAMING_TAIL_BYTES + 1)
-    expect(await call('GET', `/__dsh_a2a/user/session?id=${COLD}&format=events`)).toMatchObject({ status: 413, json: { code: 'too-large' } })
+    expect(await call('GET', `/__dsh_a2a/user/session?id=${COLD}&format=events`)).toMatchObject({ status: 200, json: { ok: true, events: [] } })
     // Without the word for it a page is what it was; a session of another machine has events only.
     expect((await call('GET', `/__dsh_a2a/user/session?id=${LIVE}`)).json).toMatchObject({ entries: [{ role: 'user' }, { role: 'assistant' }] })
     expect(await call('GET', '/__dsh_a2a/user/session?id=claude-code:x')).toMatchObject({ status: 400, json: { code: 'id', next: expect.stringContaining('format=events') } })
