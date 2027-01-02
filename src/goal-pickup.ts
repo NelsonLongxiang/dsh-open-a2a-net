@@ -27,6 +27,8 @@ export const SAME_MARK_REST = [15, 30, 60].map(minutes => minutes * 60_000)
 const IDLE = 'idle'
 /** Restart limits: skip goals older than 6 h, and stop on the 3rd restart within 30 min. */
 export const RESTART_MAX_AGE_MS = 6 * 3_600_000
+/** How often a goal that is still going on is written down again: a round may last longer than those 6 h. */
+export const STILL_MS = 10 * 60_000
 export const RESTART_COOLDOWN_MS = 30 * 60_000
 export const RESTART_MAX_IN_WINDOW = 2
 /** What a model's failure is called when it may be over in some minutes. Not in it: a quota that is used up, and whatever the same request would run into again. */
@@ -197,6 +199,7 @@ export class GoalPickup {
   /** One-shot wake-up hint waiting for the first resumed goal round after a rest. */
   private readonly woke = new Map<string, WokeFromRest>()
   private closed = false
+  private still?: ReturnType<typeof setInterval>
   constructor(private readonly deps: GoalPickupDeps) {}
   private now(): number { return (this.deps.now ?? Date.now)() }
   private persist(id: string, goal: string, at: number, addResume = false): void {
@@ -214,6 +217,15 @@ export class GoalPickup {
   boot(): void {
     if (this.closed || this.deps.store === undefined) return
     const now = this.now()
+    clearInterval(this.still)
+    // What only waits to be taken up again is not going on: of that the time it stopped counts.
+    this.still = setInterval(() => {
+      for (const id of this.rows.keys()) {
+        const g = this.deps.read(id)?.goal
+        if (g?.phase === 'active' && g.activation === 'armed' && this.deps.store?.get(id)?.goal === g.id) this.persist(id, g.id, this.now())
+      }
+    }, STILL_MS)
+    this.still.unref?.()
     for (const [id, rec] of [...this.deps.store.entries()]) {
       if (this.rows.has(id)) continue
       const recent = (rec.resumes ?? []).filter(t => now - t < RESTART_COOLDOWN_MS)
@@ -336,7 +348,7 @@ export class GoalPickup {
     return { times: row.times, ...(row.at !== undefined ? { at: row.at } : {}), ...(row.next !== undefined ? { next: row.next } : {}), ...(row.over ? { over: true } : {}), ...(row.why !== undefined ? { why: row.why } : {}) }
   }
   forget(id: string, dropStore = false): void { this.drop(id); this.same.delete(id); this.marks.delete(id); this.woke.delete(id); if (dropStore) this.deps.store?.delete(id) }
-  end(): void { this.closed = true; for (const row of this.rows.values()) this.clear(row); this.rows.clear(); this.same.clear(); this.marks.clear(); this.woke.clear() }
+  end(): void { this.closed = true; clearInterval(this.still); for (const row of this.rows.values()) this.clear(row); this.rows.clear(); this.same.clear(); this.marks.clear(); this.woke.clear() }
   private drop(id: string): void { const row = this.rows.get(id); if (row !== undefined) { this.clear(row); this.rows.delete(id) } }
   private clear(row: Row): void { if (row.timer !== undefined) clearTimeout(row.timer); row.timer = undefined; row.next = undefined }
   private nextOrOver(id: string, row: Row): void { if (row.times >= AFTER.length) { this.clear(row); row.over = true } else this.schedule(id, row, AFTER[row.times]!) }
