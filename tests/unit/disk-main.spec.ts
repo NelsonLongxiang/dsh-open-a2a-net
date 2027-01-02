@@ -20,6 +20,23 @@ import { parseAction, type Principal } from '../../src/disk/protocol.ts'
 import { seat, type MainRoster, type OwnerAction } from '../../src/disk/main-roles.ts'
 
 const io = vi.hoisted(() => ({ world: undefined as World | undefined }))
+// World backs the Windows CLI with ordinary folders. Only the synchronous
+// adapter constructor needs a Windows platform, even on the CI runners.
+vi.mock('../../src/disk/layerfs.ts', async original => {
+  const real = await original<typeof import('../../src/disk/layerfs.ts')>()
+  class FixtureLayerFS extends real.LayerFS {
+    constructor(exe: string, home: string) {
+      const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
+      try {
+        Object.defineProperty(process, 'platform', { ...platform, value: 'win32' })
+        super(exe, home)
+      } finally {
+        Object.defineProperty(process, 'platform', platform)
+      }
+    }
+  }
+  return { ...real, LayerFS: FixtureLayerFS }
+})
 vi.mock('node:child_process', async original => {
   const real = await original<typeof import('node:child_process')>()
   const { promisify } = await import('node:util')
