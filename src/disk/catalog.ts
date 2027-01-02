@@ -9,9 +9,17 @@ import type { FileKind } from './file-kind.ts'
 import { digest } from './outbox.ts'
 import { mostChangeBytes, mostChanges } from './publication.ts'
 
-export type Section = 'versions' | 'conflicts' | 'drafts' | 'files'
+export type Section = 'versions' | 'conflicts' | 'drafts' | 'files' | 'proposals' | 'main-history'
 export type Entry = { id: string; when: number | null; order: number; item: object }
-export interface Selection { team: string; section: Section; limit: number; cursor?: string; prefix?: string }
+export interface Selection {
+  team: string
+  section: Section
+  limit: number
+  cursor?: string
+  prefix?: string
+  proposal?: string
+  version?: string
+}
 
 export function ensure(valid: unknown): asserts valid {
   if (!valid) throw new DiskError('unavailable')

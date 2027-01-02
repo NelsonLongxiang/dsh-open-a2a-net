@@ -61,6 +61,47 @@
 - `drafts` 普通条目给 `member, piece, host, state, observedAt, source`，不发未存正文、路径和私有编号。`dirty` 有改动，`pending` 待交或待存，`unknown` 无法核实。活动卷要在检查前后核对身份，不能确认的不得报干净。远端签出的副本只有所在宿主知道是否修改。断联、正在结算和本机还没有可比底版时都保留不确定性。只读观察不能授权保存或关闭。
 - 乙机已经关闭的签出副本仍保留 `.copy` 和保存回执。只有对应租约已撤销、没有未决发送，并且私有索引能把原请求、乙机成功关闭回执、配对宿主和这份记录逐一对上时，才排除该副本。旧版残留、证据缺失或错配继续返回 `incomplete: true`。这项检查不挂盘，不联系对端，不补写凭据。见[双宿主收尾](shared-disk-link.md)。
 
+### 待收提议和主版历史
+
+只向 `GET /disks` 中报告 `state: "authority"` 的宿主查询。没有看到这个队时，页面写“未获可见信息”。清单缺项无法说明是否已建盘或是否开了 `ownerRead`。工作副本宿主不代查。以下请求只读已存记录，不挂载工作区，不写回决定。
+
+| 请求 | 页面显示 |
+| --- | --- |
+| `GET /disk?team=dsh%2Fcanvas%2Ftrial&section=proposals` | 等待处理的提议，按申请时间从新到旧。已收和已拒的提议不再列入 |
+| 同一查询加 `&proposal=提议号` | 一项提议的摘要和分页改动，逐项给 `path, kind, type`。命中冲突的路径另有 `conflict: true` |
+| `GET /disk?team=dsh%2Fcanvas%2Ftrial&section=main-history` | 只列主版，按 `order` 从大到小。每项有 `version, previous`，收录过的还给 `proposedBy, acceptedBy, acceptedAt`。回退产生的版本另有 `restoredFrom`。初始版为 0，`previous` 为 `null` |
+| 同一查询加 `&version=目标主版` | 从当前主版回到目标版的净变化。给 `version, order, changeCount, needsApproval, assessment` 和分页改动。改过又改回原样的路径不列，按完整记录计算，超过 256 项时继续翻页 |
+
+保留原有分页和授权。两个分区另有 `currentMain`（当前完整版本号）、`revision`（当前主版序号）、`unsettled`（有未决的主版提交或无法确认它已结束）和 `brokenAt`（从哪个序号起需要核查，正常为 `null`）。提议号为 64 位小写十六进制，目标版本为 66 位小写十六进制。翻页时保留原筛选，查询结果或所选主版变化可能使旧游标返回 400。不可把提议号传给其他分区，也不可用个人版本号代替目标主版。
+
+提议摘要给 `proposal, proposedBy, proposedAt, operation, baseMain, baseOrder, changeCount, needsApproval, assessment`。详情把摘要放在顶层，`items` 改列变化。操作为 `publish` 或 `restore`，改动的 `kind` 为 `added`、`modified` 或 `deleted`，`type` 为 `file` 或 `directory`。涉及删除文件时 `needsApproval` 为真。统计包含目录。
+
+| assessment | 页面提示 |
+| --- | --- |
+| `no-conflict` | 未发现路径冲突。实际收录仍须核对成员身份、当前主版和收录权限 |
+| `approval-required` | 涉及删除，按[主版规则](shared-disk-main.md)由项目主人确认。这里不查询或签发批准 |
+| `conflict` | 起点之后有冲突，哪怕后来改回了原样。回退提议的起始主版已变也算冲突，即使没有具体路径命中 |
+| `unknown` | 暂时无法核实。不能显示“有冲突”或“可以收” |
+
+例如已有第 1、2、3 版，第 2 版记录损坏，历史页仍可列出第 3、1、0 版，给出 `incomplete: true` 和 `brokenAt: 2`。末版也无法辨认时，`currentMain` 和 `revision` 为 `null`。链条断开或存在未决的主版提交时，回退预览返回 `assessment: "unknown"`、`changeCount: null` 和 `needsApproval: null`，不能把空数组画成“无需更改”。
+
+主版还没有初始化时，清单可能已显示托管宿主，这两个分区仍返回 404。页面可显示“暂未获得主版信息”。单查不存在、已收录或已拒绝的提议也返回 404。已获准查看的提议文件存在但内容损坏时，单查返回 503（`unavailable`），列表略过损坏项并标记 `incomplete`。权限不够或路径被禁止时仍沿用原有的隐藏规则。
+
+提议还可以证明末版曾经存在。例如记录只到第 2 版，却有一条提议从第 3 版发起。此时整页 `incomplete` 为真，所有提议的判断和回退预览都是 `unknown`，`currentMain` 与 `revision` 均为 `null`。仍可查看保留下来的历史。未留下任何佐证的末版丢失无法由读取方独立发现。若主版目录存在无法归入任何序号的文件，`brokenAt: 1` 表示从头核查整条链，可读的第 1 版仍照常列出。
+
+下面的示例使用清单中已有的完整队名及返回的原始编号。实际请求沿用宿主的登录或委托。
+
+```js
+function diskPage(team, section, filter = {}) {
+  const query = new URLSearchParams({ team, section, ...filter })
+  return '/__dsh_a2a/user/disk?' + query
+}
+const waiting = diskPage(team, 'proposals')
+const changes = diskPage(team, 'proposals', { proposal: row.proposal })
+const history = diskPage(team, 'main-history')
+const rollback = diskPage(team, 'main-history', { version: prior.version })
+```
+
 ### 打开一个版本
 
 `GET /disk/file?team=…&at=…` 需要清单给出的完整文件版本地址。将整个地址作为一个查询值交给 `URLSearchParams`，保留地址内部已有的百分号编码。没有版本、目录、其他队、禁入路径、链接和私有分支均不能读。

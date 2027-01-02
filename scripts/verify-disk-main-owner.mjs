@@ -5,6 +5,7 @@ import assert from 'node:assert/strict'
 import { join } from 'node:path'
 import { lstat, readFile, readdir, writeFile } from 'node:fs/promises'
 import { withTeam } from './verify-disk-members.mjs'
+import { reader } from './disk-owner-client.mjs'
 
 let loggedIn = false
 const test = {
@@ -20,7 +21,7 @@ const test = {
 }
 const emit = (event, fields) => console.log(JSON.stringify({ event, ...fields }))
 
-async function exercise({ alice, bob, dir, post, team, restart }) {
+async function exercise({ alice, bob, dir, home, directory, post, team, restart }) {
   const owner = async fields => {
     const out = await post('/__dsh_a2a/canvas', JSON.stringify({ action: 'disk-main', team, ...fields }))
     assert.equal(out.status, 200)
@@ -61,6 +62,35 @@ async function exercise({ alice, bob, dir, post, team, restart }) {
   const y = await add('two', 'right')
   const pending = await q(bob, 'restore', { version: x.version, ifVersion: y.version })
   const { proposal } = pending
+  const web = reader(join(dir, 'home'), home, team)
+  const policy = join(dir, 'home', 'a2a', 'shared-disks.json')
+  const meta = await lstat(policy)
+  assert.ok(meta.isFile() && !meta.isSymbolicLink() && meta.nlink === 1)
+  const config = JSON.parse(await readFile(policy, 'utf8'))
+  assert.deepEqual(Object.keys(config.teams), [team])
+  assert.equal(config.teams[team].directory, directory)
+  for (const section of ['proposals', 'main-history'])
+    assert.equal((await web.request('disk', { team, section })).status, 404)
+  config.teams[team].ownerRead = true
+  await writeFile(policy, JSON.stringify(config))
+  const waiting = await web.section('proposals')
+  assert.equal(waiting.items.length, 1)
+  assert.equal(waiting.items[0].proposedBy, bob.handle)
+  assert.equal(waiting.items[0].proposal, proposal)
+  assert.equal(waiting.items[0].assessment, 'approval-required')
+  const changes = await web.section('proposals', { proposal })
+  const rollback = await web.section('main-history', { version: x.version })
+  assert.equal(rollback.currentMain, y.version)
+  assert.equal(rollback.needsApproval, true)
+  assert.deepEqual(rollback.items, [{ path: 'right', kind: 'deleted', type: 'file' }])
+  assert.deepEqual(changes.items, rollback.items)
+  // The read delegate alone cannot enter a POST route. A request admitted by this
+  // fixture's control key reaches the read handler, which must still refuse the method.
+  for (const section of ['proposals', 'main-history']) {
+    assert.equal((await web.request('disk', { team, section }, web.headers, 'POST')).status, 404)
+    const admitted = { 'x-api-key': alice.env.A2A_KEY, ...web.headers }
+    assert.equal((await web.request('disk', { team, section }, admitted, 'POST')).status, 405)
+  }
   assert.equal((await bob.send('accept', { proposal })).code, 'approval-required')
   const detail = await owner({ ...check, proposal })
   assert.equal(detail.ok, true, detail.code)
@@ -77,6 +107,16 @@ async function exercise({ alice, bob, dir, post, team, restart }) {
   assert.equal(restored.restoredFrom, x.version)
   assert.equal(restored.previous, y.version)
   assert.notEqual(restored.version, x.version)
+  const versions = await web.section('main-history', { limit: 2 })
+  assert.deepEqual(versions.items.map(r => r.version), [restored.version, y.version])
+  assert.equal(versions.items[0].restoredFrom, x.version)
+  assert.equal(versions.items[0].previous, y.version)
+  assert.equal(versions.items[0].acceptedBy, bob.handle)
+  const prior = await web.section('main-history', { cursor: versions.nextCursor })
+  assert.deepEqual(prior.items.map(r => r.order), [1, 0])
+  assert.deepEqual((await web.section('proposals')).items, [])
+  assert.deepEqual((await web.section('main-history', { version: x.version })).items, [])
+  emit('main-read', { ownerRead: 'opt-in', writeDenied: true, approvalSeparate: true, paged: true, netAfterRestore: 0 })
   emit('owner-approved', { actualControlRoute: true, login: 'test-double', stale: 'refused', signedOut: 'refused', restored: true })
 
   const info = await owner(check)

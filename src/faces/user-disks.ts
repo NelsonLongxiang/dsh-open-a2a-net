@@ -3,7 +3,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type WebServer from '@deepseek-ai/dsh-host-webserver'
-import { DiskError, invalid } from '../disk/address.ts'
+import { DiskError, invalid, isCommit } from '../disk/address.ts'
 import type { Capacity } from '../disk/capacity.ts'
 import { OwnerDisks, type DiskQuery } from '../disk/owner.ts'
 import { digest } from '../disk/outbox.ts'
@@ -24,7 +24,7 @@ const views = [
 export function parseDiskQuery(view: View, url: string): DiskQuery {
   if (url.split('?')[0] !== prefix + view || url.includes('#') || /%(?![0-9a-f]{2})/i.test(url)) invalid()
   const params = new URL(url, 'http://x').searchParams
-  const fields = view === 'disks' ? [] : view === 'disk' ? ['team', 'section', 'limit', 'cursor', 'prefix'] : ['team', 'at']
+  const fields = view === 'disks' ? [] : view === 'disk' ? ['team', 'section', 'limit', 'cursor', 'prefix', 'proposal', 'version'] : ['team', 'at']
   for (const [key, value] of params) {
     if (key === 'request_id' && params.getAll(key).length === 1 && OWNER_REQUEST_ID.test(value)) continue
     if (!fields.includes(key) || params.getAll(key).length !== 1 || !value || value.includes('\uFFFD')) invalid()
@@ -33,13 +33,19 @@ export function parseDiskQuery(view: View, url: string): DiskQuery {
   const team = params.get('team') ?? invalid()
   if (view === 'disk/file') return { view, team, at: params.get('at') ?? invalid() }
   const section = params.get('section')
-  if (section !== 'versions' && section !== 'conflicts' && section !== 'drafts' && section !== 'files') invalid()
+  if (section !== 'versions' && section !== 'conflicts' && section !== 'drafts' && section !== 'files' &&
+    section !== 'proposals' && section !== 'main-history') invalid()
+  const proposal = params.get('proposal')
+  const version = params.get('version')
+  if (proposal !== null && (section !== 'proposals' || !/^[a-f0-9]{64}$/.test(proposal))) invalid()
+  if (version !== null && (section !== 'main-history' || !isCommit(version))) invalid()
   const folder = params.get('prefix')
   if (folder !== null && section !== 'files') invalid()
   const cursor = params.get('cursor') ?? undefined
   const size = params.get('limit') ?? '20'
   if (!/^(?:[1-9]|[1-9]\d|100)$/.test(size) || (cursor && !/^[a-f0-9]{64}$/.test(cursor))) invalid()
-  return { view, team, section, limit: Number(size), cursor, ...(folder && { prefix: folder }) }
+  return { view, team, section, limit: Number(size), cursor, ...(folder && { prefix: folder }),
+    ...(proposal && { proposal }), ...(version && { version }) }
 }
 
 function json(res: ServerResponse, status: number, data: object) {
