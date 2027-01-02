@@ -4,7 +4,7 @@
  * verify) or unreachable. Real sockets: a delayed ghost card, an expired card and a closed port.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { bootNode, craftCard, ghostNode, reservePort, runContext, type MeshNode } from './harness.ts'
+import { bootNode, craftCard, ghostNode, runContext, type MeshNode } from './harness.ts'
 import { PROBE_MAX_LATENCY_CAP_MS, PROBE_MAX_LATENCY_MS, probeLatencyBound } from '../../src/tools/info.ts'
 
 // Scope-off: these rows test the probe's verdict, not team admission.
@@ -54,8 +54,8 @@ describe('a2a_probe four-value verdict', () => {
   it('a card that does not verify is rejected; a closed port is unreachable', async () => {
     const { card } = craftCard({ name: 'skewed', session: 'ghost-skewed', team: 'skewed', expiresAt: Date.now() - 1_000 })
     const ghost = await ghostNode(card)
-    const deadPort = await reservePort()
-    const dead = `http://127.0.0.1:${String(deadPort)}`
+    // Nothing is ever given this port. One that was free a moment ago may be another case's by now.
+    const dead = 'http://127.0.0.1:2'
     const alpha = await bootNode({ ...LEGACY_OPEN_SCOPE, name: 'alpha', session: 'mesh-alpha', team: 'alpha', peers: [ghost.baseUrl, dead] })
     try {
       const rows = await probe(alpha)

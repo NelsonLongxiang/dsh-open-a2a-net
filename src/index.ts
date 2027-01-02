@@ -2325,7 +2325,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     for (const id of new Set([...found.keys(), ...joinedSessions.list()])) {
       if (isDeskSessionId(id)) continue
       const { title, workspace, folder, preset, choice, queued, steered, goal, talk } = found.get(id) ?? {}
-      stored.set(id, { name: shownTitle(title), workspace, folder, preset: typeof preset === 'string' ? preset : undefined, choice, queued, steered, goal: sessionGoalFrom(goal, false), goalRead: goal !== undefined, objective: objectiveFrom(goal), talk })
+      stored.set(id, { name: shownTitle(title), workspace, folder, preset: typeof preset === 'string' ? preset : undefined, choice, queued, steered, goal: sessionGoalFrom(goal, false), goalRead: goal === null || sessionGoalFrom(goal, false) !== undefined, objective: objectiveFrom(goal), talk })
     }
     return found
   }
