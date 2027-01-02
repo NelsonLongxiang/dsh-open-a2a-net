@@ -925,7 +925,11 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
                 }
               }
             } else {
-              payload = JSON.stringify(action === 'revoke' ? { ok: cliDeposits.revoke(handle) } : { ok: true, ...cliDeposits.readMailbox(handle, afterSeq) })
+              const box = action === 'inbox' ? cliDeposits.readMailbox(handle, afterSeq) : undefined
+              // The client names the one task or conversation it looks for: then no other row was read.
+              const { only } = body as { only?: unknown }
+              if (box !== undefined) cliDeposits.markRead(handle, only === undefined ? box.mail : box.mail.filter(mail => mail.task_id === only || mail.context_id === only))
+              payload = JSON.stringify(box === undefined ? { ok: cliDeposits.revoke(handle) } : { ok: true, ...box })
             }
           }
         } else {

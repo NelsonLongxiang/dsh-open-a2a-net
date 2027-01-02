@@ -30,5 +30,7 @@ describe('who is in a team', () => {
     expect(roster([FINCH], { ...pinned, neighbours: [other, far] })).toEqual([{ handle: FINCH, name: 'Finch', harness: 'codex', joined: true, live: true }]); expect(roster([FINCH], { ...pinned, neighbours: [other] })).toEqual(gone)
     // Where the team does not say which host that is: the only one that tells of it, and nobody when there are several.
     expect(roster([FINCH], { neighbours: [far] })).toEqual([{ handle: FINCH, name: 'Finch', harness: 'codex', joined: true, live: true }]); expect(roster([FINCH], { neighbours: [other, far] })).toEqual(gone)
+    // It has moved, and where it was before it still stands as one that has signed off.
+    expect(roster([FINCH], { neighbours: [{ ...other, offline: true }, far] })).toMatchObject([{ name: 'Finch', live: true }]); expect(roster([FINCH], { neighbours: [{ ...far, offline: true }] })).toMatchObject([{ name: 'Finch', joined: true, live: false }])
   })
 })

@@ -22,13 +22,14 @@ export async function lab({ beside, ...more }: { beside?: true | 'answers' } & P
   const h = await host({ port: own, peers: far.map(({ baseUrl }) => baseUrl), teamScope: false, cardCacheTtlMs: 0, remoteRowsTtlMs: 0, directSyncBudgetMs: 800, ...more }), add = async (...ids: string[]): Promise<void> => { for (const id of ids) expect(await post(h.node, 'canvas', { action: 'add-member', name: 'team', id })).toMatchObject({ ok: true }) }
   /** A CLI that has this host as its home, or the one at `base`, with a folder of its own. It has run nothing but `init` unless it `publishes`. */
   const seat = async (name: string, harness: string, env: Record<string, string> = {}, { base = h.node.baseUrl, publishes = true } = {}) => {
-    const home = mkdtempSync(join(tmpdir(), 'team-cli-')), run = async (...args: string[]): Promise<void> => await new Promise((resolve, reject) => {
-      const child = spawn(process.execPath, [join(process.cwd(), 'cli/a2a.mjs'), ...args], { env: cliEnv(home, { CLAUDE_CODE_SESSION_ID: '', CODEX_THREAD_ID: '', ...env, A2A_HARNESS: harness }) }); let out = ''
+    const home = mkdtempSync(join(tmpdir(), 'team-cli-')), runs = async (own: Record<string, string>, ...args: string[]): Promise<void> => await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [join(process.cwd(), 'cli/a2a.mjs'), ...args], { env: cliEnv(home, { CLAUDE_CODE_SESSION_ID: '', CODEX_THREAD_ID: '', ...env, ...own, A2A_HARNESS: harness }) }); let out = ''
       child.stdout.on('data', data => { out += String(data) }); child.stderr.on('data', data => { out += String(data) }); child.on('error', reject)
       child.on('close', code => { if (code === 0) resolve(); else reject(new Error(`${args.join(' ')}: ${String(code)} ${out}`)) })
     })
+    const run = async (...args: string[]): Promise<void> => await runs({}, ...args)
     await run('init', name, '--harness', harness, '--home', base); if (publishes) await run('publish')
-    return { run, home, handle: (JSON.parse(readFileSync(join(home, 'cli.json'), 'utf8')) as Row).handle as string }
+    return { run, runs, home, handle: (JSON.parse(readFileSync(join(home, 'cli.json'), 'utf8')) as Row).handle as string }
   }
   return { ...h, add, seat, teams: async (token?: string): Promise<Row[]> => (await h.call('GET', 'user/teams', undefined, token)).teams as Row[] }
 }

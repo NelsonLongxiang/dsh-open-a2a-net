@@ -55,8 +55,8 @@ export function rosterOf(members: readonly string[], d: RosterSources): TeamMemb
       const machine = seat.session === undefined ? undefined : d.runsOn(seat.session)
       return { handle, name: seat.name, ...(seat.session !== undefined && machine !== undefined ? { session: seat.session, machine } : {}), ...(seat.harness !== undefined ? { harness: seat.harness } : {}), joined: true, live: !seat.offline }
     }
-    // Somebody else may have the same address: a CLI is the one of its home, or of the only host that tells of one; and a session added with the key of its host the one of that host.
-    const named = d.neighbours.filter(({ team }) => team === handle), its = home ?? (new Set(named.map(row => row.home)).size === 1 ? named[0]?.home : undefined)
+    // Somebody else may have the same address: a CLI is the one of its home, or of the only host that tells of one, one that has signed off there left aside; and a session added with the key of its host the one of that host.
+    const named = d.neighbours.filter(({ team }) => team === handle), on = named.filter(row => row.offline !== true), homes = [...new Set((on.length > 0 ? on : named).map(row => row.home))], its = home ?? (homes.length === 1 ? homes[0] : undefined)
     const there = named.find(row => cli ? row.home === its : ref === handle || row.ownerRef === ref)
     return { handle, name: there?.name ?? handle, ...(there?.harness !== undefined ? { harness: there.harness } : {}), joined: there !== undefined, live: there !== undefined && there.unreachable !== true && there.offline !== true }
   }

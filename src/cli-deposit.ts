@@ -16,8 +16,10 @@
  */
 import { createPublicKey, randomUUID, verify } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
+import { splitQualifiedMember } from './canvas-member.ts'
 import { verifyCard } from './card.ts'
 import { harnessOf } from './harness.ts'
+import { answerIn, answerOf, timeIn, type Answer } from './kept-answer.ts'
 import { writeTaskLedger } from './task-ledger-persistence.ts'
 import {parseReceiptMailbox,receiptMailboxHash,RECEIPT_MAILBOX_CAP,RECEIPT_MAILBOX_RETENTION_MS,type ReceiptMailboxCommit} from './receipt-mailbox.ts'
 import type { ReceiptDisposition } from './receipt.ts'
@@ -138,7 +140,13 @@ export interface CliMail {
   /** #881 v2 B2: the ledger's verdict on this receipt (see MAIL_SETTLEMENTS); absent on non-receipt rows and older rows. */
   readonly settlement?: MailSettlement
   readonly settlement_reason?: string
+  /** Kept beside the row for who reads along (`team-talk.ts`), and left out wherever a row is given out: that it came from the workbench of this host, when it was read, and what was answered to it without a receipt. */
+  readonly host?: true
+  readonly read_at?: number
+  readonly answer?: Answer
 }
+/** A row as its reader is given it. */
+const plainRow = ({ host: _host, read_at: _read, answer: _answer, ...row }: CliMail): CliMail => row
 
 /** p1-mail-proof: the AuthProof values a restored row may carry (task-auth.ts); anything else is dropped. */
 const MAIL_PROOFS = ['origin-claim', 'claim-mismatch', 'legacy-window', 'unbound', 'cli-identity', 'in-process', 'none'] as const satisfies readonly AuthProof[]
@@ -168,6 +176,7 @@ export interface CliMailThread {
   /** #881 v2 B2: the verdict, when it is known as the row is written (the local face settles first). */
   readonly settlement?: MailSettlement
   readonly settlementReason?: string
+  readonly host?: true
 }
 
 /** gh#113: one mailbox read — the rows plus what a reader needs to notice loss. */
@@ -203,9 +212,10 @@ const isSeq = (n: unknown): n is number => typeof n === 'number' && Number.isInt
 
 /** p1-mail-proof: a damaged snapshot never promotes a row's proof — an unknown value (or a non-string receipt_for) is dropped. */
 function sanitizeMail(m: CliMail): CliMail {
-  const { proof, receipt_for: receiptFor, admission, settlement, settlement_reason: settlementReason, ...rest } = m as CliMail & { proof?: unknown; receipt_for?: unknown; admission?: unknown; settlement?: unknown; settlement_reason?: unknown }
+  const { proof, receipt_for: receiptFor, admission, settlement, settlement_reason: settlementReason, host, read_at: readAt, answer, ...rest } = m as CliMail & { proof?: unknown; receipt_for?: unknown; admission?: unknown; settlement?: unknown; settlement_reason?: unknown; host?: unknown; read_at?: unknown; answer?: unknown }
   return {
     ...rest,
+    ...(host === true ? { host } : {}), ...timeIn('read_at', readAt), ...answerIn(answer),
     ...(typeof proof === 'string' && (MAIL_PROOFS as readonly string[]).includes(proof) ? { proof: proof as AuthProof } : {}),
     ...(typeof receiptFor === 'string' && receiptFor !== '' ? { receipt_for: receiptFor } : {}),
     // p1-mail-admission: likewise an admission value outside the rule set is dropped, never kept as a link.
@@ -553,7 +563,7 @@ export class CliDepositStore {
       ...(thread?.proof !== undefined ? { proof: thread.proof } : {}), ...(thread?.receiptFor ? { receipt_for: thread.receiptFor } : {}),
       ...(thread?.admission !== undefined ? { admission: thread.admission } : {}),
       ...(thread?.settlement !== undefined ? { settlement: thread.settlement } : {}),
-      ...(thread?.settlementReason !== undefined && thread.settlementReason !== '' ? { settlement_reason: thread.settlementReason.slice(0, SETTLEMENT_REASON_MAX) } : {}) })
+      ...(thread?.settlementReason !== undefined && thread.settlementReason !== '' ? { settlement_reason: thread.settlementReason.slice(0, SETTLEMENT_REASON_MAX) } : {}), ...(thread?.host === true ? { host: true as const } : {}) })
     // gh#113: the cap still holds, but what it pushes out is counted, not lost silently.
     if (list.length > MAILBOX_CAP) this.dropped.set(handle, (this.dropped.get(handle) ?? 0) + list.length - MAILBOX_CAP)
     this.mailbox.set(handle, list.slice(0, MAILBOX_CAP))
@@ -660,6 +670,26 @@ export class CliDepositStore {
     return true
   }
 
+  /** `handle` has been given these rows of its mailbox. Only the first time counts. */
+  markRead(handle: string, read: readonly CliMail[]): void {
+    const seqs = new Set(read.map(({ seq }) => seq))
+    this.mark(handle, row => row.read_at === undefined && seqs.has(row.seq) ? { read_at: this.now() } : undefined)
+  }
+
+  /** What `handle` answered `to` about a task it holds from there, without a receipt the ledger waited for. The last one counts. */
+  answered(handle: string, taskId: string, to: string, text: string): void {
+    const plain = (label: string): string => splitQualifiedMember(label)?.handle ?? label
+    this.mark(handle, row => row.task_id === taskId && row.receipt_for === undefined && plain(row.from) === plain(to) ? { answer: answerOf(text, this.now()) } : undefined)
+  }
+
+  private mark(handle: string, what: (row: CliMail) => Partial<CliMail> | undefined): void {
+    let changed = false
+    const rows = (this.mailbox.get(handle) ?? []).map(row => { const more = what(row); if (more === undefined) return row; changed = true; return { ...row, ...more } })
+    if (!changed) return
+    this.mailbox.set(handle, rows)
+    this.requestPersist()
+  }
+
   readMail(handle: string): readonly CliMail[] {
     return [...(this.mailbox.get(handle) ?? [])]
   }
@@ -680,7 +710,7 @@ export class CliDepositStore {
     const interim = (m: CliMail): boolean => m.disposition === 'acknowledged' || m.disposition === 'progress'
       || (m.disposition === 'attention' && m.task_id?.startsWith(`attention-${taskId}-`) === true)
     const row = exact.find(m => !interim(m)) ?? exact[0]
-    if (row !== undefined) return row
+    if (row !== undefined) return plainRow(row)
     return trustVerdicts && rows.some(m => m.settlement === 'settled' || m.settlement === 'held') ? 'scope' : null
   }
 
@@ -689,7 +719,7 @@ export class CliDepositStore {
     const all = this.mailbox.get(handle) ?? []
     const next = this.nextSeq.get(handle) ?? 1
     return {
-      mail: afterSeq === undefined ? [...all] : all.filter(m => m.seq > afterSeq),
+      mail: (afterSeq === undefined ? all : all.filter(m => m.seq > afterSeq)).map(plainRow),
       epoch: this.epoch,
       next_seq: next,
       oldest_seq: all.length === 0 ? next : Math.min(...all.map(m => m.seq)),

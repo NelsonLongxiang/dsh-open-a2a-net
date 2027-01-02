@@ -17,6 +17,7 @@
 import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
+import { answerIn, answerOf, timeIn, type Answer } from './kept-answer.ts'
 
 /**
  * Whether a delivery's text may be redelivered: only one the ledger has no correspondence for (a steer, whose text was
@@ -75,6 +76,13 @@ export interface TaskBody {
   readonly truncated: boolean
   readonly at: number
   readonly expiresAt: number
+  /** The address it was sent to, when it was another than the receiver's own. */
+  readonly team?: string
+  /** It came over the wire, and nothing proved that `from` sent it. */
+  readonly unproved?: true
+  /** When the receiver took it up, and what it answered without a receipt. */
+  readonly read?: number
+  readonly answer?: Answer
 }
 
 export class TaskBodies {
@@ -91,25 +99,55 @@ export class TaskBodies {
       }).map(b => {
         // The limits hold for what is read back too (#693 review): size, lifetime, count.
         const clipped = clipUtf8(b.text, TASK_BODY_MAX)
-        return { taskId: b.taskId, receiver: b.receiver, from: b.from, text: clipped.text, truncated: b.truncated || clipped.truncated, at: b.at, expiresAt: Math.min(b.expiresAt, b.at + TASK_BODY_TTL_MS) }
+        return { taskId: b.taskId, receiver: b.receiver, from: b.from, text: clipped.text, truncated: b.truncated || clipped.truncated, at: b.at, expiresAt: Math.min(b.expiresAt, b.at + TASK_BODY_TTL_MS), ...(typeof b.team === 'string' ? { team: b.team } : {}), ...(b.unproved === true ? { unproved: true as const } : {}), ...timeIn('read', b.read), ...answerIn(b.answer) }
       }).filter(b => b.expiresAt > this.now()).slice(-TASK_BODIES_MAX)
     } catch { this.bodies = [] /* unreadable: nothing is served from it */ }
   }
 
-  /** Keep a delivery's text for its receiver (a repeat of the same task id replaces it). */
-  keep(taskId: string, receiver: string, from: string, text: string): void {
-    if (taskId === '' || receiver === '') return
+  /**
+   * Keep a delivery's text for its receiver; to another one the task is theirs from then on.
+   * @param known - whether the ledger still has a delivery under this number: then nothing new arrives under it, whoever it is for, and nothing changes. Else the number is used anew, and these words take the place of the old ones, but not of a proved sender's when nothing proves this one, nor the other way round.
+   */
+  keep(taskId: string, receiver: string, from: string, text: string, { team, unproved, known }: { readonly team?: string | undefined; readonly unproved?: boolean; readonly known?: boolean } = {}): void {
+    if (taskId === '' || receiver === '' || known === true) return
     const at = this.now()
     const clipped = clipUtf8(text, TASK_BODY_MAX)
-    const body: TaskBody = { taskId, receiver, from, text: clipped.text, truncated: clipped.truncated, at, expiresAt: at + TASK_BODY_TTL_MS }
-    this.bodies = [...this.live().filter(b => b.taskId !== taskId), body].slice(-TASK_BODIES_MAX)
+    const body: TaskBody = { taskId, receiver, from, text: clipped.text, truncated: clipped.truncated, at, expiresAt: at + TASK_BODY_TTL_MS, ...(team !== undefined ? { team } : {}), ...(unproved === true ? { unproved } : {}) }
+    this.bodies = [...this.live().filter(b => b.taskId !== taskId || b.receiver !== receiver || (b.unproved === true) !== (unproved === true)), body].slice(-TASK_BODIES_MAX)
     this.persist()
+  }
+
+  /** It was not delivered after all. */
+  drop(taskId: string, receiver: string): void {
+    const held = this.held(taskId)
+    if (held?.receiver === receiver) { this.bodies = this.bodies.filter(b => b !== held); this.persist() }
   }
 
   /** The body of `taskId` if `receiver` is the session it was delivered to (anyone else: undefined, as for a missing one). */
   read(taskId: string, receiver: string): TaskBody | undefined {
-    return this.live().find(b => b.taskId === taskId && b.receiver === receiver)
+    const body = this.held(taskId)
+    return body?.receiver === receiver ? body : undefined
   }
+
+  /** All that is kept, the oldest first. */
+  all(): readonly TaskBody[] { return this.live() }
+
+  /** `receiver` took it up. Only the first time counts. */
+  taken(taskId: string, receiver: string): void { this.mark(taskId, receiver, body => body.read === undefined ? { read: this.now() } : undefined) }
+
+  /** What `receiver` answered without a receipt. The last one counts. */
+  answered(taskId: string, receiver: string, text: string): void { this.mark(taskId, receiver, () => ({ answer: answerOf(text, this.now()) })) }
+
+  /** A mark is only for who reads along: that it could not be written stops nothing. */
+  private mark(taskId: string, receiver: string, what: (body: TaskBody) => Partial<TaskBody> | undefined): void {
+    const body = this.live().findLast(b => b.taskId === taskId && b.receiver === receiver), more = body && what(body)
+    if (body === undefined || more === undefined) return
+    this.bodies = this.bodies.map(b => b === body ? { ...b, ...more } : b)
+    try { this.persist() } catch { /* stands in memory, and goes to the file with the next one */ }
+  }
+
+  /** Whom it was given to last has it. */
+  private held(taskId: string): TaskBody | undefined { return this.live().findLast(b => b.taskId === taskId) }
 
   private live(): TaskBody[] { const at = this.now(); return this.bodies.filter(b => b.expiresAt > at) }
 

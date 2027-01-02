@@ -4,13 +4,15 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { MessageId, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { AdmittedBookkeepingError } from './admitted-bookkeeping.ts'
 import type { TaskLedger } from './task-ledger.ts'
-import { deliveryFingerprint } from './task-delivery.ts'
+import { deliveryFingerprint, type TaskDelivery } from './task-delivery.ts'
 import { createHash } from 'node:crypto'
 import {FollowupAcceptanceUnknown,hostInserted,hostEventCount,pendingMessage} from './followup-admission.ts'
 export interface FollowupDeps {
   ledger: TaskLedger
   taint: (target: Agent, localFrom?: string) => void
   warn: (code: string) => void
+  /** Its session has taken this delivery up. */
+  claimed?: (record: TaskDelivery) => void
 }
 /** What takes a message out of a session's queue: the host's own controller. It loads the session when it is not loaded. */
 export interface QueueController { updateQueue(request: { sessionId: Agent['id']; itemId: MessageId; action: { kind: 'remove' } }): Promise<unknown> }
@@ -80,7 +82,7 @@ export class FollowupDelivery {
     // Called by the owned event boundary; failure must not exit the host.
     try {
       const record=this.d.ledger.deliveryByMessage(String(agent.id),messageId)
-      if(record&&record.state!=='cancelled'){this.d.ledger.updateDelivery(record.taskId,'claimed')}
+      if(record&&record.state!=='cancelled'){this.d.ledger.updateDelivery(record.taskId,'claimed');this.d.claimed?.(record)}
     } catch {this.d.warn('FOLLOWUP_CLAIM_COMMIT_FAILED')}
   }
 }

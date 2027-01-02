@@ -68,6 +68,13 @@ describe('#1210 the void record names the way taken', () => {
     expect(book.audit()).toEqual([])
   })
 
+  it('a delivery says when it came to its state, also after a new start, and one that an older version wrote says nothing of it', () => {
+    const file = join(mkdtempSync(join(tmpdir(), 'void-when-')), 'tasks.json'), m = { now: at }, opens = (): TaskLedger => new TaskLedger(file, { now: () => m.now }), ledger = opens(), when = (one: TaskLedger) => one.deliveryFor('orphan-a')?.changedAt
+    ledger.reserveDelivery({ version: 1, taskId: 'orphan-a', messageId: 'm', sessionId: SESSION, fingerprint: deliveryFingerprint(SESSION, 'x'), taskExpected: true, createdAt: at, state: 'reserved' }); expect(when(ledger)).toBeUndefined(); expect(when(opens())).toBeUndefined()
+    m.now = at + 1_000; ledger.updateDelivery('orphan-a', 'enqueued'); expect(when(opens())).toBe(at + 1_000)
+    m.now = at + 2_000; ledger.voidOrphanDeliveries(['orphan-a'], 'stale', { by: 'owner-browser' }); expect(opens().deliveryFor('orphan-a')).toMatchObject({ state: 'failed', changedAt: at + 2_000 })
+  })
+
   it('a delegate token: by owner-delegate with the id its audit line carries, and the line names the ids asked for', () => {
     const { ledger, reload } = ledgerWithOrphans()
     const book = delegateBook()

@@ -224,15 +224,17 @@ export interface WireDeps {
    */
   readonly relayAdmissionOpen?: (noWait?: boolean) => boolean
   /** Keep an admitted session delivery's text for its receiver (src/task-bodies.ts; receipts are skipped there). */
-  readonly keepTaskBody?: (taskId: string, target: Agent, from: string, message: string) => void
+  readonly keepTaskBody?: <T>(taskId: string, target: Agent, from: string, message: string, team: string, proof: AuthProof, deliver: () => T) => T
+  /** A session here answered a message from elsewhere at once, and no row of the ledger says so. */
+  readonly answered?: (taskId: string, reply: string) => void
   readonly refuseIfFlooded: (caller: string, message: string, team: string, taskId: string, res: ServerResponse) => boolean
   /** gh#224: refuses a new delivery once the target already owes `targetQueueCap` receipts. */
   readonly refuseIfQueueFull: (caller: string, message: string, team: string, taskId: string, mailbox: boolean, res: ServerResponse) => boolean
   /** Settles a receipt; returns the enforce refusal of the row its header names (#139), if any. */
   readonly waitForForwardBirth: (message: string) => Promise<void>
-  readonly settleAndAnnounce: (message: string, settler?: Settler) => SettlementRefusal | undefined
+  readonly settleAndAnnounce: (message: string, settler?: Settler, to?: string) => SettlementRefusal | undefined
   /** #881 v2 B2: the same settlement, with the positive verdict a receipt's mailbox row carries. */
-  readonly settleWithVerdict: (message: string, settler?: Settler) => ReceiptSettlement & { readonly refusal?: SettlementRefusal; readonly taken?: true }
+  readonly settleWithVerdict: (message: string, settler?: Settler, to?: string) => ReceiptSettlement & { readonly refusal?: SettlementRefusal; readonly taken?: true }
   readonly session: string
   readonly resolveAgentForTeam: (team: string) => Agent | undefined
   readonly parseCanvasTeamName: (team: string) => string | undefined
@@ -257,7 +259,7 @@ export interface WireDeps {
   readonly noWakeFaceText: (team: string) => string
   readonly archivedColdMatchText: (team: string) => string
   readonly noColdMatchText: (team: string) => string
-  readonly routeIntoAgent: (team: string, message: string, caller: string, taskId?: string, proofClause?: string, directHeader?: (from: string) => string, localFrom?: string, onSteered?: (target: Agent, floor: number,acceptance?:'inserted'|void) => void, callerKey?: string) => Promise<RouteOutcome>
+  readonly routeIntoAgent: (team: string, message: string, caller: string, taskId?: string, proofClause?: string, directHeader?: (from: string) => string, localFrom?: string, onSteered?: (target: Agent, floor: number,acceptance?:'inserted'|void) => void, callerKey?: string, proof?: AuthProof) => Promise<RouteOutcome>
 }
 
 /**
@@ -598,7 +600,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
     // unchanged: the receipt was delivered either way; what the row's reader sees is the verdict.
     const verdict:ReceiptSettlement&{readonly refusal?:SettlementRefusal}=archived?.endedBy==='receipt'
       ?(!holdsRow(parsed.envelope)&&archivedBySameReceipt(archived,commit.settler.caller,parsed.summary)?{settlement:'settled'}:{settlement:'none',reason:'already-settled'})
-      :settleWithVerdict(commit.message,commit.settler)
+      :settleWithVerdict(commit.message,commit.settler,commit.handle)
     const phase=verdict.refusal===undefined?'delivered':'refused'
     cliDeposits.completeReceiptCommit(commit.transportId,phase,{settlement:verdict.settlement,...(verdict.reason!==undefined?{reason:verdict.reason}:{})})
     idempotencyStore.recordOutcome(commit.transportId,{status:'completed',reply:'receipt '+phase,receiptDelivery:phase})
@@ -1143,7 +1145,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
           // never ended on this side while the sender's copy is blocked for good.
           const deferSessionReceipt = noWait && parseReceipt(message) !== null && cliDeposits.get(mailTeam) === undefined && d.sidebarClaims?.(mailTeam, message) !== true
           try {
-            if(!deferSessionReceipt&&(parseReceipt(message)===null||cliDeposits.get(mailTeam)===undefined))refusedSettlement = (verdict = settleWithVerdict(message, settler)).refusal
+            if(!deferSessionReceipt&&(parseReceipt(message)===null||cliDeposits.get(mailTeam)===undefined))refusedSettlement = (verdict = settleWithVerdict(message, settler, mailTeam)).refusal
           } catch {
             // A failed receipt settlement did not deliver: keep its fixed transport identity retryable.
             if(parseReceipt(message)!==null)idempotencyStore.releaseUncompleted(taskId,idemFingerprint)
@@ -1178,7 +1180,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
             if (!deferSessionReceipt || deferredSettled) return true
             deferredSettled = true
             try {
-              refusedSettlement = settleAndAnnounce(message, settler)
+              refusedSettlement = settleAndAnnounce(message, settler, team)
               if (refusedSettlement !== undefined) withSettlementField(res, refusedSettlement)
               journalSlot?.()
               return true
@@ -1408,8 +1410,8 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
                   taskLedger.trackInbound(taskId,team,receiptTarget,contextId,true,briefOf(message),auth,undefined,String(target.id),false)
                   d.requestRecovery.consume(body.request_recovery,fresh.claim,target)
                 }
-                d.keepTaskBody?.(taskId, target, from, message)
-                const acceptance=followupRelay(target, `${directHeader(from)}\n\n${message}${receiptRequest}`, from === 'an unknown node' ? undefined : from, undefined, taskId, claim.ok?claim.card.publicKey:undefined, !deliveredReceipt)
+                const relay=()=>followupRelay(target, `${directHeader(from)}\n\n${message}${receiptRequest}`, from === 'an unknown node' ? undefined : from, undefined, taskId, claim.ok?claim.card.publicKey:undefined, !deliveredReceipt)
+                const acceptance=d.keepTaskBody===undefined?relay():d.keepTaskBody(taskId, target, from, message, team, callerProof, relay)
                 steered = true
                 if (deliveredReceipt && !settleDeferred(true, String(target.id))) return
                 if(deliveredReceipt&&acceptance!=='inserted'&&['enqueued','claimed'].includes(taskLedger.deliveryFor(taskId)?.state??''))idempotencyStore.recordOutcome(taskId,{status:'completed',reply:'receipt delivered',receiptDelivery:refusedSettlement===undefined?'delivered':'refused'})
@@ -1575,7 +1577,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
             try{taskLedger.trackInbound(taskId, team, receiptTarget, contextId, receiptExpectationOf(receiptTarget) !== 'process-label', briefOf(message), auth, syncTarget === team ? undefined : syncTarget, String(target.id), acceptance==='inserted'?false:taskLedger.deliveryFor(taskId)?.state==='claimed')}catch(error){taskLedger.noteAdmittedBookkeepingFailure(error);throw new AdmittedBookkeepingError(error)}
             if(acceptance!=='inserted')armReceiptAutosend(target, taskId, receiptTarget, message, floor)
           }
-          await routeIntoAgent(team, message, caller, taskId, proofClause, directHeader, undefined, syncSteered, claim.ok?claim.card.publicKey:undefined).then(async (outcome) => {
+          await routeIntoAgent(team, message, caller, taskId, proofClause, directHeader, undefined, syncSteered, claim.ok?claim.card.publicKey:undefined, callerProof).then(async (outcome) => {
             if(outcome.ok&&outcome.receiverBookkeeping==='failed'){
               const payload=JSON.stringify({routed:true,delivered:true,team,task_id:taskId,context_id:contextId,task_status:'TASK_STATE_DELIVERED',receipt:'routed',receiverBookkeeping:'failed',note:ADMITTED_BOOKKEEPING_NOTE})
               res.writeHead(200,{'Content-Type':'application/json','Content-Length':Buffer.byteLength(payload)});res.end(payload);return
@@ -1602,6 +1604,8 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
                 idempotencyStore.recordOutcome(taskId, { status: 'failed', error: outcome.reply })
               }
             }
+            const final = outcome.ok && outcome.ownTurn === true && outcome.placeholder !== true && (outcome.status ?? 'TASK_STATE_COMPLETED') === 'TASK_STATE_COMPLETED'
+            if (final) d.answered?.(taskId, outcome.reply)
             const payload = outcome.ok
               ? JSON.stringify({
                 routed: true,
@@ -1612,7 +1616,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
                 ...(syncTarget !== undefined ? { delivered_to: syncTarget } : {}),
                 // #298: a positive, cross-host statement that this text is the member's own final reply — the turn
                 // that read this task's steer (`ownTurn`), never a placeholder or another turn (#305 F3/F4).
-                ...(outcome.ownTurn === true && outcome.placeholder !== true && (outcome.status ?? 'TASK_STATE_COMPLETED') === 'TASK_STATE_COMPLETED' ? { reply_final: true } : {}),
+                ...(final ? { reply_final: true } : {}),
                 task_id: taskId,
                 context_id: contextId,
                 task_status: outcome.placeholder===true||(outcome.ownTurn!==true&&outcome.status===undefined)?'TASK_STATE_DELIVERED':outcome.status??'TASK_STATE_COMPLETED',
