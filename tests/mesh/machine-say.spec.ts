@@ -179,11 +179,14 @@ describe('the program itself', () => {
     // Antigravity's CLI is open at that desk too.
     mkdirSync(logs, { recursive: true }); writeFileSync(join(logs, 'transcript_full.jsonl'), ''); writeFileSync(join(agy, 'presence', 'two.lock'), ''); writeFileSync(join(cli, 'owner-delegates.json'), JSON.stringify({ homes: { [b.node.baseUrl]: { token: b.reports, id: 'd-1', name: 'fixture' } } }))
     const allow = (allowed: boolean): void => { writeFileSync(join(cli, 'browsers.json'), JSON.stringify({ [MARK]: { name: BROWSER.name, allowed, destinations: ['codex', 'claude-code', 'window'], at: Date.now() } })) }; let printed = ''; allow(true)
-    const program = spawn(process.execPath, [join(process.cwd(), 'cli', 'a2a.mjs'), 'user', 'report', ...(more.includes('--interval') ? [] : ['--interval', '10']), '--home', b.node.baseUrl, ...more], { env: { PATH: desk.path, HOME: desk.home, A2A_CLI_HOME: cli, ...desk.env } }), ended = once(program, 'close')
-    for (const stream of [program.stdout, program.stderr]) stream.on('data', chunk => { printed += String(chunk) })
-    onTestFinished(async () => { program.kill(); await ended })
+    /** Starts it in its folder, where one before it may have been. */
+    const starts = () => {
+      const program = spawn(process.execPath, [join(process.cwd(), 'cli', 'a2a.mjs'), 'user', 'report', ...(more.includes('--interval') ? [] : ['--interval', '10']), '--home', b.node.baseUrl, ...more], { env: { PATH: desk.path, HOME: desk.home, A2A_CLI_HOME: cli, ...desk.env } }), ended = once(program, 'close')
+      for (const stream of [program.stdout, program.stderr]) stream.on('data', chunk => { printed += String(chunk) })
+      const ends = async (): Promise<void> => { program.kill(); await ended }; onTestFinished(ends); return { program, ends }
+    }, { program, ends } = starts()
     const row = async (what: string): Promise<Record<string, any>> => { let found!: Record<string, any>; await vi.waitFor(async () => { found = await b.of('claude-code:one'); expect(found?.can, printed).toContain(what) }, { timeout: 15_000, interval: 100 }); return found }
-    return { b, desk, cli, allow, row, program, printed: () => printed }
+    return { b, desk, cli, allow, row, program, starts, ends, printed: () => printed }
   }
 
   it('tells of words that have waited for some minutes though their session is at rest: since when and what keeps them out, on its row and on its page, until they are in', async () => {
@@ -280,11 +283,31 @@ describe('the program itself', () => {
     // Closed while it works: what it said for the end of the turn comes back, what the owner said goes in.
     desk.session({ status: 'busy' }); for (const told of [await says('a-6', 'and the lids', { mode: 'queue' }), await b.say({ id: one, request_id: 'r-1', text: 'and wrap it', mode: 'queue' }, hands)]) expect(told).toMatchObject({ status: 200, delivered: 'queued', until: 'turn' })
     await soon(async () => { expect((await page()).queued, printed()).toMatchObject([{ text: 'and wrap it', said: 'r-1' }, { text: `${LEAD}\n\nand the lids`, from: { kind: 'agent', name: agent.name } }]) }); expect(JSON.stringify((await page()).queued)).not.toContain('a-6')
-    expect(await lets(false)).toEqual({ status: 200, ok: true, id: one, opened: [], recalled: ['a-6'], going: [], request_id: 'l-4' }); expect(await b.of(one)).not.toHaveProperty('opened'); expect(await says('a-7', 'go on')).toMatchObject(no); expect(JSON.parse(readFileSync(join(cli, 'lets.json'), 'utf8'))).toEqual([])
+    // Opened once more without being closed: that takes back what was said before, and says so.
+    const [before] = (await b.of(one)).opened, anew = await lets(true); expect(anew).toEqual({ status: 200, ok: true, id: one, opened, recalled: ['a-6'], going: [], request_id: 'l-4' }); expect(anew.opened[0].at).toBeGreaterThan(before.at); expect(await says('a-8', 'and the lids', { mode: 'queue' })).toMatchObject({ status: 200, delivered: 'queued' })
+    expect(await lets(false)).toEqual({ status: 200, ok: true, id: one, opened: [], recalled: ['a-8'], going: [], request_id: 'l-5' }); expect(await b.of(one)).not.toHaveProperty('opened'); expect(await says('a-7', 'go on')).toMatchObject(no); expect(JSON.parse(readFileSync(join(cli, 'lets.json'), 'utf8'))).toEqual([])
     desk.session(); await soon(async () => { expect(desk.typed(), printed()).toEqual([went, `${typed('and wrap it')}\r`]) })
-    const notes = readFileSync(join(cli, 'said.jsonl'), 'utf8'); expect(notes.trim().split('\n').map(line => JSON.parse(line) as Record<string, unknown>).filter(note => note.do === 'lets')).toMatchObject([{ ok: true, session: one, agent: agent.id, on: true, by, browser: { name: BROWSER.name } }, { ok: true, agent: agent.id, on: false }]); expect(notes + printed() + JSON.stringify(b.audit())).not.toMatch(/go on|the lids|wrap it|kkkk|zzzz/)
+    const notes = readFileSync(join(cli, 'said.jsonl'), 'utf8'); expect(notes.trim().split('\n').map(line => JSON.parse(line) as Record<string, unknown>).filter(note => note.do === 'lets')).toMatchObject([{ ok: true, session: one, agent: agent.id, on: true, by, browser: { name: BROWSER.name } }, { ok: true, agent: agent.id, on: true }, { ok: true, agent: agent.id, on: false }]); expect(notes + printed() + JSON.stringify(b.audit())).not.toMatch(/go on|the lids|wrap it|kkkk|zzzz/)
     // The home's word alone is not enough: where this machine has it closed, or cannot tell, the agent takes nothing back either.
     expect(await lets(true)).toMatchObject({ status: 200, opened }); rmSync(join(cli, 'lets.json')); expect(await b.call('POST', 'user/session/recall', { id: one, said: 'a-6', speaker: HELPER, request_id: 'b-1' }, hands), printed()).toMatchObject(no); expect(JSON.parse(readFileSync(join(cli, 'said.jsonl'), 'utf8').trim().split('\n').at(-1)!)).toMatchObject({ do: 'recall', ok: false, code: 'speaker-not-open' })
+  }, 60_000)
+
+  it('opened once more while a word of that agent\'s is going in, a session is known so at once: what is closed while its machine is away is that opening', async () => {
+    const { b, desk, cli, row, starts, ends, printed } = await runs('--say', '--interval', '60'), one = 'claude-code:one', agent = { id: 'mcp:helper', name: '小帮手' }, hands = b.token('session.owner-voice'); let n = 0
+    const lets = (on: boolean): Promise<Record<string, any>> => b.call('POST', 'user/session/lets', { id: one, agent, on, request_id: `l-${String(++n)}`, ...(on ? { speaker: OWNER, browser: BROWSER } : {}) }, hands), says = (request_id: string): Promise<Record<string, any>> => b.say({ id: one, request_id, text: 'go on', speaker: { kind: 'agent', ...agent }, browser: undefined }, hands), file = (): Array<{ at: number }> => JSON.parse(readFileSync(join(cli, 'lets.json'), 'utf8')) as Array<{ at: number }>
+    await row('lets'); expect(await lets(true), printed()).toMatchObject({ status: 200, ok: true }); const first = file()[0]!.at; desk.set({ takes: 'lost' }); const word = says('a-1'); await vi.waitFor(() => { expect(desk.typed(), printed()).toHaveLength(1) }, { timeout: 10_000, interval: 50 })
+    // What becomes of that word is not known for some seconds yet.
+    let over = false; const again = lets(true).then(answer => { over = true; return answer }); await vi.waitFor(async () => { expect((await b.of(one)).opened[0].at, printed()).toBeGreaterThan(first) }, { timeout: 4_000, interval: 50 }); expect(over).toBe(false)
+    await ends(); expect(await lets(false)).toMatchObject({ status: 504, code: 'machine-silent' }); await Promise.all([again, word]); expect(file()).toHaveLength(1); starts(); await vi.waitFor(() => { expect(file(), printed()).toEqual([]) }, { timeout: 20_000, interval: 100 })
+    desk.set({ takes: 'works' }); desk.session(); const typed = desk.typed(); expect(await says('a-2')).toMatchObject({ status: 403, code: 'speaker-not-open' }); expect(desk.typed()).toEqual(typed)
+  }, 90_000)
+
+  it('closed to an agent right after it was opened once more, a session stays closed, also where a word of that agent\'s was just going in', async () => {
+    const { b, desk, cli, row, printed } = await runs('--say', '--interval', '60'), one = 'claude-code:one', agent = { id: 'mcp:helper', name: '小帮手' }, hands = b.token('session.owner-voice'); let n = 0
+    const lets = (on: boolean): Promise<Record<string, any>> => b.call('POST', 'user/session/lets', { id: one, agent, on, request_id: `l-${String(++n)}`, ...(on ? { speaker: OWNER, browser: BROWSER } : {}) }, hands), says = (request_id: string): Promise<Record<string, any>> => b.say({ id: one, request_id, text: 'go on', speaker: { kind: 'agent', ...agent }, browser: undefined }, hands)
+    await row('lets'); expect(await lets(true), printed()).toMatchObject({ status: 200, ok: true }); desk.set({ takes: 'box' }); const word = says('a-1'); await vi.waitFor(() => { expect(desk.typed(), printed()).toHaveLength(1) }, { timeout: 10_000, interval: 50 })
+    const again = lets(true); await vi.waitFor(() => { expect(JSON.parse(readFileSync(join(cli, 'lets.json'), 'utf8')), printed()).toMatchObject([{ at: expect.any(Number) }]) }); await new Promise(go => setTimeout(go, 500)); let over = false; const closed = lets(false).then(answer => { over = true; return answer }); await vi.waitFor(async () => { expect(await b.of(one), printed()).not.toHaveProperty('opened') }, { timeout: 4_000, interval: 50 }); expect(over).toBe(false)
+    expect([await again, await closed]).toMatchObject([{ status: 200, ok: true, recalled: [], going: ['a-1'] }, { status: 200, ok: true, opened: [], recalled: [], going: ['a-1'] }]); await word; const all = desk.typed(); expect(JSON.parse(readFileSync(join(cli, 'lets.json'), 'utf8'))).toEqual([]); desk.set({ takes: 'works' }); expect(await says('a-2')).toMatchObject({ status: 403, code: 'speaker-not-open' }); expect(desk.typed()).toEqual(all)
   }, 60_000)
 
   it.each(['claude-code', 'codex'])('closes a session of %s by itself once the delegate it was opened with is its owner\'s no more: what waits there comes back with the next report, out of the line of Codex too', async harness => {

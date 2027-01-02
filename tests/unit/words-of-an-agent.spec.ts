@@ -33,7 +33,9 @@ async function at(by: Desk['by'] = 'tmux', first: Partial<Desk> = {}, more: obje
     says: (text: string, how: object = {}): Promise<Row> => program({ session: desk.id, text, mode: 'steer', request_id: `a-${String(++n)}`, speaker: HELPER, by: 'd-1', ...how }),
     owner: (text: string, how: object = {}): Promise<Row> => program({ session: desk.id, text, mode: 'steer', request_id: `o-${String(++m)}`, browser: CHROME, speaker: MORGAN, by: 'd-1', ...how }),
     /** The owner closes it again. */
-    closes: (agent = HELPER, before?: number): Promise<{ back: string[]; going: string[] }> => program.shut(desk.id, agent.id, before), closesAt: (session: string, agent = HELPER): Promise<object> => program.shut(session, agent.id),
+    closes: (agent = HELPER, before?: number): Promise<{ back: string[]; going: string[] }> => { lets.close(desk.id, agent.id, before); return program.unsay(desk.id, agent.id) }, closesAt: (session: string, agent = HELPER): Promise<object> => { lets.close(session, agent.id); return program.unsay(session, agent.id) },
+    /** And opens it anew, which takes back what was said before. */
+    opensAnew: (session = desk.id): Promise<{ back: string[]; going: string[] }> => { lets.open(session, HELPER, 'd-1', CHROME); return program.unsay(session, HELPER.id) },
     /** What the page is told of these numbers of Codex' own line. */
     queued: (ids: string[]): Row[] => program.queuedIds('codex:one', ids),
     recall: (said: string, agent: string | undefined, delegate = 'd-1'): Promise<Row | undefined> => program.recallHeld(desk.id, said, delegate, agent),
@@ -74,6 +76,15 @@ describe('an agent\'s words for a session that the owner has opened to it', () =
     d.session(); expect(await d.says(`what is ${PAGE}`)).toEqual(NOW); expect(d.typed().at(-1)).toBe(d.keys(`what is ${PAGE}`))
   }, 30_000)
 
+  it('name no file there, nor does the name of the one that says them: an `@` that could do so gets a backslash before it, or is another sign for Antigravity; all else stays, in Codex and in the owner\'s own words everything', async () => {
+    const d = await at(), goes = async (text: string, typed: string): Promise<void> => { d.session(); expect(await d.says(text), JSON.stringify(text)).toEqual(NOW); expect(d.typed().at(-1), JSON.stringify(text)).toBe(`${pasted(LEAD)}\n\n${typed.split('\n').map(pasted).join('\n')}\n${pasted(ENDS)}\r`) }; d.opens()
+    for (const before of ['', 'see ', 'see\t', 'see\u3000', 'see\u00a0', 'see\u200b', 'see\u2060', 'see\u3164', '见、', '见。', '见？', '见！', 'see it\n']) await goes(`${before}@../notes.txt`, `${before}\\@../notes.txt`)
+    await goes('see @"my notes.txt", @agent-planner', 'see \\@"my notes.txt", \\@agent-planner'); for (const text of ['robin@example.com and git@example.com:one/two', 'the `@scope/one`, (@Inject()), \\@notes.txt']) await goes(text, text)
+    d.opens({ ...HELPER, name: 'x @a.txt' }); d.session(); await d.says('go on'); expect(d.typed().at(-1)).toContain('「x \\@a.txt」'); d.session(); await d.owner('see @../notes.txt'); expect(d.typed().at(-1)).toBe(d.ownKeys('see @../notes.txt'))
+    const agy = await at('tmux', { harness: 'antigravity' }); agy.opens(); await agy.says('see @notes.txt, robin@example.com'); expect(agy.typed()).toEqual([`${pasted(whole('see ＠notes.txt, robin＠example.com'))}\r`])
+    const line: string[] = [], codex = await at('tmux', {}, { native: (session: string) => session === 'codex:one' ? async (text: string, { begun }: { begun(size: number): void }) => { begun(0); line.push(text); return NOW } : undefined }); codex.allow({ allowed: true, destinations: ['codex'] }); codex.opens(HELPER, 'd-1', 'codex:one'); await codex.says('see @notes.txt', { session: 'codex:one' }); expect(line).toEqual([`${LEAD}\n\nsee @notes.txt`])
+  }, 40_000)
+
   it.each(WAYS)('go in nowhere else: %s', async (_where, by) => {
     const d = await at(by), modes = ['steer', 'queue'], tries = async (what: string, more: object, answer: object): Promise<void> => { for (const mode of modes) expect(await d.says('go on', { mode, ...more }), `${what} ${mode}`).toEqual(answer) }
     await tries('closed', {}, NO); d.opens(); d.opens(OTHER, 'd-1', 'claude-code:two')
@@ -112,6 +123,15 @@ describe('closed again, nothing of it goes in any more:', () => {
     expect(await d.says('three')).toEqual(NO); expect(await d.closes()).toEqual({ back: [], going: [] }); d.session(); for (let n = 0; n < 2; n++) { d.session(); await d.reports('idle') }; expect(d.typed()).toHaveLength(2); expect(d.typed().join()).not.toMatch(/one|two|three/)
   }, 20_000)
 
+  it('of what was closed by another hand only its own is told of', async () => {
+    const d = await at(), two = 'claude-code:two'; d.opens(); d.opens(OTHER); d.opens(HELPER, 'd-1', two); d.session({ status: 'busy' }); for (const more of [{}, { speaker: OTHER }, { session: two }]) expect(await d.says('go on', { mode: 'queue', ...more })).toEqual(WAITS)
+    d.lets.close(d.id, OTHER.id); d.lets.close(two, HELPER.id); expect(await d.closes()).toEqual({ back: ['a-1'], going: [] }); expect(d.inFile().map(one => one.said)).toEqual(['a-2', 'a-3']); await d.reports('working'); expect(d.inFile()).toEqual([])
+  })
+
+  it('is known as taken back also when the notes of this program were begun anew meanwhile', async () => {
+    const d = await at(); d.opens(); d.session({ status: 'busy' }); expect(await d.says('go on', { mode: 'queue' })).toEqual(WAITS); rmSync(d.file('said.jsonl')); d.startAgain(); expect(await d.closes()).toEqual({ back: ['a-1'], going: [] }); expect(d.held()).toEqual([])
+  })
+
   it('also what waited when this program was not running, or when the file was closed by another hand: with the next report, and it stays out when it is opened once more', async () => {
     for (const again of [true, false]) {
       const d = await at(); d.opens(); d.session({ status: 'busy' }); expect(await d.says('go on', { mode: 'queue' })).toEqual(WAITS); if (again) d.startAgain(); expect(d.held()).toHaveLength(1); d.lets.close(d.id, HELPER.id); d.session()
@@ -132,8 +152,20 @@ describe('closed again, nothing of it goes in any more:', () => {
 
   it('what is being typed just then is told as on its way; what was stopped before a key is neither, and what comes after an opening that is newer stays', async () => {
     const d = await at('tmux', { takes: 'box once' }); d.opens(); d.opens(OTHER); const going = d.says('go on'); await vi.waitFor(() => { expect(d.typed()).toHaveLength(1) }, 10_000); expect(await d.closes(OTHER)).toEqual({ back: [], going: [] }); expect(await d.closes()).toEqual({ back: [], going: ['a-1'] }); expect(await going).toEqual(NOW)
+    // Asked for twice before a key was pressed, each answer has it among what came back.
+    let half = 'half', twice: Array<Promise<object>> = []; const g = await at('tmux', {}, meanwhile(() => { g.set({ screen: box(half += ' more') }); if (twice.length === 0) twice = [g.opensAnew(), g.closes()] })); g.opens(); g.session({ status: 'busy' }); await g.says('go on', { mode: 'queue' }); g.session(); g.set({ screen: box(half) }); await g.reports('idle')
+    expect(await Promise.all(twice)).toEqual([{ back: ['a-1'], going: [] }, { back: ['a-1'], going: [] }]); expect(g.typed()).toEqual([]); expect(g.held()).toEqual([])
     let closing: Promise<object> | undefined; const e = await at('tmux', { screen: box('half') }, meanwhile(() => { closing ??= e.closes() })); e.opens(); expect(await e.says('go on')).toEqual(NO); expect(await closing).toEqual({ back: [], going: [] }); expect(e.typed()).toEqual([])
     const f = await at(); f.opens(); const { at: opened } = f.lets.of(f.id)[0]!; f.session({ status: 'busy' }); await f.says('go on', { mode: 'queue' }); expect(await f.closes(HELPER, opened - 1)).toEqual({ back: [], going: [] }); expect(f.held()).toHaveLength(1); expect(await f.closes(HELPER, opened)).toEqual({ back: ['a-1'], going: [] })
+  }, 20_000)
+
+  it('opened anew, what was said before comes back, and what is said from then on stays, also while it is still looked what became of the others', async () => {
+    const d = await at('tmux', { takes: 'box once' }); d.opens(); d.session(); const going = d.says('go on'); await vi.waitFor(() => { expect(d.typed()).toHaveLength(1) }, 10_000); const late = d.says('the lids', { mode: 'queue' }), anew = d.opensAnew(), next = d.says('and then', { mode: 'queue' })
+    expect(await anew).toEqual({ back: [], going: ['a-1'] }); expect([await going, await late, await next]).toEqual([NOW, NO, WAITS]); expect(d.held().map(one => one.said)).toEqual(['a-3']); await d.reports('working'); expect(await d.opensAnew()).toEqual({ back: ['a-3'], going: [] }); expect(d.held()).toEqual([])
+    // In Codex' own line, and in that of a session that was opened from the page, it is the same.
+    const line: string[] = []; let q = 0; const native = (session: string) => session !== 'codex:one' ? undefined : Object.assign(async (_text: string, { begun, queued }: { begun(size: number): void; queued(id: string): void }) => { begun(0); line.push(`q-${String(++q)}`); queued(line.at(-1)!); return WAITS }, {
+      listQueue: async () => [...line], recall: async (id: string) => { await new Promise(go => setTimeout(go, 300)); const was = line.indexOf(id); if (was >= 0) line.splice(was, 1); return { ok: true, recalled: was >= 0 } },
+    }), e = await at('tmux', {}, { native }), codex = { session: 'codex:one' }; e.allow({ allowed: true, destinations: ['codex'] }); e.opens(HELPER, 'd-1', 'codex:one'); expect(await e.says('one', codex)).toEqual(WAITS); const other = e.opensAnew('codex:one'); expect(await e.says('two', codex)).toEqual(WAITS); expect(await other).toEqual({ back: ['a-1'], going: [] }); expect(line).toEqual(['q-2'])
   }, 20_000)
 
   it('what comes into Codex\' own line while that is being closed comes out again, and what cannot be taken out then does so later, also when the same agent was let in again with the same delegate', async () => {
@@ -168,17 +200,17 @@ describe('closed again, nothing of it goes in any more:', () => {
 describe('in a session that was opened from the page', () => {
   const cleanups: Array<() => Promise<void> | void> = [], WAIT = { timeout: 10_000, interval: 20 }; afterEach(async () => { while (cleanups.length > 0) await cleanups.pop()!() })
   /** Its program runs here, without a window; the browser may open sessions. */
-  async function held() {
+  async function held(harness = 'agy') {
     const e = makeEnv('acp-of-an-agent-', cleanups), folder = join(e.root, 'cli'); mkdirSync(folder); vi.resetModules(); const allow = (allowed: boolean): void => { writeFileSync(join(folder, 'browsers.json'), JSON.stringify({ [CHROME.mark]: { name: CHROME.name, allowed, opens: true, at: 1 } })) }; allow(true)
-    const { sayer } = await import('../../cli/say.mjs'), lets = sessionLets(folder), options = { dir: e.dir, home: e.home, log: e.log, harnesses: [e.harness('agy', ['--profile', 'agy'])], lets: (id: string, agent: string, by: string | undefined, opened: number | undefined) => isHeard ? lets.one(id, agent, by, opened) !== undefined : undefined }
-    let isHeard = true, acp = await AcpSessions.at(options); cleanups.push(() => acp.end()); const program = sayer(e.home, folder, () => undefined, { lets, says: false, acp: () => acp }), id = await acp.open({ harness: 'agy', folder: e.work, asksFirst: true }); let n = 0, m = 0
+    const { sayer } = await import('../../cli/say.mjs'), lets = sessionLets(folder), options = { dir: e.dir, home: e.home, log: e.log, harnesses: [e.harness(harness, ['--profile', 'agy'])], lets: (id: string, agent: string, by: string | undefined, opened: number | undefined) => isHeard ? lets.one(id, agent, by, opened) !== undefined : undefined }
+    let isHeard = true, acp = await AcpSessions.at(options); cleanups.push(() => acp.end()); const program = sayer(e.home, folder, () => undefined, { lets, says: false, acp: () => acp }), id = await acp.open({ harness, folder: e.work, asksFirst: true }); let n = 0, m = 0
     const opens = (agent = HELPER): void => { lets.open(id, agent, 'd-1', CHROME) }
     return {
       id, lets, allow, opens, acp: () => acp, again: async (hears = true, meanwhile = (_kept: string): void => undefined) => { await acp.end(); meanwhile(join(e.dir, 'sessions.json')); isHeard = hears; acp = await AcpSessions.at(options) },
       /** The home has answered for the first time since. */
       hears: (): void => { isHeard = true; acp.resumeQueued() },
       says: (text: string, how: object = {}): Promise<Row> => program({ session: id, text, mode: 'steer', request_id: `a-${String(++n)}`, speaker: HELPER, by: 'd-1', ...how }), owner: (text: string): Promise<Row> => program({ session: id, text, mode: 'steer', request_id: `o-${String(++m)}`, browser: CHROME, speaker: MORGAN, by: 'd-1' }),
-      closes: (agent = HELPER): Promise<object> => program.shut(id, agent.id), heard: (): unknown[] => e.readLog().filter(row => row.event === 'turn-done').map(row => row.text), rests: () => vi.waitFor(() => { expect(acp.list()[0]!.state).toBe('idle') }, WAIT), waits: () => acp.waiting(id), state: () => acp.list()[0]!.state,
+      closes: (agent = HELPER): Promise<object> => { lets.close(id, agent.id); return program.unsay(id, agent.id) }, opensAnew: (): Promise<object> => { opens(); return program.unsay(id, HELPER.id) }, heard: (): unknown[] => e.readLog().filter(row => row.event === 'turn-done').map(row => row.text), rests: () => vi.waitFor(() => { expect(acp.list()[0]!.state).toBe('idle') }, WAIT), waits: () => acp.waiting(id), state: () => acp.list()[0]!.state,
       reports: async (): Promise<void> => { await Promise.all(program.flushHeld([])) }, back: (): unknown[] => readFileSync(join(folder, 'said.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as Row).filter(note => note.do === 'recall').map(note => note.said),
     }
   }
@@ -195,6 +227,7 @@ describe('in a session that was opened from the page', () => {
     await vi.waitFor(() => { expect(d.heard()).toEqual([its(LONG), 'their own', its('and then')]) }, WAIT); await d.rests()
     // Closed when the session has it already: that is not told as refused.
     expect(await d.owner(LONG)).toEqual(NOW); acp.say = async (...all) => { const out = await say(...all); await vi.waitFor(() => { expect(d.heard().at(-1)).toBe(its('fifth')) }, WAIT); d.lets.close(d.id, HELPER.id); return out }; expect(await d.says('fifth')).toEqual(WAITS)
+    const e = await held('claude-code'); e.opens(); await e.says('see @../notes.txt'); await vi.waitFor(() => { expect(e.heard()).toEqual([its('see \\@../notes.txt')]) }, WAIT)
   }, 30_000)
 
   it('the owner\'s go in before those; what was said before the owner stopped it goes on once whoever said it says more, or the owner does', async () => {
@@ -207,13 +240,18 @@ describe('in a session that was opened from the page', () => {
     expect(await d.owner('and now')).toEqual(WAITS); await last('their own', 'and now', its('of another').replace(HELPER.name, OTHER.name)); await d.rests(); expect(waits()).toEqual([])
     // So it is where a version that kept it for the session alone has written it down.
     await d.owner(SLOW); await d.owner('later'); await d.acp().stop(d.id); await d.again(true, kept => { const all = JSON.parse(readFileSync(kept, 'utf8')) as Record<string, { stoppedByHuman: boolean; waits: Row[] }>, { stoppedByHuman, waits: [word] } = all[d.id]!; expect([stoppedByHuman, word!.stopped]).toEqual([true, true]); delete word!.stopped; writeFileSync(kept, JSON.stringify(all)) })
-    expect(d.state()).toBe('idle'); expect(await d.says('alone')).toEqual(NOW); await last(its('alone')); await d.rests(); expect(waits()).toEqual(['o-5']); await d.owner('at last'); await last('later', 'at last')
+    expect(d.state()).toBe('idle'); expect(await d.says('alone')).toEqual(NOW); await last(its('alone')); await d.rests(); expect(waits()).toEqual(['o-5']); await d.owner('at last'); await last('later', 'at last'); await d.rests()
+    // Another's stays where it is stopped, without this program being started again; and what is said after a stop is stopped by none that starts again.
+    await d.owner(SLOW); await d.says('of another', { speaker: OTHER }); await d.acp().stop(d.id); await d.says(LONG); await d.says('and then'); await last(its(LONG), its('and then')); await d.rests(); expect(d.waits()).toMatchObject([{ from: { name: OTHER.name } }])
+    await d.says(SLOW); await d.says('once more'); await d.again(); await last(its('once more')); await d.rests(); expect(d.waits()).toHaveLength(1)
   }, 60_000)
 
   it('no more than fifty of one agent\'s wait there, whatever others say, and as many of the owner\'s as they like', async () => {
     const d = await held(); d.opens(); d.opens(OTHER); await d.owner('slowly [[delay:20000]]'); const all = await Promise.all(Array.from({ length: 51 }, (_, n) => d.says(`word ${String(n)}`))); expect(all.slice(0, 50)).toEqual(all.slice(0, 50).map(() => WAITS)); expect(all[50]).toEqual({ code: 'queue-full' })
     expect(await d.says('of another', { speaker: OTHER })).toEqual(WAITS); const own = await Promise.all(Array.from({ length: 51 }, () => d.owner('their own'))); expect(own).toEqual(own.map(() => WAITS)); expect(d.waits()).toHaveLength(102); d.lets.close(d.id, HELPER.id); d.lets.close(d.id, OTHER.id); await d.reports(); expect(d.waits()).toHaveLength(51); await d.acp().stop(d.id)
-  }, 30_000)
+    // Those that were stopped take up no room: they wait for its next words.
+    const e = await held(); e.opens(); await e.owner('slowly [[delay:20000]]'); for (let n = 0; n < 50; n++) await e.says(`word ${String(n)}`); await e.acp().stop(e.id); expect(await e.says('and now')).toEqual(WAITS); await vi.waitFor(() => { expect(e.heard().at(-1)).toBe(its('and now')) }, WAIT)
+  }, 40_000)
 
   it('closed, what waits there comes back at once; also what waits for a program that is started again, and nothing of the owner\'s', async () => {
     const d = await held(); d.opens(); d.opens(OTHER); await d.says(LONG); await d.says('second'); await d.owner('their own'); await d.says('of another', { speaker: OTHER }); d.opens(THIRD); await d.says('of a third', { speaker: THIRD }); d.lets.close(d.id, THIRD.id); expect(await d.closes()).toEqual({ back: ['a-2'], going: [] }); expect(d.waits().map(one => one.said)).toEqual(['o-1', 'a-3'])
@@ -223,14 +261,16 @@ describe('in a session that was opened from the page', () => {
     d.opens(); await d.owner(LONG); await d.says('by then'); d.lets.close(d.id, HELPER.id); await d.reports(); expect(d.waits()).toEqual([]); expect(d.back()).toEqual(['a-2', 'a-4', 'a-6']); d.opens(); await d.rests(); expect(d.heard()).not.toContain(its('by then'))
     d.opens(); await d.owner(LONG); await d.says('later'); await d.again(); expect(d.waits()).toMatchObject([{ said: 'a-7' }]); d.lets.close(d.id, HELPER.id); await d.owner('at last'); await vi.waitFor(() => { expect(d.heard().at(-1)).toBe('at last') }, WAIT); await d.rests(); expect(d.heard()).not.toContain(its('later')); expect(d.waits()).toEqual([])
     // Opened once more before any report, with the same delegate.
-    d.opens(); await d.owner(LONG); await d.says('before'); d.lets.close(d.id, HELPER.id); d.opens(); await d.says('after'); await d.reports(); expect(d.waits().map(one => one.text)).toEqual([its('after')]); await vi.waitFor(() => { expect(d.heard().at(-1)).toBe(its('after')) }, WAIT); expect(d.heard()).not.toContain(its('before'))
+    d.opens(); await d.owner(LONG); await d.says('before'); expect(await d.opensAnew()).toEqual({ back: [expect.stringMatching(/^a-/)], going: [] }); await d.says('between'); d.lets.close(d.id, HELPER.id); d.opens(); await d.says('after'); await d.reports(); expect(d.waits().map(one => one.text)).toEqual([its('after')]); await vi.waitFor(() => { expect(d.heard().at(-1)).toBe(its('after')) }, WAIT); expect(d.heard()).not.toContain(its('before'))
   }, 30_000)
 
   it('when this program is started again the owner\'s words go on at once, and an agent\'s once the home has said what it has closed meanwhile', async () => {
     const d = await held(); d.opens(); await d.owner(LONG); await d.says('second'); await d.owner('their own'); await d.again(false); await vi.waitFor(() => { expect(d.heard().at(-1)).toBe('their own') }, WAIT); await d.rests(); expect(d.waits().map(one => one.said)).toEqual(['a-1'])
     // Nor do they go in behind what the owner says now.
     await d.owner('more'); await d.reports(); await vi.waitFor(() => { expect(d.heard().at(-1)).toBe('more') }, WAIT); await d.rests(); expect(d.heard()).not.toContain(its('second')); d.hears(); await vi.waitFor(() => { expect(d.heard().at(-1)).toBe(its('second')) }, WAIT); await d.rests()
-    await d.owner(LONG); await d.says('third'); await d.again(false); expect(d.state()).not.toBe('working'); d.lets.close(d.id, HELPER.id); d.hears(); expect(d.state()).not.toBe('working'); await d.reports(); expect(d.waits()).toEqual([]); expect(d.back()).toEqual(['a-2']); await d.owner('at last'); await vi.waitFor(() => { expect(d.heard().at(-1)).toBe('at last') }, WAIT); expect(d.heard()).not.toContain(its('third'))
+    await d.owner(LONG); await d.says('third'); await d.again(false); expect(d.state()).not.toBe('working'); d.lets.close(d.id, HELPER.id); d.hears(); expect(d.state()).not.toBe('working'); await d.reports(); expect(d.waits()).toEqual([]); expect(d.back()).toEqual(['a-2']); await d.owner('at last'); await vi.waitFor(() => { expect(d.heard().at(-1)).toBe('at last') }, WAIT); expect(d.heard()).not.toContain(its('third')); await d.rests()
+    // An agent's that is too old to begin with holds up none of the owner's.
+    d.opens(); await d.owner(LONG); await d.says('old'); await d.owner('fresh'); await d.again(true, kept => { const all = JSON.parse(readFileSync(kept, 'utf8')) as Record<string, { waits: Row[] }>, word = all[d.id]!.waits.find(one => one.agent)!; word.at -= 2 * 3_600_000; writeFileSync(kept, JSON.stringify(all)) }); await vi.waitFor(() => { expect(d.heard().slice(-2)).toEqual(['fresh', its('old')]) }, WAIT)
   }, 30_000)
 
   it('what has been read is told as read to the one that said it alone', async () => {
@@ -287,6 +327,8 @@ describe('the owner\'s own words, where an agent\'s wait already', () => {
     clock += 3 * 60_000; expect(e.stuck()).toEqual({ since: clock - 3 * 60_000, why: 'access' }); e.session(); await e.reports('idle'); expect(e.typed()).toEqual([e.ownKeys('do it'), e.ownKeys('and wrap it')]); expect(e.held().map(one => one.said)).toEqual(['a-1'])
     // A goal of the owner's waits for the owner's own words, and for none of an agent's.
     await e.reports('idle'); await e.reports('idle'); expect(e.yields()).toBe(false)
+    // Only while one of those goes in.
+    browsers(e, true); const goes = e.reports('idle'); expect(e.yields()).toBe(true); await goes; expect(e.typed().at(-1)).toBe(e.keys('go on'))
   }, 30_000)
 
   it('go in first, and one goes in with each report, also where its session does not show yet that it works; where theirs may not go in, an agent\'s does', async () => {
@@ -296,7 +338,20 @@ describe('the owner\'s own words, where an agent\'s wait already', () => {
     e.session({ status: 'busy' }); await e.owner('and wrap it', { mode: 'queue', browser: second }); e.session(); await e.reports('idle'); expect(e.typed()).toHaveLength(1); expect(e.held().map(one => one.said)).toEqual(['o-1', 'o-2'])
     // Somebody writes there just as the owner's are to go in: an agent's do not pass them because of that.
     let half = 'half', writes = true; const f = await at('tmux', {}, meanwhile(() => { if (writes) f.set({ screen: box(half += ' more') }); writes = false })); f.opens(); f.session({ status: 'busy' }); await f.says('go on', { mode: 'queue' }); await f.owner('their own', { mode: 'queue' }); f.session(); f.set({ screen: box(half) })
-    await f.reports('idle'); expect(f.typed()).toEqual([]); expect(f.held()).toMatchObject([{ said: 'o-1', why: 'draft' }, { said: 'a-1' }]); await f.reports('idle'); expect(f.typed()).toEqual([`${ASIDE}${f.ownKeys('their own')}`])
+    await f.reports('idle'); expect(f.typed()).toEqual([]); expect(f.held()).toMatchObject([{ said: 'o-1', why: 'draft' }, { said: 'a-1', why: 'draft' }]); await f.reports('idle'); expect(f.typed()).toEqual([`${ASIDE}${f.ownKeys('their own')}`])
+    half = 'half'; writes = true; const g = await at('tmux', {}, meanwhile(() => { if (writes) g.set({ screen: box(half += ' more') }) })); browsers(g, true); g.lets.open(g.id, HELPER, 'd-1', second); g.session({ status: 'busy' }); await g.says('go on', { mode: 'queue' }); await g.owner('their own', { mode: 'queue' }); writeFileSync(g.file('browsers.json'), JSON.stringify({ [CHROME.mark]: { name: CHROME.name, at: 1, allowed: true } }))
+    g.session(); g.set({ screen: box(half) }); await g.reports('idle'); expect(g.held()).toMatchObject([{ said: 'o-1', why: 'draft' }, { said: 'a-1', why: 'access' }]); expect(g.typed()).toEqual([])
+    // Theirs may not go in there any more by then: that keeps nobody else out.
+    const h = await at('tmux', { screen: box('half') }, meanwhile(() => { browsers(h, false) })); browsers(h, true); h.lets.open(h.id, HELPER, 'd-1', second); h.session({ status: 'busy' }); await h.says('go on', { mode: 'queue' }); await h.owner('their own', { mode: 'queue' })
+    h.session(); await h.reports('idle'); expect(h.held().map(({ said, why }) => [said, why])).toEqual([['o-1', 'access'], ['a-1', undefined]]); expect(h.typed()).toEqual([])
+    // What was taken back meanwhile waits for nothing.
+    half = 'half'; const k = await at('tmux', {}, meanwhile(() => { k.set({ screen: box(half += ' more') }); void k.recall('a-1', HELPER.id) })); k.opens(); k.session({ status: 'busy' }); await k.says('go on', { mode: 'queue' }); await k.owner('their own', { mode: 'queue' }); k.session(); k.set({ screen: box(half) })
+    await k.reports('idle'); expect(k.held().map(({ said, why }) => [said, why])).toEqual([['o-1', 'draft']]); expect(k.notes().filter(note => note.do === 'held-why').map(note => note.request_id)).toEqual(['o-1'])
+    // A window that cannot be looked at is so for each.
+    const i = await at(); i.opens(); i.session({ status: 'busy' }); await i.says('go on', { mode: 'queue' }); await i.owner('their own', { mode: 'queue' }); i.session(); i.set({ screen: null }); await i.reports('idle'); expect(i.held().map(({ said, why }) => [said, why])).toEqual([['o-1', 'access'], ['a-1', 'access']])
+    // What keeps out one that may go in while the session works is no reason for one that waits until that is over: each is noted once.
+    half = 'half'; const j = await at('tmux', {}, meanwhile(() => { j.set({ screen: box(half += ' more', { foot: AT_WORK['claude-code'] }) }) })); j.opens(); j.session(asks()); expect(await j.says('go on')).toEqual(STEP); j.session({ status: 'busy' }); j.set({ screen: box(half, { foot: AT_WORK['claude-code'] }) }); expect(await j.owner('their own', { mode: 'queue' })).toEqual(WAITS)
+    for (let n = 0; n < 3; n++) await j.reports('working'); expect(j.held().map(({ said, why }) => [said, why])).toEqual([['o-1', 'busy'], ['a-1', 'draft']]); expect(j.notes().filter(note => note.do === 'held-why').map(note => [note.request_id, note.why]).sort()).toEqual([['a-1', 'draft'], ['o-1', 'busy']])
   }, 20_000)
 
   it('are not too many because of those, nor are the words of one agent because of another\'s', async () => {

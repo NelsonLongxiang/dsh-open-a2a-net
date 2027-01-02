@@ -521,16 +521,15 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
         goals?.doubted(id, said)
         return { ok: true, recalled: false, why: read ? 'read' : 'gone' }
       }
-      /** Opens a session to an agent, with the delegate of the owner's and from the browser that this was asked with; or closes it to that one, and takes back what it said there and the session does not have yet. */
+      /** Opens a session to an agent, with the delegate of the owner's and from the browser that this was asked with; or closes it to that one. Either counts at once; what it said there before, and the session does not have yet, is then taken back. */
       const openTo = async (id, agent, opens) => {
-        if (opens === undefined) {
-          const { back, going } = say === undefined ? (lets.close(id, agent.id), { back: [], going: [] }) : await say.shut(id, agent.id)
-          changed()
-          return { ok: true, opened: lets.of(id), back, going }
-        }
-        if (!told.has(id)) return { ok: false, code: 'unknown-session' }
-        lets.open(id, agent, opens.by, opens.browser)
-        return { ok: true, opened: lets.of(id), back: [], going: [] }
+        if (opens === undefined) lets.close(id, agent.id)
+        else if (told.has(id)) lets.open(id, agent, opens.by, opens.browser)
+        else return { ok: false, code: 'unknown-session' }
+        // Its home hears of it before that is over: what is closed there while this machine is away is the opening it knows of.
+        void tell()
+        const { back, going } = await say?.unsay(id, agent.id) ?? { back: [], going: [] }
+        return { ok: true, opened: lets.of(id), back, going }
       }
       /** What a session can run on, or the switch to what was `asked`: of Claude Code in a window of its own. */
       const modelsOf = async (id, asked, speaker, reqKey) => {

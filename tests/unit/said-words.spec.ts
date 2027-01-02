@@ -45,6 +45,10 @@ describe('a saying from the page stands under its number', () => {
     for (const n of [1, 2, 3]) s.page(`r-${String(n)}`, 'go\ton\r\n', () => { if (n > 1) s.came('go    on'); rows.push(n > 1 ? s.next('go    on') : s.typed('go    on')) })
     expect(s.told).toEqual({ 'r-1': rows[0], 'r-2': rows[1], 'r-3': rows[2] })
   })
+  it('also where its program leaves out signs that do not show, or makes a letter and its mark one', () => {
+    const s = at(), rows: number[] = []; for (const [n, [said, logged]] of [['done \u2714\ufe0f', 'done \u2714'], ['one\u200btwo', 'onetwo'], ['cafe\u0301', 'caf\u00e9'], ['\u200b go', 'go'], ['\u{1f469}\u200d\u{1f33e}', '\u{1f469}\u200d\u{1f33e}']].entries()) s.page(`r-${String(n)}`, said!, () => { rows.push(s.typed(logged!)) })
+    expect(Object.values(s.told)).toEqual(rows); s.page('r-9', 'cafe', () => { s.typed('caf\u00e9') }); expect(s.told['r-9']).toBeUndefined()
+  })
   it('also when it was at rest and works by then, and while others go in that waited before it', () => {
     const s = at(); let place = 0; s.page('r-1', 'go', () => { place = s.came('go') }); expect(s.waits(place)).toEqual(['r-1']); s.came('look')
     let row = 0; s.page('r-2', 'on', () => { row = s.next('go'); s.next('look'); s.way.follow(); place = s.came('on') }); expect(s.told).toEqual({ 'r-1': row }); expect(s.waits(place)).toEqual(['r-2'])

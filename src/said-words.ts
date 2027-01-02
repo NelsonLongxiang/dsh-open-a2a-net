@@ -6,10 +6,10 @@
 import { statSync } from 'node:fs'
 import { waitsOf, wordSteps, type WordStep } from './session-events-page.js'
 
-/** The control characters and other line breaks out, as they are typed. */
-export const plain = (text: string): string => text.replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '').trim()
-/** Words as these programs write them down: a tab that is pasted becomes four spaces. */
-export const asLogged = (text: string): string => plain(text).replaceAll('\t', '    ')
+/** The control characters and other line breaks out, as they are typed; and what only turns the direction of writing, as it comes along from pages and lists of files: Claude Code takes that out at the first Enter, and waits for another. */
+export const plain = (text: string): string => text.replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\p{Bidi_Control}]/gu, '').trim()
+/** Words as these programs write them down: a tab that is pasted becomes four spaces, and some signs that do not show are left out, or made one with the letter before them. So none of these tells words apart. */
+export const asLogged = (text: string): string => plain(text.replace(/\p{Default_Ignorable_Code_Point}/gu, '').normalize('NFC')).replaceAll('\t', '    ')
 /** Where in a session's log, from a place on, a person says such words and nothing else. */
 export const placesOf = (harness: string, path: string, from: number, are: (words: string) => boolean): number[] =>
   wordSteps(harness, path, from).steps.filter(({ person, text }) => person === true && asLogged(text ?? '') !== '' && are(asLogged(text ?? ''))).map(({ place }) => place)

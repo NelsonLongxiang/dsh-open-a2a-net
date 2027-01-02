@@ -49,6 +49,8 @@ const hurry = (step = 700): void => { let now = Date.now(); vi.spyOn(Date, 'now'
 it('words go in as text: their lines and tabs, and no character that a terminal takes for a key', async () => {
   const { plain, say, typed } = await at()
   expect(plain('  one\r\ntwo\rthree\t\u0000\u0003\u001b[201~\u001b[Afour\u007f\u009b5~  \n')).toBe('one\ntwo\nthree\t[201~[Afour5~')
+  // What turns the direction of writing Claude Code takes out itself, and then waits for a second Enter; what joins the parts of one sign stays.
+  expect(plain('a\u200eb\u200f \u061cc\u202a\u202b\u202c\u202d\u202e \u2066\u2067\u2068\u2069d \u{1f469}\u200d\u{1f33e} \u2764\ufe0f')).toBe('ab c d \u{1f469}\u200d\u{1f33e} \u2764\ufe0f')
   expect(await say('one\u001b[201~\rrm x\r')).toEqual({ delivered: 'steered' })
   expect(typed()).toEqual([`${pasted('one[201~')}\n${pasted('rm x')}\r`])
 })
@@ -60,6 +62,8 @@ describe('words for a session go into its window as if typed there, with one Ent
     expect(d.typed()).toEqual([`${pasted('first')}\n\n${[200, 200, 50].map(n => pasted('😀'.repeat(n))).join('')}\r`])
     // Without a space behind it the backslash would take the Enter for a line break.
     d.set({ takes: 'log' }); expect(await d.say('more \\')).toEqual({ delivered: 'queued', until: 'step' }); expect(d.typed()[1]).toBe(`${pasted('more \\')} \r`)
+    // Of signs that do not show it leaves some out when it writes the words down, and makes a letter and its mark one.
+    const signs = 'done \u2714\ufe0f, cafe\u0301\u200b now'; expect(await d.say(signs)).toEqual({ delivered: 'queued', until: 'step' }); d.set({ takes: 'box once' }); expect(await d.say(signs)).toEqual({ delivered: 'queued', until: 'step' }); expect(d.typed().slice(2)).toEqual([`${pasted(signs)}\r`, `${pasted(signs)}\r`, '\r']); d.set({ screen: SCREENS['claude-code']() })
     // At times it writes down only that something waits, not what.
     d.set({ takes: 'noted' }); expect(await d.say('and more')).toEqual({ delivered: 'queued', until: 'step' })
   })
