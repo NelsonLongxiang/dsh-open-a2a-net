@@ -82,6 +82,10 @@ describe('one sentence to some of a team', () => {
     expect(await look({})).toMatchObject({ state: 'unsure' }); expect(await look(queued)).toMatchObject({ state: 'waiting' })
     // That page was on its way when it was taken back.
     const late = said(id), old = await next(page), recall = back(id); await brings(await next(one => one.does !== undefined), { did: { ok: true, recalled: true } }); expect((await recall).members).toMatchObject([{ recalled: true }]); await brings(old, queued); expect(await late).toMatchObject({ state: 'dead', why: 'cancelled' }); expect(((await talk()).messages as Row[]).find(one => one.said === id)).toMatchObject({ state: 'dead', why: 'cancelled' })
+    // One that was looked for on its way, and was not there yet, is looked for again as soon as it came.
+    const fourth = say('r-4'), ride = await next(one => one.text !== undefined), on4 = ((await talk()).messages as Row[]).at(-1)!, early4 = said(on4.said); await brings(await next(page), { page: { events: [], queued: [] } }); expect(await early4).toMatchObject({ state: 'unsure' })
+    await brings(ride, { said: { delivered: 'queued', until: 'turn' } }); await fourth; expect(((await talk()).messages as Row[]).at(-1)).toMatchObject({ said: on4.said, state: 'waiting' })
+    const there = said(on4.said); await brings(await next(page), { page: { events: [], queued: [{ at: 1, said: on4.task, request_id: on4.task, text: 'count the lids' }] } }); expect(await there).toMatchObject({ state: 'waiting' })
     // Of one that stands nowhere the pages are not gone through again at once.
     const third = say('r-3'); await brings(await next(one => one.text !== undefined), { said: { delivered: 'queued', until: 'turn' } }); const lost = said((await third).id); await brings(await next(page), { page: { events: [], queued: [] } }); expect(await lost).toMatchObject({ state: 'unsure' }); expect(await said((await third).id)).toMatchObject({ state: 'unsure' }); expect(asks.filter(page)).toEqual([]); on = false
     // Read and answered, and then its mailbox had no room for it any more.

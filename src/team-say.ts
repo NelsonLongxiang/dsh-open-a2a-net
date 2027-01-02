@@ -171,8 +171,8 @@ export async function sayToSeveral(d: SayDeps, running: SayingNow, { by, team, t
             : home !== undefined ? { state: 'failed', code: 'other-host', error: 'this member lives at another host: say it there', home } : { state: 'failed', code: 'not-there', error: 'nobody here knows where this member is' }
       } catch { came = { state: 'unsure' } }
       // It may have been taken back, or read, before this host heard that it went.
-      const went = d.book.get(id)?.members.find(({ to }) => to === one.handle)?.went
-      told.set(one.handle, { ...row(one, came), ...(went === undefined ? {} : { went }) }); d.book.put(said, [told.get(one.handle)!])
+      const { unsure, ...went } = d.book.get(id)?.members.find(({ to }) => to === one.handle)?.went ?? {}
+      told.set(one.handle, { ...row(one, came), ...(Object.keys(went).length > 0 ? { went } : {}) }); d.book.put(said, [told.get(one.handle)!])
     }))
     return { ...said, members: named.map(handle => told.get(handle) ?? earlier.get(handle)!) }
   })()

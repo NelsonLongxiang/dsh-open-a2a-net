@@ -64,7 +64,7 @@ describe('goal state on GET /__dsh_a2a/user/sessions', () => {
 
   it('says of a session that is not loaded whether nobody has read yet if it has a goal', async () => {
     const goal = { goal: { id: 'g-1', revision: 1, objective: 'work', phase: 'active', maxGoalRounds: 20 }, roundsStarted: 6 }
-    for (const [what, values, told] of [['the list has none', { goal: null }, {}], ['the list has one', { goal }, { goal: { id: 'g-1', state: 'stopped', why: 'disarmed', rounds: 6, maxRounds: 20 } }], ['the list does not say', {}, { goalUnread: true }]] as const) {
+    for (const [what, values, told] of [['the list has none', { goal: null }, {}], ['the list has one', { goal }, { goal: { id: 'g-1', state: 'stopped', why: 'disarmed', rounds: 6, maxRounds: 20 } }], ['the list does not say', {}, { goalUnread: true }], ['the list says what nobody knows', { goal: { goal: { phase: 'dreaming' } } }, { goalUnread: true }]] as const) {
       const h = await asleep({ values }), row = async (): Promise<Record<string, unknown>> => { const { goal: has, goalUnread } = await h.row(); return { ...(has === undefined ? {} : { goal: has }), ...(goalUnread === undefined ? {} : { goalUnread }) } }
       // A host without goals has none to read.
       await new Promise(resolve => setTimeout(resolve, 20)); if ('goalUnread' in told) expect(await row(), what).toEqual({})
@@ -138,6 +138,7 @@ describe('goal state on GET /__dsh_a2a/user/sessions', () => {
     h.controller.list = (() => new Promise(resolve => { answer = resolve })) as never
     h.unload(); h.node.ctx.emit('agent/disposed', { agent: apart.agent } as never)
     expect(await rounds()).toEqual([undefined, undefined])
+    h.node.ctx.provide('goals' as never, { get: () => undefined } as never); expect((await h.call('GET', 'user/sessions')).sessions.find(({ id }: { id: string }) => id === HAS)).toHaveProperty('goalUnread', true)
     answer(listed(5)); await vi.waitFor(async () => { expect(await rounds()).toEqual([5, 5]) })
   })
 })

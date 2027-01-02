@@ -117,10 +117,10 @@ export function registerTeamSayFaces(server: WebServer, d: TeamSayFaceDeps): voi
   const look = async ({ to, task, session, went }: SentTo, at: number): Promise<Went> => {
     if (went?.done_at !== undefined || went?.over !== undefined) return went
     if (session !== undefined) {
-      // Words that stood nowhere a moment ago are not looked for through all those pages again at once.
+      // Words that stood nowhere a moment ago are not looked for through all those pages again at once, unless they were still on their way.
       if (Date.now() - (nowhere.get(task) ?? 0) < AGAIN_MS) return { unsure: true }
       const now = await lookFor(before => d.page(session, before), task, at, Date.now()).catch(() => undefined)
-      if (now?.unsure === true) { if (nowhere.size >= 1_000) nowhere.clear(); nowhere.set(task, Date.now()) }
+      if (now?.unsure === true && !running.has(task.slice(0, task.lastIndexOf('.')))) { if (nowhere.size >= 1_000) nowhere.clear(); nowhere.set(task, Date.now()) }
       return now ?? { unsure: true }
     }
     const row = d.mailOf(to).find(one => one.task_id === task && one.receipt_for === undefined)
