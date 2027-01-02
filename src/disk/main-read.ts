@@ -1,7 +1,7 @@
 /** Owner-only projections. Neither permission to accept nor a signed decision is available here. */
 import { join } from 'node:path'
 import { hideSecrets } from '../session-templates.ts'
-import { isCommit, missing } from './address.ts'
+import { DiskError, isCommit, missing } from './address.ts'
 import { ensure, identity, names, page, type Selection } from './catalog.ts'
 import type { Pin } from './layerfs.ts'
 import { checkChanges, hash, mainChain, rollback, type Chain } from './main-chain.ts'
@@ -68,14 +68,32 @@ function validate(p: Proposal) {
   checkChanges(p.changes)
 }
 
-async function proposals(log: MainLog, query: Selection, chain: Chain) {
-  // Check the directories before opening records. A missing rejection log must not resurrect a proposal.
-  const rejected = new Set(await names(join(log.root, 'rejected')))
+// A surviving proposal can witness a missing last revision even if every remaining
+// numbered file is contiguous. Never synthesize the missing revision from the proposal.
+function observeBase(chain: Chain, p: Proposal) {
+  const { revision } = chain.status
+  if (revision !== null && Number.isSafeInteger(p.base?.order) && p.base.order > revision && isCommit(p.base.version)) {
+    chain.status.brokenAt ??= revision + 1
+    chain.status.currentMain = null
+    chain.status.revision = null
+  }
+}
+
+export async function mainRead(directory: string, seed: Pin, query: Selection) {
+  const log = new MainLog(directory, query.team, seed)
+  const chain = await mainChain(log)
+  const historyOnly = query.section === 'main-history'
+  if (query.proposal && chain.proposals.has(query.proposal)) missing()
+  // A missing rejection log must not resurrect a proposal. The history view needs only the bases.
+  const rejected = new Set(historyOnly ? [] : await names(join(log.root, 'rejected')))
   const files = await names(join(log.root, 'proposals'))
-  const items = []
+  const items: ReturnType<typeof assessment>['summary'][] = []
+  let selected: Proposal | undefined
   let incomplete = false
   for (const name of files) {
-    if (query.proposal && name !== query.proposal + '.json') continue
+    const requested = query.proposal !== undefined && name === query.proposal + '.json'
+    const baseOnly = historyOnly || (query.proposal !== undefined && !requested)
+    if (baseOnly && chain.status.revision === null) continue
     let p
     try {
       ensure(/^[a-f0-9]{64}\.json$/.test(name))
@@ -85,27 +103,37 @@ async function proposals(log: MainLog, query: Selection, chain: Chain) {
         continue
       }
       p = await log.proposal(id)
+      observeBase(chain, p)
+      if (baseOnly) continue
       if (rejected.has(name)) {
         ensure((await log.outcome(p, []))?.state === 'rejected')
         continue
       }
       validate(p)
-    } catch {
+    } catch (error) {
+      if (requested) {
+        if (error instanceof DiskError && error.code === 'blocked') missing()
+        throw new DiskError('unavailable')
+      }
       incomplete = true
       continue
     }
-    const { summary, conflicts, hidden } = assessment(p, chain)
-    if (query.proposal) return detail(query, chain, summary, p.changes, conflicts)
+    if (requested) {
+      selected = p
+      continue
+    }
+    const { summary, hidden } = assessment(p, chain)
     items.push(summary)
     incomplete ||= hidden
   }
-  if (query.proposal) missing()
+  // A later entry may invalidate an earlier assessment, including one on another page.
+  if (historyOnly) return history(log, query, chain)
+  if (query.proposal) {
+    if (!selected) missing()
+    const { summary, conflicts } = assessment(selected, chain)
+    return detail(query, chain, summary, selected.changes, conflicts)
+  }
+  if (chain.status.brokenAt !== null) for (const item of items) item.assessment = 'unknown'
   items.sort((a, b) => b.proposedAt - a.proposedAt || a.proposal.localeCompare(b.proposal))
   return part(query, chain, items, incomplete)
-}
-
-export async function mainRead(directory: string, seed: Pin, query: Selection) {
-  const log = new MainLog(directory, query.team, seed)
-  const chain = await mainChain(log)
-  return query.section === 'main-history' ? history(log, query, chain) : proposals(log, query, chain)
 }

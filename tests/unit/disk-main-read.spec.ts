@@ -256,7 +256,104 @@ describe('published team main is an owner read, never a signed approval', () => 
     expect(JSON.stringify(list)).not.toContain('.env')
   })
 
+  it('uses a proposal beyond the surviving tail for every page, detail and rollback preview', async () => {
+    const f = await fixture()
+    const lost = await f.publish(tree({ a: '1' }))
+    const earlier = lost.publication!.accepted!.proposal
+    await f.propose(tree({ a: '1', b: '2' }))
+    const other = await f.propose(tree({ c: '3' }), 0)
+    await rename(f.at(1), f.at(1) + '.part')
+    const before = await f.image()
+    const status = { revision: null, currentMain: null, brokenAt: 1, incomplete: true }
+    const page = await f.read('proposals&limit=1')
+    expect(page).toMatchObject({ ...status, items: [{ proposal: other.proposal, assessment: 'unknown' }] })
+    expect(page.nextCursor).toMatch(/^[a-f0-9]{64}$/)
+    expect(await f.read('proposals&cursor=' + page.nextCursor)).toMatchObject({ ...status,
+      items: [{ assessment: 'unknown' }, { proposal: earlier, assessment: 'unknown' }] })
+    expect(await f.read('proposals&proposal=' + earlier)).toMatchObject({ ...status, assessment: 'unknown' })
+    expect(await f.read('main-history')).toMatchObject({ ...status, items: [{ order: 0 }] })
+    expect(await f.read('main-history&version=' + seed.commit)).toMatchObject(
+      { ...status, assessment: 'unknown', changeCount: null, needsApproval: null })
+    expect(await f.image()).toBe(before)
+  })
 
+  it('retains earlier revisions but never calls them current after a lost tail', async () => {
+    const f = await fixture()
+    await f.publish(tree({ a: '1' }))
+    await f.publish(tree({ a: '2' }))
+    const p = await f.propose(tree({ a: '3' }))
+    await f.log.reject(digest('reject'), p.proposal, holder, version(2), 'declined')
+    await rename(f.at(2), f.at(2) + '.part')
+    expect(await f.read('main-history')).toMatchObject({ brokenAt: 2, revision: null,
+      incomplete: true, currentMain: null, items: [{ order: 1 }, { order: 0 }] })
+    expect(await f.read('proposals')).toMatchObject({ brokenAt: 2, incomplete: true, items: [{ assessment: 'unknown' }] })
+    await expect(f.read('proposals&proposal=' + p.proposal)).rejects.toThrow('not-found')
+  })
+
+  it.each(['malformed', 'digest', 'shape'])('distinguishes a %s proposal from a missing proposal', async problem => {
+    const f = await fixture()
+    const p = await f.propose(tree({ a: '1' }))
+    const file = join(f.log.root, 'proposals', p.proposal + '.json')
+    const { changeDigest, ...details } = p
+    const broken = { ...details, proposedAt: 0 }
+    const data = problem === 'malformed' ? '{' : JSON.stringify({ ...broken,
+      changeDigest: problem === 'digest' ? changeDigest : digest(broken) })
+    await writeFile(file, data)
+    const before = await f.image()
+    expect(await f.read('proposals')).toMatchObject({ incomplete: true, items: [] })
+    await expect(f.read('proposals&proposal=' + p.proposal)).rejects.toThrow('unavailable')
+    await expect(f.read('proposals&proposal=' + digest('not present'))).rejects.toThrow('not-found')
+    expect(await f.image()).toBe(before)
+  })
+
+  it('never lists decided requests when the rejection directory is unavailable', async () => {
+    const f = await fixture()
+    const p = await f.propose(tree({ a: '1' }))
+    await f.log.reject(digest('rejected'), p.proposal, holder, seed.commit, 'no')
+    await rename(join(f.log.root, 'rejected'), join(f.root, 'aside'))
+    await expect(f.read('proposals')).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('requires the pending directory for a settled answer', async () => {
+    const f = await fixture()
+    await f.propose(tree({ a: '1' }))
+    await rename(join(f.log.root, 'pending'), join(f.root, 'aside'))
+    expect(await f.read('proposals')).toMatchObject({ unsettled: true, items: [{ assessment: 'unknown' }] })
+    expect(await f.read('main-history&version=' + seed.commit)).toMatchObject(
+      { unsettled: true, incomplete: true, assessment: 'unknown', changeCount: null })
+  })
+
+  it('checks both the version and order of a proposal base', async () => {
+    const f = await fixture()
+    await f.publish(tree({ a: '1' }))
+    const p = await f.propose(tree({ a: '1', b: '2' }))
+    const { changeDigest: _, ...details } = p
+    const row = { ...details, base: { version: version(0), order: 1 } }
+    await writeFile(join(f.log.root, 'proposals', p.proposal + '.json'), JSON.stringify({ ...row, changeDigest: digest(row) }))
+    expect(await f.read('proposals&proposal=' + p.proposal)).toMatchObject({ assessment: 'unknown' })
+  })
+
+  it.each(['restoredFrom', 'version', 'proposal'])('rejects a wrong restore target or repeated identity (%s)', async field => {
+    const f = await fixture()
+    const first = await f.publish(tree({ a: '1' }))
+    const p = await f.propose(tree({}), 1, 0)
+    const second = await f.publish(tree({}), p)
+    const decision = second.publication!.accepted!
+    if (field === 'restoredFrom') decision.restoredFrom = version(1)
+    if (field === 'version') second.commit = first.commit
+    if (field === 'proposal') decision.proposal = first.publication!.accepted!.proposal
+    await writeFile(f.at(2), JSON.stringify(second))
+    expect(await f.read('main-history')).toMatchObject({ incomplete: true, brokenAt: 2,
+      revision: null, currentMain: null, items: [{ order: 1 }, { order: 0 }] })
+  })
+
+  it('treats an unrecognized file as an uncertain whole directory without hiding valid rows', async () => {
+    const f = await fixture()
+    await f.publish(tree({ a: '1' }))
+    await writeFile(join(f.log.root, 'versions', slot(mainRef), 'note.txt'), 'not a version')
+    expect(await f.read('main-history')).toMatchObject({ incomplete: true, brokenAt: 1,
+      revision: null, currentMain: null, items: [{ order: 1 }, { order: 0 }] })
+  })
 
   it('reads only undecided proposal bodies when all older decisions were accepted', async () => {
     const f = await fixture()
@@ -350,6 +447,16 @@ describe('published team main is an owner read, never a signed approval', () => 
       expect((await get(detail)).status).toBe(404)
       for (const secret of [team, author, offer.proposal, 'proposal-name.txt']) expect(JSON.stringify(lines)).not.toContain(secret)
       expect(await f.image()).toBe(before)
+      valid = true
+      audit = true
+      const bad = digest('damaged')
+      await writeFile(join(f.log.root, 'proposals', bad + '.json'), '{')
+      const damaged = 'proposals&proposal=' + bad
+      expect(await get(damaged)).toEqual({ status: 503, body: { ok: false, code: 'unavailable' } })
+      expect(lines.at(-1)).toMatchObject({ outcome: 'unavailable', target: digest(query(damaged)) })
+      expect(await get(damaged, 'revoke')).toEqual({ status: 404, body: { ok: false, code: 'not-found' } })
+      expect(await get('proposals&proposal=' + digest('absent'))).toEqual({ status: 404, body: { ok: false, code: 'not-found' } })
+      expect(JSON.stringify(lines)).not.toContain(bad)
     } finally {
       configureOwnerDelegates(undefined)
       bind.mockRestore()
