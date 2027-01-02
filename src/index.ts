@@ -125,7 +125,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }
 import { MessageId } from '@deepseek-ai/dsh-llm'
 import { FollowupDelivery, takeOutOfQueue } from './followup-delivery.ts'
-import { ParkedFollowups, resumeInterruptedTurn, resumeParkedFollowups } from './parked-followups.ts'
+import { ParkedFollowups, putBack, resumeInterruptedTurn, resumeParkedFollowups } from './parked-followups.ts'
 
 // The a2a relay producer's own message-source kind: upstream 0.1.7 removed the
 // shared catch-all 'plugin' kind, so producers declare their own. Historical
@@ -263,6 +263,7 @@ import { KeptWords, type KeptWord } from './kept-words.ts'
 import { keptKey, wordsFor, type QueueDeps, type QueuedWords } from './user-session-queue.ts'
 import { SessionResets, type HostSchedules, type ModelChoice, type ResetAgent, type ResetGoals, type ResetPlugin, type SessionReset } from './user-session-reset.ts'
 import { SessionFile } from './session-file.ts'
+import { givenUpAtStop, noteAtStop, readWaitedAtStop, type WaitedAtStop } from './words-over-stop.ts'
 import { PI_PLATFORM, piDeliverable, piSeatAdmission } from './superagent/platforms/pi.ts'
 import { cancelAgentTurn, memberTurnFrom, personMessageFrom, selectSessionModel, stageCardFiles } from './superagent/session-reads.ts'
 import { createFileTools, isSameHostFileTarget } from './tools/files.ts'
@@ -1458,7 +1459,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   /** Say what is kept for a session. Set where the deliveries are built, below: one mounted before that hears it then. */
   let sayKept: (id: string) => void = () => {}
   /** Late-bound handle to the teams registry: mountSessionNode runs before the registry's const initializes. */
-  let teamsHandle: { ofSession(sessionId: string): { applyModelFor(session: string): void } | undefined } | undefined
+  let teamsHandle: { ofSession(sessionId: string): { applyModelFor(session: string): void; carriesRun(session: string, message: string): boolean } | undefined } | undefined
   // Live top-level agents: the join surface's candidates and the cold-row
   // complement (apply scope — the direct-route wake below reads it too).
   const liveRoots = new Map<string, Agent>()
@@ -2205,6 +2206,27 @@ export function apply(ctx: Context, bootConfig: Config): void {
     if (wake === undefined) { logger.warn(`a2a: goal pickup could not load ${id8(id)}: host has no session loader`); return 'load-failed' }
     try { await wake; return undefined } catch (error) { logger.warn(`a2a: goal pickup could not load ${id8(id)}: ${error instanceof Error ? error.message : String(error)}`); return error instanceof WakeBlockedError ? error.reason : 'load-failed' }
   }
+  /** What waited for which session when the host was told to stop, by number: it gives up every queue then, and only the log still has the words. */
+  const waitedAtStop = new SessionFile<WaitedAtStop>({ path: join(home, 'a2a', 'waited-at-stop.json'), what: 'the sessions whose words the last stop gave up', warn: message => { logger.warn(message) }, read: readWaitedAtStop })
+  ctx.effect(() => {
+    const told = (): void => {
+      const at = Date.now(), waits: [string, WaitedAtStop][] = []
+      for (const [id, agent] of liveRoots) {
+        // The host's own listener comes after this one, whatever is wrong with a session here.
+        try {
+          if (isDeskSessionId(id)) continue
+          const { inbox: { nextTurn, nextStep }, session, status } = agent, team = teamsHandle?.ofSession(id)
+          const note = noteAtStop({ ran: status !== 'idle', queued: [...nextTurn, ...nextStep], events: sessionEventsView(session as unknown as SessionEventSource) }, waitedAtStop.get(id), at, message => team?.carriesRun(id, message) === true)
+          if (note !== undefined) waits.push([id, note])
+        } catch (error) { logger.warn(`a2a: what waits for ${id8(id)} could not be noted: ${String(error)}`) }
+      }
+      if (waits.length > 0) waitedAtStop.replace([...waitedAtStop, ...waits])
+    }
+    // Before the host's own listener, which ends the sessions. Without that one a listener here would keep the signal from ending the program.
+    const signals = (['SIGTERM', 'SIGINT'] as const).filter(signal => process.listenerCount(signal) > 0)
+    for (const signal of signals) process.prependListener(signal, told)
+    return () => { for (const signal of signals) process.off(signal, told) }
+  }, 'a2a: what waits when the host stops')
   const goalPickup = config.goalPickup === false ? undefined : new GoalPickup({
     read: id => { try { const agent = ctx.get('agents')?.get(SessionId(id)); return agent === undefined || archivedSessionFilter()?.(id) === true || away(id) ? undefined : { idle: agent.status === 'idle', goal: goalsApi()?.get?.(agent) } } catch { return undefined } },
     resume: (id, ref) => { const agent = ctx.get('agents')?.get(SessionId(id)), goals = goalsApi(); if (agent === undefined || typeof goals?.resume !== 'function') throw new Error('goals service unavailable'); goals.resume(agent, ref) },
@@ -2782,8 +2804,24 @@ export function apply(ctx: Context, bootConfig: Config): void {
       }
       return false
     }
+    const gone = (): boolean => wakeCoordinator.disposed || liveRoots.get(id) !== agent || unloading.has(id) || archivedSessionFilter()?.(id) === true || resets?.shut(id) === true
+    /** Whether words were put back that are to wait for a person. */
+    let waitOn = false
+    const back = (): void => {
+      const noted = waitedAtStop.get(id)
+      if (noted === undefined || gone()) return
+      const { words, begins } = givenUpAtStop(sessionEventsView(agent.session as unknown as SessionEventSource), noted.words)
+      if (words.length > 0) {
+        // Those of a session that was at rest waited for a person, and after a long time all do.
+        const wake = begins && noted.ran && Date.now() - noted.at <= RESTART_MAX_AGE_MS
+        waitOn = !wake
+        putBack(agent, words, wake, () => { markLineage(agent, 'relay') })
+        logger.info('a2a: put %d message(s) back for %s that waited when the host stopped', words.length, id8(id))
+      }
+      waitedAtStop.delete(id)
+    }
     const run = (): void => {
-      if (wakeCoordinator.disposed || liveRoots.get(id) !== agent || unloading.has(id) || archivedSessionFilter()?.(id) === true || resets?.shut(id) === true) return
+      if (gone() || waitOn) return
       const goalRunning = readGoalRunning(ctx.get('goals' as never), agent) === true || goalPickupSoon()
       const outcome = resumeInterruptedTurn(agent, { taint: () => { markLineage(agent, 'relay') }, goalRunning })
       if (!outcome.ok) logger.warn(`a2a: interrupted resume on ${id8(id)} failed (${outcome.code}): ${outcome.error}`)
@@ -2791,6 +2829,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
       else if (outcome.reason === 'retry-limit') logger.warn('a2a: interrupted message(s) on %s reached auto-resume limit; leaving queued for a person', id8(id))
     }
     const defer = (): void => { onceAfter(ctx, () => { unattended(logger, 'a2a: resume interrupted turn', run) }, 0) }
+    // Also into one that is at work already.
+    onceAfter(ctx, () => { unattended(logger, 'a2a: put back what waited when the host stopped', back) }, 0)
     const idle = (agent as { whenIdle?: () => Promise<void> }).whenIdle
     if (typeof idle === 'function') void Promise.resolve(idle.call(agent)).then(defer, () => {})
     else defer()
@@ -2972,14 +3012,16 @@ export function apply(ctx: Context, bootConfig: Config): void {
 
     {
       // Archive pruning rides the loader tree's settlement: the workspace registry may activate after this row in the
-      // same tree, and an apply-time snapshot would not see it. Nobody is loaded here: a session loaded after a restart
-      // does nothing by itself (its goals and what is queued in it wait for someone), so whoever is not loaded sleeps
-      // (`asleepNow`) and is woken by what comes for it.
+      // same tree, and an apply-time snapshot would not see it. Only whoever was at work when the host was stopped,
+      // with something waiting, is loaded here, one after the other, and gets it (`scheduleInterruptedResume`). Whoever else is not
+      // loaded sleeps (`asleepNow`) and is woken by what comes for it.
       const prune = (): void => {
         pruneArchivedJoins()
         pruneCanvasMemberships()
         // What the host has stored of them is asked for now: a name, a preset or a folder is known before anybody needs it. So is what their logs take.
         for (const id of joinedSessions.list()) { storedOf(id); sessionLogHeapBytes(id) }
+        const waited = [...waitedAtStop].flatMap(([id, { at, ran }]) => ran && Date.now() - at <= RESTART_MAX_AGE_MS ? [id] : [])
+        unattended(logger, 'a2a: what waited when the host stopped', async () => { for (const id of waited) if (!wakeCoordinator.disposed) await wakeForGoal(id) })
       }
       const settled = ctx.get('loader')?.await()
       if (settled === undefined) prune()

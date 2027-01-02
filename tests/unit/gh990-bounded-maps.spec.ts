@@ -366,7 +366,10 @@ describe('#990 MemberExecutor and SuperagentHost per-session cache bounds', () =
     for (let i = 0; i < activeCount; i++) {
       const sid = `sess-${String(i)}`
       recordDelivered(sid, `msg-${String(i)}`, `tk-${String(i)}`, `run-${String(i)}`)
+      // A run's message is known as one while it waits, and while the turn that took it is open.
+      if (i === 0) expect([host.carriesRun(sid, 'msg-0'), host.carriesRun(sid, 'another')]).toEqual([true, false])
       host.memberInboxClaimed(sid, `msg-${String(i)}`, 1)
+      if (i === 0) expect([host.carriesRun(sid, 'msg-0'), host.carriesRun(sid, 'another')]).toEqual([true, false])
       host.memberTurnStopping(sid, 1)
 
       const unnumSid = `unnum-${String(i)}`
