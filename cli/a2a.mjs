@@ -69,6 +69,7 @@ user:     user issue [--name N] [--days D] [--dsh-home DIR] · user import --tok
           · user report --sources claude-code,antigravity,codex,pi-web --interval 30    (default sources are claude-code,antigravity)
           · With --interval, select --send-to claude-code,codex,pi-web on Windows or --send-to codex,pi-web on macOS.
           · For Codex set A2A_CODEX_BIN to the absolute path of codex.exe (Windows) or codex (macOS, signed in).
+          · user codex-hook on|off|look    (the hook by which words reach a turn of Codex that is at work, also in its desktop app)
           · user node status [--all] · user node install <tgz> [--from-release] [--restart] [--force-deps] · user node rollback [backup id] [--restart] · user node restart
           · user builder inventory [--all] · list [--all] · plan · request · thread · answer · show · review · withdraw   (the team builders)
           · user window [--all] [--expect <file>] [--json]   (read-only evidence pack for closing the OriginClaim unbound window, #64)
@@ -2220,6 +2221,25 @@ async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
     if (every !== undefined) { await reports.on(every); return }
     const { out, except } = await reports.once()
     printOut(out, () => { console.log(`[user] ${String(out.count)} sessions of ${machine.name} (${machine.id}) are on the owner's list at ${homeKey()}${except}`) })
+    return
+  }
+  // The hook by which words reach a turn of Codex that is still at work (`codex-step.mjs`), in the settings of this machine's Codex.
+  if (sub === 'codex-hook') {
+    const [op, ...rest] = words
+    if ((op !== 'on' && op !== 'off' && op !== 'look') || rest.length > 0) usage('usage: a2a user codex-hook on|off|look [--json]')
+    const { codexHook, codexHookStands } = await import('./codex-step.mjs'), { codexRenameBinary } = await import('./session-delivery.mjs')
+    let did = {}
+    try { if (op !== 'look') did = codexHook(homedir(), op === 'on') } catch (error) { die(`[user] ${error.message}`) }
+    const stands = await codexHookStands(homedir(), await codexRenameBinary()) ?? 'unknown', click = 'in its window click 审查钩子 beside the input box and then 全部允许 (in the terminal program: /hooks). That counts at once'
+    printOut({ ok: true, ...did, stands }, () => {
+      console.log(`[user] ${{
+        absent: 'the hook is not in the settings of Codex: words for a session at work wait for the end of its turn',
+        trusted: 'Codex runs the hook: words for a session at work go in behind its next step',
+        off: 'the hook stands in the settings of Codex and is switched off there',
+        unknown: `the hook stands in the settings of Codex. Whether Codex runs it cannot be told here (A2A_CODEX_BIN names no Codex that answers); if it has not been let yet, ${click}`,
+      }[stands] ?? `the hook stands in the settings of Codex, which does not run it until its user lets it: ${click}`}`)
+      if (did.copy !== undefined) console.log(`[user] the settings as they were: ${did.copy}`)
+    })
     return
   }
   if (sub === 'session') {

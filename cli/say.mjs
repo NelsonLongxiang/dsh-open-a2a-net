@@ -512,6 +512,8 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), let
     } else if (row.do === 'held-send' || row.do === 'held-wait') {
       // It went out, or was kept back all the same.
       if (outcomes.has(row.request_id)) Object.assign(outcomes.get(row.request_id), { out: row.out, window: row.out && row.window })
+    } else if (row.do === 'in-line') {
+      if (outcomes.has(row.request_id)) outcomes.get(row.request_id).queue_id = row.queue_id
     } else if (row.do === 'held-sent' && typeof row.request_id === 'string') {
       const prior = outcomes.get(row.request_id)
       if (prior !== undefined) {
@@ -530,6 +532,15 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), let
     const { answer: _, ...note } = one
     if (note.delivered !== undefined) try { write(note) } catch { /* it is known until this program ends */ }
   }
+  /** Words wait in a line outside of this program, or in another one than before: the number they have there. */
+  const waitsAs = (id, queueId) => {
+    const one = outcomes.get(id)
+    if (one === undefined) return
+    one.queue_id = queueId
+    try { write({ do: 'in-line', request_id: id, session: one.session, queue_id: queueId }) } catch { /* it is known until this program ends */ }
+  }
+  /** For what lies there for a step of Codex (`codex-step.mjs`). */
+  const laidAs = key => [...outcomes].find(([, one]) => one.queue_id === key)?.[0], laid = { mine: key => laidAs(key) !== undefined, read: (key, place) => { found(laidAs(key), place) }, moved: (key, queueId) => { waitsAs(laidAs(key), queueId) } }
   /** What is on its way into the log of each session, the sessions that something is being typed into, and when each was last seen at rest, having taken up all it will. */
   const ways = new Map(), typing = new Set(), rested = new Map()
   const wayTo = session => { if (!ways.has(session)) ways.set(session, new SaidWords(session.split(':')[0], () => logOf(session), found)); return ways.get(session) }
@@ -1014,7 +1025,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), let
     const begin = row => { began = row; if (row.window !== undefined && outcomes.has(id)) outcomes.get(id).window = row.window; write({ ...row, typed: true }) }
     /** Where nothing was typed the same words may come again. */
     const over = (row, typed, told, files) => {
-      const { place, out } = outcomes.get(id) ?? {}, note = { ...row, typed, ...told, place, out }
+      const { place, out, queue_id } = outcomes.get(id) ?? {}, note = { ...row, queue_id, typed, ...told, place, out }
       if (typed) remember(note); else { outcomes.delete(id); drop(files) }
       write(note)
       return told
@@ -1056,18 +1067,18 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), let
       if (sendNative !== undefined) {
         const loaded = readInlineImages(files)
         if (loaded.lost) return over(line, false, { code: 'image-lost' }, files)
-        const way = wayTo(session); let mine, logFrom, queueId
+        const way = wayTo(session); let mine, logFrom
         typing.add(session)
         const { untouched, ...told } = await Promise.resolve().then(() => sendNative(text, {
-          since, mode, ...(loaded.images.length > 0 ? { images: loaded.images } : {}),
+          since, mode, agent: isAgent, ...(loaded.images.length > 0 ? { images: loaded.images } : {}),
           begun: (size, row) => { logFrom = size; begin({ ...line, native: true, log_from: size, out: outNow(text, size) }); mine = way.expect(id, text, size, { still: atRest(row), peer: session.startsWith('claude-code:') }) },
-          queued: qid => { if (typeof qid === 'string') queueId = qid },
+          queued: queueId => { waitsAs(id, queueId) },
         }))
           .catch(() => ({ code: 'window', why: 'unsent' })).finally(() => { typing.delete(session); drop(files) })
         const typed = mine !== undefined && !untouched
         follow(session)
         if (mine !== undefined) { if (typed) way.typed(mine, told.delivered !== undefined); else way.withdraw(mine) }
-        return over({ ...line, native: true, ...(logFrom !== undefined ? { log_from: logFrom } : {}), ...(queueId !== undefined ? { queue_id: queueId } : {}) }, typed, told, files)
+        return over({ ...line, native: true, ...(logFrom !== undefined ? { log_from: logFrom } : {}) }, typed, told, files)
       }
       // A goal's first words come without a `mode`: they are said now or not at all.
       const waits = direct && mode !== undefined
@@ -1228,7 +1239,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), let
     await Promise.race([all().catch(error => { log(`what ${session} has of an agent's words could not all be taken back: ${error instanceof Error ? error.message : String(error)}`) }), pause(SHUT_MS)])
     return told()
   }
-  return Object.assign(say, { whose, numbered, settle, handed, stop, rename, answer, pick, placeOf, queuedIds, lookupQueued, markRecalled, wasRecalled, wasReadAfter, heldQueued, heldStuck, hasHeld, flushHeld, recallHeld, unsay, boxGone })
+  return Object.assign(say, { laid, whose, numbered, settle, handed, stop, rename, answer, pick, placeOf, queuedIds, lookupQueued, markRecalled, wasRecalled, wasReadAfter, heldQueued, heldStuck, hasHeld, flushHeld, recallHeld, unsay, boxGone })
 }
 
 /** The box on this machine's screen that lets a browser in: true, false, or undefined when nobody pressed anything. Enter presses none of its buttons: somebody may be typing when it comes up. */

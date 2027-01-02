@@ -254,9 +254,10 @@ export class CodexAsks {
 
 /**
  * The turn Codex is in, as the end of its log tells it: its number, and whether a command `runs` in it. Undefined when it is in none. What a turn began beside the talk
- * may end long after it: its row stands in a later turn then and has the number of the earlier one. One that began further back than is read here shows by its other rows.
+ * may end long after it: its row stands in a later turn then and has the number of the earlier one. One that began further back than is read here shows by its other rows;
+ * where none of those tells it either, it is the one with the number `known`, if that is given.
  */
-export function codexTurn(path: string): { readonly id: string; readonly runs: boolean } | undefined {
+export function codexTurn(path: string, known?: string): { readonly id: string; readonly runs: boolean } | undefined {
   const done = new Set<unknown>()
   let last: string | undefined, runs = false
   for (const { text } of plainLinesBack(path, undefined, TAIL_BYTES)) {
@@ -269,6 +270,7 @@ export function codexTurn(path: string): { readonly id: string; readonly runs: b
     if (/^(task|turn)_started$/.test(String(what))) return { id: turn, runs }
     if (what !== 'item_completed') last ??= turn
   }
+  if (last === undefined && known !== undefined && lstatSync(path).size > TAIL_BYTES) last = known
   return last === undefined ? undefined : { id: last, runs }
 }
 

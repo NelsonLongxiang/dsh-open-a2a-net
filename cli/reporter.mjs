@@ -19,6 +19,7 @@ import { asking } from './asked.mjs'
 import { agyAsks, answerAntigravity, askedOf } from './asked-agy.mjs'
 import { answerCodex } from './asked-codex.mjs'
 import { closedWindows } from './closed-windows.mjs'
+import { codexSteps } from './codex-step.mjs'
 import { filesHere } from './files.mjs'
 import { goalAsked, standingGoals } from './goals.mjs'
 import { sessionLets } from './lets.mjs'
@@ -143,7 +144,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
         if (sendTo.includes(harness)) {
           try {
             const { nativeRoutes } = await import('./session-delivery.mjs')
-            const found = await nativeRoutes(harness, rows, { home: files, reader, skip, typing, current: id => !stopping && routes.has(id) })
+            const found = await nativeRoutes(harness, rows, { home: files, reader, skip, typing, current: id => !stopping && routes.has(id), steps })
             for (const [id, send] of found) next.set(id, send)
             if (harness === 'pi-web') piDeliveryVerified = found.size > 0
             if (harness === 'codex' && found.size > 0) codexRouteReady = true
@@ -291,7 +292,8 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
       if (!isHeard) { isHeard = true; acp?.resumeQueued() }
       try { lets.seen(told) } catch (error) { log(`which sessions are open to an agent could not be written down: ${error instanceof Error ? error.message : String(error)}`) }
       // Held owner words flush strictly before standing goals when a session comes to rest.
-      say?.flushHeld(sessions)
+      const flushed = say?.flushHeld(sessions) ?? []
+      if ([...routes.keys()].some(id => id.startsWith('codex:'))) void Promise.allSettled(flushed).then(() => { steps?.goOn() })
       goals?.look(sessions.filter(row => told.has(row.id)))
     } else { routes.clear(); goalCapable.clear() }
     return { out, except }
@@ -355,6 +357,8 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
   const fetchImage = (image, from) => bytes(`${HERE}/asked?machine=${machine.id}&home=${home}&image=${image}&from=${String(from)}`, IMAGE_PIECE_BYTES, shutdown.signal)
   const terminals = terminalAsker(log, shutdown.signal)
   const say = speaking || hasHeldFile ? sayer(files, folder, log, { letIn, lets, says, typing, terminals, acp: () => acp, fetchImage, native: id => routes.get(id)?.console === undefined ? routes.get(id) : undefined, consoles: id => typing() ? routes.get(id)?.console : undefined, logOf: logFor, onChanged: () => triggerChanged?.(), goesOn: id => goals?.goesOn(id) }) : undefined
+  /** Words for the turn at hand of Codex, where no server takes them in. */
+  const steps = sendTo.includes('codex') ? codexSteps(files, { ...say.laid, logOf: id => logFor(`codex:${id}`), typing, changed: () => triggerChanged?.(), log }) : undefined
   const wordsOf = one => { const said = (one.data.message ?? one.data).content; return typeof said === 'string' ? said : (said ?? []).map(part => part.type === 'reasoning' ? '' : (part.text ?? '')).join('\n') }
   /** What a person said to a session at a byte offset of its log. */
   const saidAt = (session, place) => {
@@ -541,6 +545,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
         changed()
         return did
       }
+      steps?.start()
       // What Codex and Antigravity ask stands in their logs: a question that has come or gone is told at once.
       if (sources.includes('codex')) setInterval(() => { if (resolvedReaders.get('codex')?.news()) changed() }, 1_000)
       if (sources.includes('antigravity')) setInterval(() => { if (agy.news()) changed() }, 1_000)
@@ -579,6 +584,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
           shutdown.abort()
           statsSampler?.dispose()
           questions?.end()
+          steps?.end()
           const finishExit = () => { process.exit(0) }
           ending ??= Promise.resolve(acp?.end()).then(finishExit, finishExit)
         }

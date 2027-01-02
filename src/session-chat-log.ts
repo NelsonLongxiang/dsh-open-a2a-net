@@ -75,6 +75,18 @@ function asked({ type, name, call_id: call, arguments: given, output }: Fields):
   try { return { asks: { call, questions: (fields(JSON.parse(String(given))).questions as unknown[]).map(fields) } } } catch { return {} }
 }
 
+/**
+ * The line before words that are put into a turn of Codex beside a tool's result (`cli/codex-step.mjs`): the owner's, and an agent's, which have a line behind it that says
+ * whose they are. Codex has such words as something that a program added, and not as its user's.
+ */
+const STEP_LEADS = ['（属主本人从网页发来的话，插在这一轮中间：）\n\n', '（从网页发来的话，插在这一轮中间：）\n\n'] as const
+export const inStep = (text: string, agents: boolean): string => STEP_LEADS[agents ? 1 : 0] + text
+/** The words without that line; undefined for what has none. */
+export const fromStep = (text: string): string | undefined => { const lead = STEP_LEADS.find(line => text.startsWith(line)); return lead === undefined ? undefined : text.slice(lead.length) }
+/** The words of a row that a hook put there so. */
+export const saidInStep = ({ type, role, content }: Fields): string | undefined =>
+  type === 'message' && role === 'developer' && Array.isArray(content) ? fromStep(content.map(part => fields(part).text).join('')) : undefined
+
 /** What Codex says. Words it hands over while it works on, a question among them, say nothing of its turn. */
 const says = (at: number | undefined, { phase, delivery }: Fields, text: string | undefined): ChatEntry =>
   ({ at, role: 'assistant', text, ...(delivery === 'async' ? {} : { state: phase === 'commentary' ? 'working' : 'idle' }) })
@@ -86,10 +98,13 @@ function failed(at: number | undefined, error: Fields): ChatEntry {
   return { at, state: 'stopped', why: code === 'usage_limit_exceeded' ? 'limit' : 'error' }
 }
 
-/** Codex rollouts carry raw model input/output alongside event messages; read only visible event messages, and what a call asks the user. */
+/** Codex rollouts carry raw model input/output alongside event messages; read only visible event messages, what a call asks the user, and what was said into a turn. */
 function codex(row: Fields): ChatEntry {
   const p = fields(row.payload), at = instant(row.timestamp) ?? instant(p.completed_at_ms)
-  if (row.type === 'response_item') return { at, ...asked(p) }
+  if (row.type === 'response_item') {
+    const text = saidInStep(p)
+    return text === undefined ? { at, ...asked(p) } : { at, role: 'user', text }
+  }
   if (row.type !== 'event_msg') return {}
   switch (p.type) {
     case 'turn_started':

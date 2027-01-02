@@ -11,8 +11,8 @@ export const plain = (text: string): string => text.replace(/\r\n?/g, '\n').repl
 /** Words as these programs write them down: a tab that is pasted becomes four spaces, and some signs that do not show are left out, or made one with the letter before them. So none of these tells words apart. */
 export const asLogged = (text: string): string => plain(text.replace(/\p{Default_Ignorable_Code_Point}/gu, '').normalize('NFC')).replaceAll('\t', '    ')
 /** Where in a session's log, from a place on, a person says such words and nothing else. */
-export const placesOf = (harness: string, path: string, from: number, are: (words: string) => boolean): number[] =>
-  wordSteps(harness, path, from).steps.filter(({ person, text }) => person === true && asLogged(text ?? '') !== '' && are(asLogged(text ?? ''))).map(({ place }) => place)
+export const placesOf = (harness: string, path: string, from: number, are: (words: string, hooked: boolean, key: string | undefined) => boolean): number[] =>
+  wordSteps(harness, path, from).steps.filter(({ person, text, hooked, key }) => person === true && asLogged(text ?? '') !== '' && are(asLogged(text ?? ''), hooked === true, key)).map(({ place }) => place)
 
 /** One saying on its way. */
 export interface Saying {
