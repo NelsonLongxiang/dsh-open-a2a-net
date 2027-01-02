@@ -182,11 +182,19 @@ export function isAddrInUseError(error: unknown): boolean {
   return false
 }
 
+/**
+ * Below what any system gives out by itself (Linux from 32768, macOS and Windows from 49152): between the probe's end and
+ * the host's start nobody is given such a port. Where a process begins is left to chance, so that two at once seldom meet.
+ */
+let nextPort = 20_000 + Math.floor(Math.random() * 12_000)
+
 function bindProbeServer(): Promise<{ server: net.Server; port: number }> {
   return new Promise((resolve, reject) => {
-    const probe = net.createServer()
-    probe.once('error', reject)
-    probe.listen(0, '127.0.0.1', () => {
+    const probe = net.createServer(), at = nextPort
+    nextPort = at < 31_999 ? at + 1 : 20_000
+    // Windows keeps some ranges for itself (EACCES).
+    probe.once('error', error => { if (isAddrInUseError(error) || (error as NodeJS.ErrnoException).code === 'EACCES') resolve(bindProbeServer()); else reject(error) })
+    probe.listen(at, '127.0.0.1', () => {
       const address = probe.address() as net.AddressInfo
       resolve({ server: probe, port: address.port })
     })
@@ -200,7 +208,7 @@ function closeProbeServer(server: net.Server): Promise<void> {
 }
 
 /**
- * Reserve `count` distinct ephemeral ports simultaneously: all probe sockets stay bound until every
+ * Reserve `count` distinct ports simultaneously: all probe sockets stay bound until every
  * port is picked (preventing the OS from recycling a just-closed port within the same batch or
  * cooldown window), then every probe closes before returning.
  */
@@ -231,7 +239,7 @@ export async function reservePorts(count: number): Promise<number[]> {
   }
 }
 
-/** Reserve one ephemeral port, deduplicated across the short cooldown window so sequential calls cannot collide. */
+/** Reserve one port, deduplicated across the short cooldown window so sequential calls cannot collide. */
 export async function reservePort(): Promise<number> {
   return (await reservePorts(1))[0]!
 }
