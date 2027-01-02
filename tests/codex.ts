@@ -49,7 +49,8 @@ const does = {
   },
   'thread/queue/delete': ({ queuedSubmissionId: id }) => { const waited = waits().includes(id); if (waited) rmSync(join(line, id)); if (manner === 'loses') process.exit(0); return { deleted: waited } },
   'hooks/list': ({ cwds: [cwd] }) => ({ data: [{ cwd, warnings: [], errors: [], hooks: hooksOf(name => { try { return JSON.parse(readFileSync(join(root, name), 'utf8')) } catch { return {} } }) }] }),
-  'thread/queue/start': () => { const [first] = waits(); if (first === undefined) throw new Error('queue is empty'); if (turn() !== undefined) throw new Error('thread already has an active or pending turn'); setTimeout(() => { row('event_msg', { type: 'task_started', turn_id: 't' + String(Date.now()) }); user(readFileSync(join(line, first), 'utf8'), keyed(first)); rmSync(join(line, first)) }, 300); return { turn: { id: 't' } } },
+  'thread/resume': () => { writeFileSync(join(root, 'opened'), ''); return {} },
+  'thread/queue/start': () => { if (manner === 'closed' && !existsSync(join(root, 'opened'))) throw new Error('resume the thread before starting a queued message'); const [first] = waits(); if (first === undefined) throw new Error('queue is empty'); if (turn() !== undefined) throw new Error('thread already has an active or pending turn'); setTimeout(() => { row('event_msg', { type: 'task_started', turn_id: 't' + String(Date.now()) }); user(readFileSync(join(line, first), 'utf8'), keyed(first)); rmSync(join(line, first)) }, 300); return { turn: { id: 't' } } },
 }
 const hooksOf = ${String(hooksOf)}
 const told = text => {
@@ -114,8 +115,8 @@ echo "Queued message $id for thread $3."
     runs: (call: string) => event({ type: 'custom_tool_call', id: 'ctc', status: 'completed', call_id: call, name: 'exec', input: 'const r = await tools.exec_command({ cmd: "sleep 60" }); text(r)' }, 'response_item'),
     /** What waits in its line is taken out of it, by somebody in Codex itself or for a turn. @returns the numbers it had there from whoever sent it. */
     drops: (): string[] => readdirSync(line).map(name => { rmSync(join(line, name)); return existsSync(join(root, 'keys', name)) ? readFileSync(join(root, 'keys', name), 'utf8') : `of-${name}` }),
-    /** Whether its windows share a server that has the session open, and how that one behaves. */
-    shares: (manner: '' | 'silent' | 'refuses' | 'loses' | 'pieces' | false = ''): void => { if (manner === false) rmSync(join(root, 'shared'), { force: true }); else writeFileSync(join(root, 'shared'), manner) },
+    /** Whether its windows share a server that has the session open (not with `closed`), and how that one behaves. */
+    shares: (manner: '' | 'silent' | 'refuses' | 'loses' | 'pieces' | 'closed' | false = ''): void => { if (manner === false) rmSync(join(root, 'shared'), { force: true }); else writeFileSync(join(root, 'shared'), manner) },
     /** Its program answers a question on its own as well, without that server. */
     alone: (): void => { writeFileSync(join(root, 'alone'), '') },
     /** Its user has a hook so: `trusted`, `modified`, `off`. */

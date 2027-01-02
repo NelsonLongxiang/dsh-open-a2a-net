@@ -184,9 +184,9 @@ export const codexOwnLine = home => ({
     if (file === undefined || !await codexReady(file, home)) return undefined
     const out = await codexQueueAsk(file, home, 'thread/queue/add', { threadId: id, input: [{ type: 'text', text, text_elements: [] }], clientUserMessageId: key }, 8_000), at = out?.result?.queuedSubmission?.id
     if (typeof at !== 'string') return out === undefined || out.refused !== undefined ? undefined : {}
-    const told = await askCodex(file, codexEnv(home), 'thread/queue/start', { threadId: id }, 2_500)
-    // A server that its windows share takes up the line only of a session it has open.
-    if (/^resume the thread/.test(told?.refused ?? '')) await askCodex(file, codexEnv(home), 'thread/resume', { threadId: id, excludeTurns: true }, 8_000)
+    const start = () => askCodex(file, codexEnv(home), 'thread/queue/start', { threadId: id }, 2_500), told = await start()
+    // A server that its windows share takes up the line only of a session it has open, and of one that was stopped only when it is told to.
+    if (/^resume the thread/.test(told?.refused ?? '')) { await askCodex(file, codexEnv(home), 'thread/resume', { threadId: id, excludeTurns: true }, 8_000); await start() }
     return { id: at }
   },
   async list(id) { const file = await codexBinary(); return file === undefined ? undefined : await codexLine(home, file, id) },

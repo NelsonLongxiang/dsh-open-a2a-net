@@ -108,10 +108,9 @@ export function codexSteps(home, { logOf, mine, read, moved, typing = () => true
   const isRead = one => {
     const place = placeOf(one)
     if (place === undefined) return false
-    counted.add(`${one.id}:${String(place)}`); read(one.key, place)
+    const words = wordsOf(one); counted.add(`${one.id}:${String(place)}`); read(one.key, place); seen.delete(one.key); finish(one)
     // Also after a new start that row is not the one of the same words which another hook of that tool took.
-    if (one.where === 'taken') for (const other of lies('taken')) if (other.key !== one.key && other.id === one.id && other.from <= place && wordsOf(other) === wordsOf(one)) goes(other, 'taken', place + 1)
-    seen.delete(one.key); finish(one)
+    if (one.where === 'taken') for (const other of lies('taken')) if (other.key !== one.key && other.id === one.id && other.from <= place && wordsOf(other) === words) goes(other, 'taken', place + 1)
     return true
   }
   const isIn = (one, queueId) => { seen.delete(one.key); went.set(one.key, queueId); moved(one.key, queueId); finish(one) }
