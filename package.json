@@ -77,6 +77,8 @@
     "docs/guides/a2a-ptc.md",
     "docs/design/superagent-ptc-activation.md",
     "docs/design/superagent-pi-platform.md",
+    "docs/design/shared-disk-capacity.md",
+    "docs/design/shared-disk-owner.md",
     "docs/protocol/delivery-origin-auth.md",
     "docs/design/64-origin-claim-window-close.md",
     "docs/design/superagent-named-dispatch.md",

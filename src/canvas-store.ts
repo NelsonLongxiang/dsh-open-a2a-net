@@ -35,12 +35,27 @@ export interface SuspendedCanvasMember {
 export function legacyBareMember(id: string): boolean {
   return isRemoteMemberRef(id) && !CLI_HANDLE_RE.test(id) && !/@[0-9a-f]{8}$/.test(id)
 }
+export interface CanvasRoles {
+  /** Declared on this team. Routing order, local ownership and presence never supply defaults. */
+  readonly lead?: string
+  readonly projectOwner?: string
+}
+type CanvasEntry = CanvasRoles & { name: string; members: string[] }
+function roles(entry: CanvasRoles, members: readonly string[]): CanvasRoles {
+  const { lead, projectOwner } = entry
+  return {
+    ...(typeof lead === 'string' && lead && members.includes(lead) ? { lead } : {}),
+    ...(typeof projectOwner === 'string' && projectOwner && projectOwner === projectOwner.trim() &&
+      projectOwner.length <= 256 && !/[\x00-\x1f\x7f]/.test(projectOwner) ? { projectOwner } : {}),
+  }
+}
+
 export interface CanvasSnapshot {
   readonly formatVersion?: number
   readonly revision?: number
   readonly memberOwners?: Readonly<Record<string, string>>
   readonly suspendedMembers?: readonly SuspendedCanvasMember[]
-  readonly teams: ReadonlyArray<{ readonly name: string; readonly members: readonly string[] }>
+  readonly teams: ReadonlyArray<CanvasRoles & { readonly name: string; readonly members: readonly string[] }>
   /** Pinned CLI handle -> linked home origin (only while some canvas team holds the handle). */
   readonly cliHome?: Readonly<Record<string, string>>
   /** Local publish cleared an older pin; kept for the owner inspector until membership is removed or re-pinned. */
@@ -125,7 +140,7 @@ function validNewName(raw: string): string | undefined {
  */
 export class CanvasStore {
   /** Team entries in creation order; members in add order (routing priority). */
-  private teams: Array<{ name: string; members: string[] }> = []
+  private teams: CanvasEntry[] = []
   private cliHome: Record<string, string> = {}
   private cliHomeCleared = new Set<string>()
   private suspended: SuspendedCanvasMember[] = []
@@ -234,7 +249,7 @@ export class CanvasStore {
         }
       }
       if (!Array.isArray(snapshot?.teams)) return
-      const kept: Array<{ name: string; members: string[] }> = []
+      const kept: CanvasEntry[] = []
       for (const entry of snapshot.teams) {
         if (entry === null || typeof entry !== 'object') continue
         if (validName(String(entry.name)) === undefined) continue
@@ -242,7 +257,7 @@ export class CanvasStore {
           ? entry.members.filter((id: unknown): id is string => typeof id === 'string' && id !== '').slice(0, CANVAS_MEMBER_CAP)
           : []
         if (kept.some(t => t.name === entry.name)) continue
-        kept.push({ name: String(entry.name), members })
+        kept.push({ name: String(entry.name), members, ...roles(entry, members) })
       }
       this.teams = kept.slice(0, CANVAS_TEAM_CAP)
       this.restoreRequesters(snapshot)
@@ -398,7 +413,7 @@ export class CanvasStore {
       this.lastWriteError = String(error)
       if (!this.lastWriteReplaced) {
         const previous = JSON.parse(this.committed) as CanvasSnapshot
-        this.teams = previous.teams.map(t => ({ name: t.name, members: [...t.members] }))
+        this.teams = previous.teams.map(t => ({ ...t, members: [...t.members] }))
         this.suspended = [...previous.suspendedMembers ?? []]
         this.memberOwners = { ...previous.memberOwners }
         this.cliHome = { ...previous.cliHome }; this.cliHomeCleared = new Set(previous.cliHomeCleared)
@@ -429,7 +444,7 @@ export class CanvasStore {
     if (this.readOnlyReason) throw Error(this.readOnlyReason)
     const revision = this.revision + 1
     const snapshot: CanvasSnapshot = { formatVersion: 2, revision,
-      teams: this.teams.map(t => ({ name: t.name, members: [...t.members] })),
+      teams: this.teams.map(t => ({ ...t, members: [...t.members] })),
       suspendedMembers: this.suspended.map(r => ({ ...r })),
       ...(Object.keys(this.memberOwners).length ? { memberOwners: this.memberOwners } : {}),
       ...(Object.keys(this.cliHome).length ? { cliHome: { ...this.cliHome } } : {}),
@@ -592,9 +607,9 @@ export class CanvasStore {
     try { this.persist(); return { ok: true } } catch (error) { return { ok: false, error: String(error) } }
   }
   /** #1408: snapshot membership and suspension state before a two-store leave so a downstream joined.json failure can roll back. */
-  captureRevokeRollback(): { teams: Array<{ name: string; members: string[] }>; suspended: SuspendedCanvasMember[] } {
+  captureRevokeRollback(): { teams: CanvasEntry[]; suspended: SuspendedCanvasMember[] } {
     return {
-      teams: this.teams.map(entry => ({ name: entry.name, members: [...entry.members] })),
+      teams: this.teams.map(entry => ({ ...entry, members: [...entry.members] })),
       suspended: this.suspended.map(row => ({ ...row })),
     }
   }
@@ -602,8 +617,8 @@ export class CanvasStore {
    *  On pre-rename failure, persist() restores memory back to the committed (revoked) disk state and we lock read-only.
    *  On post-rename failure (directory fsync or lock cleanup after rename), persist() keeps memory aligned with the newly
    *  committed (restored) disk state and locks read-only. In both cases the error is rethrown for callers to surface. */
-  restoreRevokeRollback(snap: { teams: Array<{ name: string; members: string[] }>; suspended: SuspendedCanvasMember[] }): void {
-    this.teams = snap.teams.map(entry => ({ name: entry.name, members: [...entry.members] }))
+  restoreRevokeRollback(snap: { teams: CanvasEntry[]; suspended: SuspendedCanvasMember[] }): void {
+    this.teams = snap.teams.map(entry => ({ ...entry, members: [...entry.members] }))
     this.suspended = snap.suspended.map(row => ({ ...row }))
     try {
       this.persist()
@@ -775,6 +790,13 @@ export class CanvasStore {
 
   /** #953: the team's display label, or undefined when it shows by its name. */
   labelOf(name: string): string | undefined { return this.labels.get(name) }
+
+  /** A suspended or stale slot never supplies an active lead. This is a copy, never a write API. */
+  rolesOf(name: string): CanvasRoles | undefined {
+    if (this.readOnlyReason || this.failedSuspension) return
+    const entry = this.teams.find(t => t.name === name)
+    return entry ? roles(entry, this.membersOf(name)) : undefined
+  }
 
   /**
    * #953: set a team's display label, or clear it (undefined, null or ''). Display only: the name, which is the routable

@@ -1,10 +1,16 @@
 import { writeFileSync } from 'node:fs'
+import { open, type FileHandle } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mkdtempSync } from '../temp-dirs.ts'
 import { dshOpen, type DshHost } from '../../src/terminal/dsh.ts'
 import type { End } from '../../src/terminal/ledger.ts'
+
+vi.mock('node:fs/promises', async importOriginal => {
+  const fs = await importOriginal<typeof import('node:fs/promises')>()
+  return { ...fs, open: vi.fn(fs.open) }
+})
 
 const guard = vi.hoisted(() => ({
   ready: vi.fn(), poll: vi.fn(), release: vi.fn(), stop: vi.fn(), confirm: vi.fn(),
@@ -25,7 +31,7 @@ beforeEach(() => {
 })
 afterEach(() => { vi.useRealTimers() })
 
-function setup() {
+function setup(disk = false) {
   const root = mkdtempSync(join(tmpdir(), 'terminal-dsh-'))
   const backend = join(root, 'backend.mjs')
   writeFileSync(backend, 'export class BashTerminalBackend { async spawn() { return {} } }')
@@ -71,11 +77,85 @@ function setup() {
   const open = () => dshOpen({
     context: {}, directory: root, registry: () => registry, tools: () => tools,
     agent: () => settings.online ? owner : undefined,
-  })('team', { agent: 'one', root, backend, lifetimeMs: 60_000, memoryMiB: 64 }, root, ended, () => settings.allowed)
-  return { settings, rows, calls, ended, unregistered, open, others }
+  })('team', { agent: 'one', ...(disk ? { disk: true } : { root }), backend, lifetimeMs: 60_000, memoryMiB: 64 }, root, ended, () => settings.allowed)
+  return { settings, rows, calls, ended, unregistered, open, others, root }
+}
+
+function openedFolder(root: string): Promise<FileHandle> {
+  expect(open).toHaveBeenCalledExactlyOnceWith(root, 'r')
+  return vi.mocked(open).mock.results[0]!.value
 }
 
 describe('shared terminal over DSH Tools', () => {
+  it('does not pin a regular folder', async () => {
+    const f = setup(), t = await f.open()
+    expect(await t.close()).toEqual({ reason: 'closed' })
+    expect(open).not.toHaveBeenCalledWith(f.root, 'r')
+  })
+
+  it('holds just the Windows work directory until DSH removes this PTY', async () => {
+    const f = setup(true), t = await f.open()
+    if (process.platform !== 'win32') {
+      await t.close()
+      expect(open).not.toHaveBeenCalledWith(f.root, 'r')
+      return
+    }
+    const file = await openedFolder(f.root)
+    const drop = vi.spyOn(file, 'close')
+    try {
+      expect((await file.stat()).isDirectory()).toBe(true)
+      f.settings.failClose = true
+      expect((await t.close()).reason).toBe('cleanup-unconfirmed')
+      expect(drop).not.toHaveBeenCalled()
+      f.settings.failClose = false
+      expect((await t.close()).reason).toBe('closed')
+      expect(f.rows).toEqual([f.others])
+      expect(drop).toHaveBeenCalledOnce()
+      expect(file.fd).toBe(-1)
+    } finally { if (file.fd >= 0) await file.close() }
+  })
+
+  it.skipIf(process.platform !== 'win32')('drops the folder on a lost open response', async () => {
+    const f = setup(true)
+    f.settings.lostOpen = true
+    await expect(f.open()).rejects.toThrow()
+    const file = await openedFolder(f.root)
+    try { expect(file.fd).toBe(-1) } finally { if (file.fd >= 0) await file.close() }
+    expect(f.rows).toEqual([f.others])
+  })
+
+  it.skipIf(process.platform !== 'win32')('refuses before opening a PTY if the directory is gone', async () => {
+    const f = setup(true)
+    vi.mocked(open).mockRejectedValueOnce(Object.assign(new Error('gone'), { code: 'ENOENT' }))
+    await expect(f.open()).rejects.toThrow()
+    expect(f.calls).toEqual([])
+    expect(guard.release).toHaveBeenCalledOnce()
+  })
+
+  it.skipIf(process.platform !== 'win32')('keeps the failed startup verdict and drops its own handle if DSH refuses cleanup', async () => {
+    const f = setup(true)
+    f.settings.failClose = true
+    guard.ready.mockRejectedValueOnce(Error('startup interrupted'))
+    await expect(f.open()).rejects.toMatchObject({ cleanup: { reason: 'cleanup-unconfirmed' } })
+    expect(f.rows).toHaveLength(2)
+    const file = await openedFolder(f.root)
+    try { expect(file.fd).toBe(-1) } finally { if (file.fd >= 0) await file.close() }
+  })
+
+  it.skipIf(process.platform !== 'win32')('never confirms a stop if releasing the directory reports a failure', async () => {
+    const f = setup(true), t = await f.open()
+    const file = await openedFolder(f.root)
+    const close = file.close.bind(file)
+    vi.spyOn(file, 'close').mockImplementationOnce(async () => {
+      await close()
+      throw Error('close not confirmed')
+    })
+    expect((await t.close()).reason).toBe('cleanup-unconfirmed')
+    expect(file.fd).toBe(-1)
+    expect(f.rows).toEqual([f.others])
+    expect(guard.confirm).not.toHaveBeenCalled()
+  })
+
   it('never reads, sends, interrupts or closes a replacement PTY with the same session ID', async () => {
     const f = setup(), t = await f.open()
     expect(guard.ready).toHaveBeenCalledExactlyOnceWith(42)

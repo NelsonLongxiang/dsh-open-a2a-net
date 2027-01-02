@@ -7,9 +7,9 @@ export const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-
 
 interface Request { readonly requestId: string }
 interface Target extends Request { readonly address: string }
-export type Start = Request & { act: 'start'; team: string; folder: string; text?: string; next?: string }
+export type Start = Request & { act: 'start'; team: string; folder: string; work?: string; text?: string; next?: string }
 export type Keys = Target & { act: 'type'; epoch: number; seq: number; text?: string; submit?: boolean; interrupt?: boolean; next?: string }
-export type Read = Target & { act: 'read'; offset?: number; count?: number }
+export type Read = Target & { act: 'read'; offset?: number; count?: number; after?: string; check?: string }
 export type Ledger = Target & { act: 'ledger'; before?: number; limit?: number; member?: string }
 export type Action = Start | Keys | Read | Ledger | (Target & { act: 'take'; epoch: number }) | (Target & { act: 'stop' })
 export type Reply = { ok: true; [key: string]: unknown } | {
@@ -22,13 +22,15 @@ export function terminalRefusalNext(code: string): string {
   switch (code) {
     case 'not-found': return 'Check the address and your current team membership with the owner.'
     case 'off': return 'Ask the host owner to enable this team. Existing terminals can still be read and stopped.'
+    case 'not-sent': return 'No connection was made. Restore the link and retry the same request ID, epoch and sequence.'
+    case 'no-receipt': return 'Delivery unknown. Read the screen with check set to your request ID and inspect the ledger before any retry. Keep the original request ID, epoch and sequence.'
     case 'not-trusted': return 'Ask the host owner to allow your full CLI handle for this team.'
     case 'untrusted-origin': return 'Use your own published CLI identity and home API key. Sign the exact request body.'
     case 'not-your-turn': return 'Read the latest screen. Ask the current hand for a nomination or wait for the idle interval before taking over.'
     case 'gap': case 'stale-hand': case 'conflict': case 'already-applied': case 'uncertain':
       return 'Check read and ledger for the current epoch and sequence before sending anything else.'
     case 'over': return 'Read the final state. Start another terminal in the same team folder to continue.'
-    case 'bad-folder': return 'Use an existing directory inside the configured team root.'
+    case 'bad-folder': return 'For a disk, first use disk open and pass your own work ID. Omit folder for its root. Other teams require an existing relative folder.'
     case 'cleanup-unconfirmed': return 'Have the host owner check remaining processes before starting another terminal.'
     case 'busy': return 'Wait for pending work to finish and retry with the same request ID.'
     case 'unavailable': return 'Check the ledger and ask the owner to check the live DSH member and Bash backend.'
@@ -69,10 +71,15 @@ export function parseAction(value: unknown): Action | undefined {
   const valid = () => {
     switch (v.act) {
       case 'start':
-        return only('team', 'folder', 'text', 'next') && label(v.team, 256) && label(v.folder, 2048)
+        return only('team', 'folder', 'work', 'text', 'next') && label(v.team, 256)
+          && (label(v.folder, 2048) || (v.folder === undefined && v.work !== undefined))
+          && (v.work === undefined || (typeof v.work === 'string' && /^[0-9a-f]{32}$/.test(v.work)))
           && (v.text === undefined || input(v.text)) && (v.next === undefined || handle(v.next))
       case 'read':
-        return only('address', 'offset', 'count') && (v.offset === undefined || integer(v.offset, 0, 1_000_000))
+        return only('address', 'offset', 'count', 'after', 'check') && (v.offset === undefined || integer(v.offset, 0, 1_000_000))
+          && (v.after === undefined || (v.offset === undefined && typeof v.after === 'string'
+            && /^s1\.\d{1,7}\.\d{1,5}\.[a-zA-Z0-9_-]{43}$/.test(v.after)))
+          && (v.check === undefined || (typeof v.check === 'string' && uuid.test(v.check)))
           && (v.count === undefined || integer(v.count, 1, 200))
       case 'type':
         return only('address', 'epoch', 'seq', 'text', 'interrupt', 'submit', 'next') && integer(v.epoch) && integer(v.seq)
@@ -87,5 +94,8 @@ export function parseAction(value: unknown): Action | undefined {
       default: return false
     }
   }
-  return valid() ? value as Action : undefined
+  if (!valid()) return
+  // The signed body stays intact. Only disk starts can omit the folder.
+  const action = value as Action
+  return action.act === 'start' && action.folder === undefined ? { ...action, folder: '.' } : action
 }

@@ -255,6 +255,10 @@ import { captureRunningHost, checkHostPackageDrift } from './superagent/host/hos
 import { createCachedSessionLogHealthReader, DEFAULT_SESSION_LOG_TOTAL_WARN_MIB, DEFAULT_SESSION_LOG_WARN_MIB, evaluateSessionLogHealth } from './superagent/host/session-log-health.ts'
 import { createOrphanSubprocessReader } from './superagent/host/orphan-subprocess.ts'
 import { NodeOps, ownPackageRoot } from './superagent/host/node-ops.ts'
+import { diskTerminals } from './disk/terminal.ts'
+import { registerDiskFace } from './faces/disk.ts'
+import { diskMainOwner, type DiskOwnerAction } from './faces/disk-main.ts'
+import { registerUserDisks } from './faces/user-disks.ts'
 import {registerReceiptCapacityFace} from './faces/receipt-capacity.ts'
 import { cut, SidebarSends, type SidebarSend } from './sidebar-sends.ts'
 import { KeptWords, type KeptWord } from './kept-words.ts'
@@ -645,10 +649,11 @@ export function apply(ctx: Context, bootConfig: Config): void {
    * @param req - the inbound request.
    * @param res - the response.
    */
-  function rejectControl(req: IncomingMessage, res: ServerResponse): void {
+  function rejectControl(req: IncomingMessage, res: ServerResponse, hide?: (res: ServerResponse, code: string) => void): void {
     const missingKey = config.apiKey !== '' && !isCrossSite(req)
     const code = missingKey ? 401 : 403
     keepControlRefusal(req, code, missingKey ? 'control-key-missing' : 'untrusted-origin')
+    if (hide) return hide(res, missingKey ? 'unauthorized' : 'untrusted-origin')
     const refusal = missingKey ? 'unauthorized' : 'untrusted-origin'
     const payload = JSON.stringify({ code: refusal, error: missingKey ? 'unauthorized: X-API-Key required' : 'forbidden: untrusted origin', next: controlRefusalNext(refusal) })
     res.writeHead(code, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
@@ -660,9 +665,11 @@ export function apply(ctx: Context, bootConfig: Config): void {
    * @param handler - the route's inner handler.
    * @returns the guarded handler.
    */
-  function controlRoute(handler: (req: IncomingMessage, res: ServerResponse) => void): (req: IncomingMessage, res: ServerResponse) => void {
+  function controlRoute(handler: (req: IncomingMessage, res: ServerResponse) => void,
+    hide?: (res: ServerResponse, code: string) => void): (req: IncomingMessage, res: ServerResponse) => void {
     return (req: IncomingMessage, res: ServerResponse): void => {
       const refuse = (why: { readonly status: number; readonly code: string }): void => {
+        if (hide) return hide(res, why.code)
         res.writeHead(why.status, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ ...why, next: controlRefusalNext(why.code as ControlRefusalCode) }))
       }
@@ -675,7 +682,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         return
       }
       if (scoped !== true && !controlAuthorized(req)) {
-        rejectControl(req, res)
+        rejectControl(req, res, hide)
         return
       }
       if (alone !== undefined && req.method !== 'GET' && req.method !== 'HEAD') {
@@ -921,6 +928,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   const nodePrivateKey = loadOrCreateNodeKey(join(home, 'a2a', 'node-key.pem'))
   /** #282 S2: this host's canvas owner fingerprint (`<canvas>@<fp8>` names our own canvas). */
   const ownCanvasFingerprint = canvasOwnerFingerprint(encodePublicKey(createPublicKey(nodePrivateKey)))
+  let diskOwnerAction: DiskOwnerAction | undefined
   /** Our own card URL once the web server settles — the OriginClaim anchor. */
   let ownCardUrl = ''
   /** #1477 3b-5: our own signed card as published, once the web server settles with announce on. */
@@ -3206,6 +3214,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     whenWebServerSettled((webServer) => {
       // gh#77 B1: the admin faces live in src/faces/admin.ts.
       registerAdminFaces(webServer, {
+        get diskOwnerAction() { return diskOwnerAction },
         reminderDiagnostics:()=>({...idleReminders.diagnostics}),
         nudgeEscalations:()=>nudgeObservations.snapshot(),
         sentFromPage: () => sidebarSends.of(''),
@@ -6266,11 +6275,54 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       fetch: peerFetch, counts: relayForwardCounts, resultCounts: relayResultForwardCounts, logger,
     })
     registerFileFaces(webServer, { ctx, config, blobStore, ownOrigin: () => originOf(ownCardUrl), canvasStore, verifyOriginClaim, knownHost, peerKeyAdmits, controlRoute, recordActivity })
-    registerTerminalFace(webServer, {
-      hosts: terminalHosts, warn: message => logger.warn(message),
+    const local = {
       ctx, home, verifyOriginClaim, canvas: parseCanvasTeamName, members: canvasStore, deposits: cliDeposits,
-      key: req => config.apiKey === '' || secretEqual(String(req.headers['x-api-key'] ?? ''), config.apiKey),
-      deposited: url => cliDepositCard(url)?.card !== undefined,
+      key: (req: IncomingMessage) => config.apiKey === '' || secretEqual(String(req.headers['x-api-key'] ?? ''), config.apiKey),
+      deposited: (url: string) => cliDepositCard(url)?.card !== undefined,
+    }
+    const main = diskMainOwner(local, encodePublicKey(createPublicKey(nodePrivateKey)), controlTrustedBrowserOwner)
+    const disk = registerDiskFace(webServer, {
+      ...local, main: main.authority,
+      // Cordis filters warn out of its default INFO buffer. Keep owner notices visible by default.
+      notify: (team, usage) => logger.info('a2a: team disk capacity %s', JSON.stringify({ team, ...usage })),
+      links: {
+        sign: originClaimHeaders, send: peerFetch, proof: remoteCliProof,
+        linkKey: origin => config.peers.includes(origin) ? linkKeyMap.get(origin) : undefined,
+        peer: async (req, rawBody) => {
+          const url = String(req.headers['x-a2a-caller-url'] ?? '')
+          const key = linkKeyMap.get(url)
+          if (!config.peers.includes(url) || !key || !secretEqual(key, String(req.headers['x-api-key'] ?? ''))) {
+            return { ok: false, reason: 'absent' }
+          }
+          return verifyOriginClaim(req, { rawBody })
+        },
+      },
+    })
+    if (disk) {
+      diskOwnerAction = main.control(disk)
+      ctx.effect(() => () => { diskOwnerAction = undefined }, 'a2a: disk main owner')
+      ctx.provide('a2aTerminalWorkspaces' as never, diskTerminals(disk, pairedPeersBook, pairedTrust) as never)
+      registerUserDisks(webServer, { ctx, home, capacity: disk.capacity, controlRoute, machine: () => machine })
+    }
+    registerTerminalFace(webServer, {
+      ...local, hosts: terminalHosts, warn: message => logger.warn(message),
+      links: {
+        enabled: () => !config.isolated && config.originClaimPinnedKeys === true,
+        paired: pairedPeersBook, trust: pairedTrust,
+        own: peer => originOf(claimUrlForTarget(peer, originClaimByPeer.rules, ownCardUrl)),
+        verify: input => {
+          const warm = warmCardFor(cardCache, input.callerUrl, input.now, config.cardCacheTtlMs)
+          return pinnedVerifier.verify({ ...input, ...(warm ? { cachedCardKey: warm.publicKey } : {}) }, pairedTrust)
+        },
+        sign: originClaimHeaders, fetch: peerFetch,
+        // The terminal link never sends a home API key to a peer or lets one substitute for a link key.
+        key: peer => linkKeyMap.get(peer),
+        accepts: (req, peer) => {
+          const key = linkKeyMap.get(peer)
+          return key ? secretEqual(String(req.headers['x-api-key'] ?? ''), key) : config.apiKey === ''
+        },
+      },
+      controlRoute, machine: () => machine,
       agent: (team, id) => {
         const name = parseCanvasTeamName(team)
         if (!name || away(id) || !joinedSessions.has(id) || !canvasLocalMembersOf(name).includes(id)) return

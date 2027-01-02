@@ -17,7 +17,7 @@ export interface Entry {
   fromHand?: string
   toHand?: string
 }
-interface Recorded extends Entry { id: number; outcome: Outcome | 'pending' }
+interface Recorded extends Entry { id: number; at: number; outcome: Outcome | 'pending' }
 
 const labels = { start: '开', read: '看', type: '打字', take: '接手', stop: '停' }
 function summary(row: Recorded): string {
@@ -45,6 +45,9 @@ export class TerminalLedger {
       CREATE TABLE IF NOT EXISTS endings (
         address TEXT PRIMARY KEY, at INTEGER NOT NULL, reason TEXT NOT NULL, exitCode INTEGER
       );
+      CREATE TABLE IF NOT EXISTS stop_signers (
+        operation INTEGER PRIMARY KEY, fingerprint TEXT NOT NULL
+      );
     `)
   }
 
@@ -61,8 +64,28 @@ export class TerminalLedger {
     this.db.prepare('UPDATE operations SET outcome = ? WHERE id = ?').run(outcome, id)
   }
 
+  /** Durable identity check for private disk receipts. Never part of page(), receipt(), or the screen. */
+  rememberStop(id: number, fingerprint: string): void {
+    this.db.prepare('INSERT INTO stop_signers(operation, fingerprint) VALUES (?, ?)').run(id, fingerprint)
+  }
+
+  signedStop(address: string, actor: string, requestId: string, fingerprint: string): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM operations o
+      JOIN stop_signers s ON s.operation = o.id JOIN endings e ON e.address = o.address
+      WHERE o.actor = ? AND o.requestId = ? AND o.address = ? AND o.act = 'stop' AND o.outcome = 'closed'
+        AND s.fingerprint = ? AND e.reason = 'closed'`).get(actor, requestId, address, fingerprint)
+  }
+
   replay(actor: string, requestId: string): Recorded | undefined {
     return this.db.prepare('SELECT * FROM operations WHERE actor = ? AND requestId = ?').get(actor, requestId) as unknown as Recorded | undefined
+  }
+
+  /** A lost response can be checked by its signer. An absent row is not proof that nothing is in flight. */
+  receipt(address: string, actor: string, requestId: string) {
+    const row = this.replay(actor, requestId)
+    if (row?.address !== address) return { outcome: 'not-recorded' }
+    const { act, epoch, seq, outcome, at } = row
+    return { act, epoch, seq, outcome, at }
   }
 
   exists(address: string): boolean {

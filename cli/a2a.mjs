@@ -59,8 +59,12 @@ usage: a2a <command> [args] [--home URL] [--key <apiKey>] [--json]
 CLI 专有: skills [name] [--json] [--root DIR] · tools (this alignment table) · doctor [--peer URL] · help · version (also --version)
 等属主:   waiting "<what>" [--by YYYY-MM-DD] · waiting · waiting --done [N] [--harness ID]   (what this session waits for its owner to decide; user report tells the owner's list)
 独立节点: serve [--config node.json] [--host 127.0.0.1|0.0.0.0] [--port N] [--home DIR]   (the network layer without a DSH instance)
+共享盘  disk look|write|open|save|close|publish|review|accept|reject|restore --data JSON（- 从 stdin 读）· disk mcp
 文件通道: file send <path…> <team> [--note TEXT] · file fetch <ref> [--out DIR] · file grants · file revoke <sha256> <to>   (#91: bytes never ride a message)
-共享终端: terminal start --team TEAM --folder DIR · read ADDRESS · type ADDRESS --epoch N --seq N --stdin · take ADDRESS --epoch N · stop ADDRESS · ledger ADDRESS · terminal mcp
+共享终端: terminal start --team TEAM (--work ID [--folder DIR] | --folder DIR) · read ADDRESS [--after CURSOR] [--check REQUEST_ID] · type ADDRESS --epoch N --seq N --stdin · take ADDRESS --epoch N · stop ADDRESS · ledger ADDRESS · terminal mcp
+          远程终端加 --host ORIGIN，仍通过自己的 --home 签名投递
+          团队盘先用 disk open 打开自己的工作，传入返回的 --work ID。省略 --folder 时从这份工作的根目录开始。
+          起始目录只防误操作，持键人仍有宿主当前用户的全部权限。接手的人能把这里的内容存成他自己的一版。
 superagent: superagent request <text…> [--thread ID] · superagent reevaluate <trigger id> · superagent state   (owner credential: the team's workbench Source)
 user:     user issue [--name N] [--days D] [--dsh-home DIR] · user import --token-file F · user pair [--name N] [--days D] [--scope A,B] · user list · user delegates audit [--delegate ID] [--limit N] · user revoke <id> · user nodes
           · user score <number> <1-5|skip> "<reason>" [--feedback TEXT] [--team ID]
@@ -190,7 +194,7 @@ function parseArgs(argv) {
     if (arg === '--') { rest = true; continue }
     const eq = arg.indexOf('=')
     const name = arg.startsWith('--') && eq > 0 ? arg.slice(0, eq) : arg
-    if (VALUE_FLAGS.has(name) || (argv[0] === 'terminal' && ['--folder', '--epoch', '--seq', '--next', '--offset', '--count'].includes(name))) {
+    if (VALUE_FLAGS.has(name) || (argv[0] === 'terminal' && ['--folder', '--work', '--epoch', '--seq', '--next', '--offset', '--count', '--host', '--check'].includes(name))) {
       if (eq > 0 && name !== arg) { pushFlag(name, arg.slice(eq + 1)); continue }
       if (i + 1 >= argv.length) usage(`${name} needs a value`)
       pushFlag(name, String(argv[i + 1]))
@@ -3153,6 +3157,33 @@ async function main() {
       team, message, caller_session: identity().handle, wait: has('--sync'), task_id: taskFlag() ?? newTaskId(),
       ...(flag('--context') !== undefined ? { context_id: flag('--context') } : {}),
     })
+    return
+  }
+  if (cmd === 'disk') {
+    const { diskCommand, diskMcp } = await import('./disk.mjs')
+    const post = async raw => {
+      const base = home()
+      const target = new URL(base)
+      if (!['http:', 'https:'].includes(target.protocol) || !['127.0.0.1', 'localhost', '[::1]'].includes(target.hostname)
+        || target.username || target.password || target.hash || target.search) throw Error('The disk host must be local.')
+      const url = base + '/a2a/disk'
+      const response = await homeFetch(url, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', ...originClaimFor(base)(url, 'POST', raw), ...keyHeaders() },
+        signal: AbortSignal.timeout(60_000), body: raw,
+      })
+      const reply = await response.json()
+      if (reply?.ok !== response.ok) throw Error('Incomplete disk response')
+      return reply
+    }
+    if (positionals()[0] === 'mcp') {
+      if (positionals().length !== 1 || [...parsed.flags.keys()].some(k => !['--key', '--home'].includes(k))) usage('usage: a2a-net disk mcp [--home URL]')
+      identity()
+      return diskMcp(post, JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version)
+    }
+    if (flagsOf('--data').length !== 1) usage('usage: a2a-net disk look|write|open|save|close|publish|review|accept|reject|restore --data JSON|-')
+    const reply = await diskCommand(positionals(), parsed.flags, post)
+    console.log(JSON.stringify(reply))
+    if (!reply.ok) process.exitCode = 1
     return
   }
   if (cmd === 'inbox') { await cmdInbox(); return }

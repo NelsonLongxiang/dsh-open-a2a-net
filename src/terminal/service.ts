@@ -4,9 +4,12 @@ import { existsSync } from 'node:fs'
 import { TerminalLedger, type End, type Entry, type Outcome } from './ledger.ts'
 import { addressOf, refused, terminalRefusalNext, teamOf, type Action, type Keys, type Reply, type Start } from './protocol.ts'
 import { keysTurn, startRefusal, terminalRefusal, type Caller, type TerminalNow } from './rules.ts'
-import { DEFAULT_HAND_IDLE_MS, initialFolder, type Binding, type Policy } from './settings.ts'
+import { DEFAULT_HAND_IDLE_MS, initialDiskFolder, initialFolder, type Binding, type Policy } from './settings.ts'
+import { checkpoint, readScreen } from './screen.ts'
+import { ownerFolder, ownerScreenText } from './owner-view.ts'
+import { bindWorkspace, notClean, privateGrant, signer, unresolved, type DiskLease, type Grant, type TerminalWorkspaces, type Transfer } from './workspace.ts'
 
-export interface Principal { handle: string; publicKey: string }
+export interface Principal { handle: string; publicKey: string; via?: { home: string; pairId: string } }
 export interface Screen {
   text: string; totalLines: number; lineBegin: number; lineEnd: number; truncated: boolean
   programs?: 'observed' | 'none-observed' | 'unknown'
@@ -26,6 +29,10 @@ export interface BashSession {
 }
 export interface TerminalDeps {
   ledger: string
+  provider?(): TerminalWorkspaces | undefined
+  attach?(team: string, who: Principal, work: string): Promise<DiskLease>
+  stopReceipt?: TerminalWorkspaces['stopReceipt']
+  warn?(message: string): void
   /** Host elapsed milliseconds. Independent of the signature, registration, ledger and process clocks. */
   idleClock?: () => number
   policy(team: string): Policy
@@ -36,6 +43,12 @@ export interface TerminalDeps {
 }
 interface Receipt { tag: string; reply: Reply }
 interface Live {
+  openedAt: number
+  folder: string | null
+  closing?: boolean
+  inspection?: Promise<Screen>
+  workspace?: ReturnType<typeof bindWorkspace>
+  automaticClose?: boolean
   state: TerminalNow
   binding: Binding
   bash: BashSession
@@ -54,7 +67,8 @@ const notice = '这里没有隔离'
 const maxActive = 8
 const maxPending = 16
 const context = (address: string, t: Live) => ({
-  address, notice, opener: t.state.opener, hand: t.state.hand, next: t.state.next,
+  address, notice,
+  opener: t.state.opener, hand: t.state.hand, next: t.state.next,
   epoch: t.epoch, nextSeq: t.last + 1, takenAt: t.takenAt, initial: t.initialOutcome, wait: t.wait,
 })
 /** A closed terminal only retains its tail. Respect the same bottom-relative cursor as DSH. */
@@ -129,11 +143,62 @@ export class TerminalService {
     return false
   }
 
+  // These owner projections never enter request(), touch the hand clock, wake a member or write to its ledger.
+  private handStatus(t: Live, policy: Policy) {
+    const idleMs = Math.max(0, Math.floor(this.elapsed() - t.lastActive))
+    const handIdleMs = policy.handIdleMs ?? DEFAULT_HAND_IDLE_MS
+    const idle = idleMs >= handIdleMs
+    const handAway = idle || !this.d.present(t.state.team, t.state.hand)
+    return { idle, idleMs, handIdleMs, handAway }
+  }
+
+  private viewable(address: string, t: Live) {
+    if (this.disposed || this.live.get(address) !== t || t.closing || t.state.over || !t.bash.online()) return
+    const p = this.d.policy(t.state.team)
+    if (!p.on || p.binding?.agent !== t.binding.agent || p.binding.root !== t.binding.root
+      || p.binding.disk !== t.binding.disk || (t.workspace && !t.workspace.current())) return
+    return p
+  }
+
+  ownerTerminals(team?: string) {
+    const items = []
+    for (const [address, t] of this.live) {
+      if (team !== undefined && t.state.team !== team) continue
+      const policy = this.viewable(address, t)
+      if (!policy) continue
+      const { idleMs, handIdleMs, handAway } = this.handStatus(t, policy)
+      items.push({ address, team: t.state.team, opener: t.state.opener, hand: t.state.hand,
+        openedAt: t.openedAt, folder: t.folder, next: t.state.next ?? null, handAway, idleMs, handIdleMs,
+        disk: !!t.workspace, piece: t.workspace?.piece ?? null })
+    }
+    return items
+  }
+
+  async ownerScreen(address: string) {
+    const t = this.live.get(address)
+    if (!t || !this.viewable(address, t)) return
+    const epoch = t.epoch
+    // Share only an in-flight snapshot. A slow browser must never queue ahead of typing or a close.
+    const pending = t.inspection ??= t.bash.read(0, 40)
+    try {
+      const page = await pending
+      if (!this.viewable(address, t) || epoch !== t.epoch) return
+      const idleMs = Math.max(0, Math.floor(this.elapsed() - t.lastActive))
+      return { address, hand: t.state.hand, idleMs, ...ownerScreenText(page) }
+    } catch (error) {
+      if (this.viewable(address, t) && epoch === t.epoch) throw error
+    } finally {
+      if (t.inspection === pending) delete t.inspection
+    }
+  }
+
   private async start(team: string, who: Principal, a: Start): Promise<Reply> {
     const policy = this.d.policy(team)
     const reason = startRefusal(policy, actor(team, who.handle, policy), team)
     if (reason || !policy.binding) return refused(reason ?? 'off')
-    const binding = policy.binding
+    // Pin the selected binding by value across the asynchronous lease and DSH calls.
+    const binding = { ...policy.binding }
+    if (!!binding.disk !== (a.work !== undefined)) return refused('bad-folder')
     const prior = this.ledger().replay(who.handle, a.requestId)
     if (prior) {
       if (prior.act !== 'start' || teamOf(prior.address) !== team) return refused('conflict')
@@ -141,22 +206,24 @@ export class TerminalService {
         if (this.ledger().ended(prior.address).reason === 'cleanup-unconfirmed') return refused('cleanup-unconfirmed')
         return refused('uncertain')
       }
-      return this.status(prior.address)
+      const live = this.live.get(prior.address)
+      if (live && live.workspace?.work !== a.work) return refused('conflict')
+      return this.started(prior.address)
     }
     if (this.live.size + this.opening.size >= maxActive) return refused('busy')
-    const folder = initialFolder(binding.root, a.folder)
-    if (!folder) return refused('bad-folder')
+    let folder = binding.root && !binding.disk ? initialFolder(binding.root, a.folder) : undefined
+    if (!binding.disk && !folder) return refused('bad-folder')
     if (a.next && !this.d.present(team, a.next)) return no()
     const address = addressOf(team, randomUUID())
     const book = this.ledger()
-    const id = book.begin(a.requestId, {
-      address, actor: who.handle, act: 'start', epoch: 1, toHand: who.handle,
-      bytes: a.text === undefined ? undefined : Buffer.byteLength(a.text),
-    })
+    let workspace: Live['workspace']
+    let id: number | undefined
     const allowed = () => {
       const p = this.d.policy(team)
       return !this.disposed && this.d.admits(team, who) && p.binding?.agent === binding.agent
-        && p.binding.root === binding.root && !startRefusal(p, actor(team, who.handle, p), team)
+        && p.binding.root === binding.root && p.binding.disk === binding.disk
+        && !startRefusal(p, actor(team, who.handle, p), team)
+        && (!workspace || (workspace.current() && initialDiskFolder(workspace.root, a.folder) === folder))
     }
     const ended = (end: End) => {
       void this.enqueue(address, async () => {
@@ -167,11 +234,29 @@ export class TerminalService {
     let bash: BashSession | undefined
     this.opening.set(address, binding.agent)
     try {
+      if (binding.disk) {
+        const provider = this.d.provider?.()
+        if (!this.d.attach || !a.work || who.via) return no()
+        try {
+          const lease = await this.d.attach(team, who, a.work)
+          workspace = bindWorkspace(lease, who.handle, a.work, () => provider === this.d.provider?.())
+        } catch { return no() }
+        folder = initialDiskFolder(workspace.root, a.folder)
+        if (!folder) return refused('bad-folder')
+        if (!await workspace.verify(who) || !allowed()) return refused('unavailable')
+      }
+      if (!folder) return refused('bad-folder')
+      id = book.begin(a.requestId, {
+        address, actor: who.handle, act: 'start', epoch: 1, toHand: who.handle,
+        bytes: a.text === undefined ? undefined : Buffer.byteLength(a.text),
+      })
       bash = await this.d.open(team, binding, folder, ended, allowed)
-      if (!allowed() || !bash.online()) throw Error()
+      if ((workspace && !await workspace.verify(who)) || !allowed() || !bash.online()) throw Error()
+      workspace?.bind(address)
       const live: Live = {
+        openedAt: Date.now(), folder: ownerFolder(workspace?.root ?? binding.root!, folder, !!workspace),
         state: { team, opener: who.handle, hand: who.handle, next: a.next, over: false, handAway: false },
-        epoch: 1, last: 0, lastActive: this.elapsed(), binding, bash, receipts: new Map(),
+        epoch: 1, last: 0, lastActive: this.elapsed(), binding, bash, workspace, receipts: new Map(),
       }
       book.finish(id, 'started')
       this.live.set(address, live)
@@ -180,18 +265,34 @@ export class TerminalService {
         live.initial = bash.send(a.text, true).then(wait => { live.wait = wait; live.initialOutcome = 'sent' },
           () => { live.initialOutcome = 'uncertain' })
       }
-      return this.status(address)
+      return this.started(address)
     } catch (error) {
       const cleanup = bash ? await bash.close().catch((): End => ({ reason: 'cleanup-unconfirmed' }))
         : error instanceof TerminalOpenFailure ? error.cleanup : undefined
       this.live.delete(address)
-      book.finish(id, 'failed')
-      if (cleanup?.reason === 'cleanup-unconfirmed') {
-        book.end(address, cleanup)
-        return { ok: false, code: cleanup.reason, next: terminalRefusalNext(cleanup.reason), leftovers: cleanup.leftovers }
+      const uncertain = cleanup?.reason === 'cleanup-unconfirmed' || !!cleanup?.leftovers?.length
+      if (uncertain) workspace = undefined // Preserve the pin while a process may still be writing.
+      if (id !== undefined) book.finish(id, 'failed')
+      if (uncertain) {
+        book.end(address, { ...cleanup, reason: 'cleanup-unconfirmed' })
+        return { ok: false, code: 'cleanup-unconfirmed', next: binding.disk ? notClean : terminalRefusalNext('cleanup-unconfirmed'),
+          leftovers: cleanup?.leftovers }
       }
       return refused('unavailable')
-    } finally { this.opening.delete(address) }
+    } finally {
+      if (!this.live.has(address)) this.release(workspace)
+      this.opening.delete(address)
+    }
+  }
+
+  private release(workspace: Live['workspace']) {
+    try { workspace?.release() }
+    catch { this.d.warn?.('a2a: the disk did not confirm release of a terminal workspace.') }
+  }
+
+  private started(address: string) {
+    const diskNotice = this.live.get(address)?.workspace?.notice
+    return { ...this.status(address), ...(diskNotice && { diskNotice }) }
   }
 
   private status(address: string): Extract<Reply, { ok: true }> {
@@ -207,6 +308,26 @@ export class TerminalService {
     return createHmac('sha256', this.salt).update(JSON.stringify([a.text, a.submit ?? true, a.interrupt, a.next])).digest('hex')
   }
 
+  /** A normal read carries no workspace ID. Only an explicit query for one's own closed stop may recover it. */
+  private async recovery(team: string, who: Principal, address: string, requestId: string) {
+    const book = this.ledger()
+    if (!book.signedStop(address, who.handle, requestId, signer(who))) return {}
+    const disk = this.d.provider?.()
+    const allowed = () => {
+      const policy = this.d.policy(team)
+      return disk === this.d.provider?.() && !this.disposed && this.d.admits(team, who)
+        && policy.binding?.disk && !startRefusal(policy, actor(team, who.handle, policy), team)
+    }
+    if (!this.d.stopReceipt || !allowed()) return {}
+    try {
+      const value = await this.d.stopReceipt(team, who, { address, requestId })
+      if (!allowed()) return {}
+      const grant = privateGrant(value)
+      // A consumed or retired work no longer has a grant. Replaying stop must not resurrect it.
+      return grant.ok ? { grant } : { grantError: grant.code }
+    } catch { return { grantError: 'unresolved' } }
+  }
+
   private async act(team: string, who: Principal, a: Exclude<Action, Start>): Promise<Reply> {
     const { address, act, requestId } = a
     if (!this.d.admits(team, who) || (!this.book && !existsSync(this.d.ledger))) return no()
@@ -220,18 +341,26 @@ export class TerminalService {
     }
     const prior = book.replay(who.handle, requestId)
     if (prior && (prior.address !== address || prior.act !== act)) return refused('conflict')
+    const receipt = act === 'read' && a.check ? { receipt: book.receipt(address, who.handle, a.check) } : {}
     if (!t || (act === 'read' && t.state.over)) {
-      if (act === 'stop' && prior?.outcome === 'closed') return this.status(address)
+      if (act === 'stop' && prior?.outcome === 'closed') {
+        return { ...this.status(address), ...await this.recovery(team, who, address, requestId) }
+      }
       if (act !== 'read') return refused('over')
       if (!prior) book.finish(book.begin(requestId, { address, actor: who.handle, act, epoch: 0 }), 'read')
-      return { ...this.status(address), screen: finalPage(this.lastScreens.get(address), a.offset, a.count) }
+      const screen = await readScreen(this.salt, a, async (offset, count) => finalPage(this.lastScreens.get(address), offset, count))
+      const recovered = a.check ? await this.recovery(team, who, address, a.check) : {}
+      return { ...this.status(address), screen, ...receipt, ...recovered }
     }
+    let transfer: Transfer | undefined
     const check = () => {
       const policy = this.d.policy(team)
       const machine = policy.binding?.agent === t.binding.agent && policy.binding.root === t.binding.root
-        ? policy : { ...policy, on: false }
-      const handAway = act === 'take' && (this.elapsed() - t.lastActive >= (policy.handIdleMs ?? DEFAULT_HAND_IDLE_MS)
-        || !this.d.present(team, t.state.hand))
+        && policy.binding.disk === t.binding.disk ? policy : { ...policy, on: false }
+      const hand = act === 'take' ? this.handStatus(t, policy) : undefined
+      const handAway = hand?.handAway ?? false
+      transfer = t.state.next === who.handle ? { via: 'named', nominee: t.state.next }
+        : hand?.idle ? { via: 'idle', idleMs: hand.idleMs, requiredMs: hand.handIdleMs } : undefined
       return terminalRefusal(act, machine, actor(team, who.handle, policy), { ...t.state, handAway })
     }
     const entry: Entry = { address, actor: who.handle, act, epoch: t.epoch,
@@ -261,6 +390,14 @@ export class TerminalService {
       if (a.next && !this.d.present(team, a.next)) return deny('denied', 'not-found')
     }
     if (prior && act !== 'read') return refused('conflict')
+    if (t.workspace && (act === 'type' || act === 'take')) {
+      if (!await t.workspace.verify(who)) return deny('denied', 'unavailable')
+      if (this.disposed || !this.d.admits(team, who)) return no()
+      const changed = check()
+      if (changed) return deny('denied', changed)
+      if (!t.bash.online()) return deny('failed', 'unavailable')
+      if (act === 'type' && a.next && !this.d.present(team, a.next)) return deny('denied', 'not-found')
+    }
     let preview: Screen | undefined
     if (act === 'take') {
       if (who.handle === t.state.hand) {
@@ -269,6 +406,7 @@ export class TerminalService {
       }
       // Read under the same queue as typing. Do not send a probe, interrupt, or replace the PTY.
       try { preview = await t.bash.read(0, 40) } catch { return deny('failed', 'unavailable') }
+      if (t.workspace && !await t.workspace.verify(who)) return deny('denied', 'unavailable')
       if (this.disposed || !this.d.admits(team, who)) return no()
       const changed = check()
       if (changed) return deny('denied', changed)
@@ -284,25 +422,26 @@ export class TerminalService {
         case 'take':
           book.finish(id, 'taken')
           t.epoch++
+          delete t.inspection // A pending snapshot belongs to the old hand.
+          t.workspace?.taken(who, t.epoch, transfer)
           t.state = { ...t.state, hand: who.handle, next: undefined, handAway: false }
           t.takenAt = at
           t.lastActive = this.elapsed()
           t.last = 0
           t.receipts.clear()
-          return { ...this.status(address), screen: preview }
+          return { ...this.status(address), screen: preview && checkpoint(this.salt, address, preview) }
         case 'type': return await this.type(t, id, a)
         case 'read': {
-          const screen = await t.bash.read(a.offset ?? 0, a.count ?? 40)
+          const screen = await readScreen(this.salt, a, (offset, count) => t.bash.read(offset, count))
           if (!this.d.admits(team, who)) { book.finish(id, 'denied'); return no() }
           book.finish(id, 'read')
           if (!prior && who.handle === t.state.hand) t.lastActive = this.elapsed()
-          return { ...this.status(address), screen }
+          return { ...this.status(address), screen, ...receipt }
         }
         case 'stop': {
-          const clean = await this.end(address, t)
-          book.finish(id, clean ? 'closed' : 'uncertain')
-          if (clean) return this.status(address)
-          return { ok: false, code: 'cleanup-unconfirmed', next: terminalRefusalNext('cleanup-unconfirmed'),
+          const { clean, grant } = await this.end(address, t, undefined, { who, id, requestId })
+          if (clean) return { ...this.status(address), ...(grant && { grant }) }
+          return { ok: false, code: 'cleanup-unconfirmed', next: t.workspace ? notClean : terminalRefusalNext('cleanup-unconfirmed'),
             leftovers: this.incidents.get(address)?.leftovers }
         }
       }
@@ -326,12 +465,22 @@ export class TerminalService {
     return reply
   }
 
-  private async end(address: string, t: Live, reason?: End): Promise<boolean> {
-    if (this.live.get(address) !== t) return true
+  private async end(address: string, t: Live, reason?: End, stop?: { who: Principal; id: number; requestId: string })
+    : Promise<{ clean: boolean; grant?: Grant }> {
+    if (this.live.get(address) !== t) return { clean: true }
+    t.closing = true
     if (t.initial) await t.initial
-    const screen = t.state.over ? undefined : await t.bash.read(0, 40).catch(() => undefined)
+    // A member can help finish a timed-out close, but that does not make them its initiator.
+    if (reason) t.automaticClose = true
+    const retrying = t.state.over
+    const screen = retrying ? undefined : await t.bash.read(0, 40).catch(() => undefined)
     const closed = await t.bash.close().catch((): End => ({ reason: 'cleanup-unconfirmed' }))
-    const end = closed.reason === 'cleanup-unconfirmed' ? closed : reason ?? closed
+    // Three missed monitor samples request cleanup. A verified close supersedes only that
+    // signal, never an explicit supervisor failure or survivors. This is still an automatic stop.
+    const missedSamples = reason?.reason === 'cleanup-unconfirmed' && reason.exitCode === undefined
+      && !reason.leftovers?.length && (closed.reason === 'closed' || closed.reason === 'shell-exit')
+    const end: End = closed.leftovers?.length ? { ...closed, reason: 'cleanup-unconfirmed' }
+      : closed.reason === 'cleanup-unconfirmed' || missedSamples ? closed : reason ?? closed
     if (end.reason === 'cleanup-unconfirmed') {
       this.incidents.set(address, end)
       if (this.incidents.size > maxActive) this.incidents.delete(this.incidents.keys().next().value!)
@@ -352,8 +501,31 @@ export class TerminalService {
       this.lastScreens.set(address, screen)
       if (this.lastScreens.size > maxActive) this.lastScreens.delete(this.lastScreens.keys().next().value!)
     }
-    this.ledger().end(address, end)
-    return end.reason !== 'cleanup-unconfirmed'
+    const clean = end.reason !== 'cleanup-unconfirmed'
+    const book = this.ledger()
+    try {
+      book.end(address, end)
+      if (stop) book.finish(stop.id, clean ? 'closed' : 'uncertain')
+      const { team, hand } = t.state
+      if (!t.workspace || !stop || t.automaticClose || stop.who.handle !== hand ||
+        (clean ? end.reason !== 'closed' : retrying)) return { clean }
+      // The ledger already says what happened to Bash. A disk failure cannot undo or replay that stop.
+      try {
+        const grant = await t.workspace.finish({ address, requestId: stop.requestId }, end, stop.who, t.epoch, () => {
+          if (this.disposed || !this.d.admits(team, stop.who)) return false
+          const p = this.d.policy(team)
+          return p.binding?.agent === t.binding.agent && p.binding.disk === true
+            && !startRefusal(p, actor(team, hand, p), team)
+        }, identity => book.rememberStop(stop.id, identity))
+        return { clean, grant }
+      } catch {
+        this.d.warn?.('a2a: the local workspace did not confirm the terminal handoff. Check the disk before saving.')
+        return { clean, grant: unresolved() }
+      }
+    } finally {
+      // An unconfirmed process could still change the files. Keep the very same lease until a clean end.
+      if (clean) this.release(t.workspace)
+    }
   }
 
   async dispose(): Promise<void> {

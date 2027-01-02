@@ -255,9 +255,13 @@ it('the CLI and stdio MCP hand off one address and sequence, then read the audit
       proc.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
       const { tools } = (await rpc('tools/list', {})).result
       expect(tools.map((t: { name: string }) => t.name)).toEqual(['start', 'read', 'type', 'take', 'stop', 'ledger'])
+      expect(tools[0].inputSchema.properties.work).toMatchObject({ type: 'string' })
+      for (const tool of tools.slice(1)) expect(tool.inputSchema.properties).not.toHaveProperty('work')
       expect(tools.filter((t: any) => t.annotations.readOnlyHint).map((t: any) => t.name)).toEqual(['read', 'ledger'])
       const tool = async (name: string, args = {}) => (await rpc('tools/call', { name, arguments: { address, ...args } })).result.structuredContent
       expect(await tool('read', { act: 'stop' })).toMatchObject({ code: 'bad-request', next: expect.any(String) })
+      expect(await tool('stop', { work: 'a'.repeat(32) })).toMatchObject({ code: 'bad-request' })
+      expect(await tool('stop', { grant: { ok: true } })).toMatchObject({ code: 'bad-request' })
       expect(await tool('take', { epoch: 1, requestId: 'invalid' })).toMatchObject({ code: 'bad-request', next: expect.any(String) })
       expect(await tool('read')).toMatchObject({ running: true, epoch: 1, screen: { text: 'output-only' } })
       expect(await tool('take', { epoch: 1 })).toMatchObject({ hand: b, epoch: 2, nextSeq: 1 })

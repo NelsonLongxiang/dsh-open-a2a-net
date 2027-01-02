@@ -2,7 +2,7 @@
 export interface Piece { member: string; piece: string }
 export interface Address extends Piece { path: string; version?: string }
 
-export type Refusal = 'not-found' | 'invalid' | 'conflict' | 'dirty' | 'blocked' | 'unavailable' | 'unresolved' | 'busy'
+export type Refusal = 'not-found' | 'invalid' | 'conflict' | 'dirty' | 'blocked' | 'unavailable' | 'unresolved' | 'busy' | 'oversize' | 'pending' | 'quota' | 'approval-required' | 'owner-unverified'
 export class DiskError extends Error {
   readonly code: Refusal
   readonly paths: string[]
@@ -23,6 +23,7 @@ export function keys(input: object, allowed: string[]): void {
   if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(k => !allowed.includes(k))) invalid()
 }
 
+export const isHandoff = (work: string) => typeof work === 'string' && /^h-[a-f0-9]{32}$/.test(work)
 export function isCommit(id: unknown): id is string {
   return typeof id === 'string' && /^[0-9a-f]{66}$/.test(id)
 }
