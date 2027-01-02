@@ -12,6 +12,7 @@ import { allowFile } from './files.ts'
 import { History } from './history.ts'
 import { LayerFS } from './layerfs.ts'
 import { owner } from './links.ts'
+import { mainRead } from './main-read.ts'
 import { binding, config } from './node.ts'
 import { digest } from './outbox.ts'
 import { preview, type RequestedBytes } from './preview.ts'
@@ -95,7 +96,7 @@ export class OwnerDisks {
       return this.capacity.run(team, local, async scope => {
         check()
         if (!existsSync(directory)) {
-          if (query.view === 'disk/file') missing()
+          if (query.view === 'disk/file' || query.section === 'proposals' || query.section === 'main-history') missing()
           return { ...page([], query), asOf: Date.now(), incomplete: false, team, host, hostName, section: query.section }
         }
         const usage = await scope.measure()
@@ -104,6 +105,11 @@ export class OwnerDisks {
         ensure(marker.team === team && marker.format === 1 && marker.seed?.branch === 'seed' && isCommit(marker.seed.commit)
           && marker.cache === (endpoint ? digest(endpoint) : undefined))
         check()
+        if (query.view === 'disk' && (query.section === 'proposals' || query.section === 'main-history')) {
+          const result = await mainRead(directory, marker.seed, query)
+          check()
+          return { ...result, asOf: Date.now(), team, host, hostName, section: query.section }
+        }
         const store = new LayerFS(local.executable, join(directory, 'root'))
         if (query.view === 'disk') {
           const { entries, incomplete } = query.section === 'drafts'

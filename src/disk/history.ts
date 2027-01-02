@@ -76,8 +76,15 @@ async function create(file: string, value: unknown): Promise<void> {
 }
 export { create as createRecord }
 
-function slot({ member, piece }: Piece): string {
+export function slot({ member, piece }: Piece): string {
   return createHash('sha256').update(JSON.stringify([member, piece])).digest('hex')
+}
+
+// The owner can inspect individual slots across a gap without relaxing the writer's strict head checks.
+export function checkedVersion(row: Saved, key: string, order: number) {
+  if (slot(row) !== key || row.order !== order || !isCommit(row.commit) || !/^[a-f0-9]{32}$/.test(row.attempt)
+    || row.branch !== 'v-' + row.attempt) throw new DiskError('unresolved')
+  return row
 }
 
 export class History {
@@ -176,9 +183,7 @@ export class History {
 
   async #read(key: string, order: number): Promise<Saved> {
     const row: Saved = JSON.parse(await readFile(join(this.#versions, key, order + '.json'), 'utf8'))
-    if (slot(row) !== key || row.order !== order || !isCommit(row.commit) || !/^[a-f0-9]{32}$/.test(row.attempt)
-      || row.branch !== 'v-' + row.attempt) throw new DiskError('unresolved')
-    return row
+    return checkedVersion(row, key, order)
   }
 
   async #head(key: string): Promise<Saved | undefined> {

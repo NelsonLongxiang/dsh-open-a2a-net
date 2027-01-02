@@ -66,4 +66,4 @@ node scripts/verify-disk-main-link.mjs $LayerFS $LinkRoot
 node scripts/verify-disk-main-terminal.mjs $LayerFS $RelayRoot $DshModules $GitBash $Python
 ```
 
-第一条走签名 CLI 和 MCP。第二条走实际控制路由，用测试登录服务提供本人身份判断。第三条在同一台机器建立两套私有宿主和回环连接。第四条还需[共享终端的测试环境](shared-disk-terminal.md)，验证省略目录时在本人的工作根目录交班、停止后接手者保存并提议、主版收录和重新打开。起始目录只防误操作，能在该终端输入命令的人仍可访问当前系统用户能访问的内容。两台机器和两家真实成员的结果另行验收。
+第一条走签名 CLI 和 MCP。第二条走实际控制路由，用测试登录服务提供本人身份判断。另需复制 `scripts/disk-owner-client.mjs`，在同一测试宿主下用临时 `disk.read` 委托核对[待收提议和主版历史](shared-disk-owner.md#待收提议和主版历史)、回退预览与分页，确认查看没有批准删除。第三条在同一台机器建立两套私有宿主和回环连接。第四条还需[共享终端的测试环境](shared-disk-terminal.md)，验证省略目录时在本人的工作根目录交班、停止后接手者保存并提议、主版收录和重新打开。起始目录只防误操作，能在该终端输入命令的人仍可访问当前系统用户能访问的内容。两台机器和两家真实成员的结果另行验收。
