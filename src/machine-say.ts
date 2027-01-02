@@ -97,9 +97,14 @@ const NO_LETS: Readonly<Record<string, string>> = {
   'no-entry': 'that session takes no words from here',
   older: 'the a2a-net on that machine is of an earlier release and does not support opening a session to an agent',
 }
+/** Why it cannot be chosen from here whether a session asks before a step. */
+const NO_ASKS: Readonly<Record<string, string>> = {
+  'no-entry': 'whether this session asks is chosen in its own window',
+  older: 'the a2a-net on that machine is of an earlier release, which takes this only when a session is opened',
+}
 /** What a machine says stood in the way, in this host's own words: its own never leave it. Undefined for a code nobody here knows. */
 export function refusedThere(code: unknown, why: unknown): { readonly status: number; readonly code: string; readonly error: string; readonly why?: string } | undefined {
-  const words = code === 'window' ? WHY : code === 'no-stop' ? NO_STOP : code === 'no-recall' ? NO_RECALL : code === 'no-model' ? NO_MODEL : code === 'no-lets' ? NO_LETS : undefined
+  const words = code === 'window' ? WHY : code === 'no-stop' ? NO_STOP : code === 'no-recall' ? NO_RECALL : code === 'no-model' ? NO_MODEL : code === 'no-lets' ? NO_LETS : code === 'no-asks' ? NO_ASKS : undefined
   if (words !== undefined) return typeof why === 'string' && Object.hasOwn(words, why) ? { status: 409, code: code as string, error: words[why]!, why } : undefined
   if (typeof code !== 'string' || !Object.hasOwn(NOT_SAID, code)) return undefined
   const [status, error] = NOT_SAID[code]!

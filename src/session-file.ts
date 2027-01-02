@@ -16,6 +16,9 @@ export interface SessionFileOptions<T> {
 }
 
 export class SessionFile<T> extends Map<string, T> {
+  /** Whether the file has what the map has, as far as the last change to it goes. */
+  kept = true
+
   constructor(private readonly options: SessionFileOptions<T>) {
     super()
     try {
@@ -44,7 +47,9 @@ export class SessionFile<T> extends Map<string, T> {
       mkdirSync(dirname(path), { recursive: true })
       writeFileSync(temporary, JSON.stringify(Object.fromEntries([...this].map(([id, value]) => [id, write(value)]))), { mode: 0o600 })
       renameSync(temporary, path)
+      this.kept = true
     } catch (error) {
+      this.kept = false
       warn(`a2a: ${what} could not be written: ${String(error)}`)
     }
   }

@@ -645,7 +645,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
         const did = await doer.do(what.do === 'lets' && what.on ? { ...what, browser: ask.browser } : what, reqKey)
         if (what.do === 'stop' && did.ok) goals?.pause(what.session)
         // Nothing was done for a look.
-        if (what.do !== 'models') noteSaid(folder, {
+        if (what.do !== 'models') try { noteSaid(folder, {
           ...(reqKey !== undefined ? { request_id: reqKey } : {}),
           ...(ask.browser ? { browser: { name: ask.browser.name, mark: String(ask.browser.mark).slice(0, 8) } } : {}),
           do: what.do,
@@ -653,13 +653,17 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
           ...(what.do === 'rename' ? { characters: [...what.name].length } : {}),
           ...(what.do === 'recall' ? { said: what.said, ...(what.by !== undefined ? { by: what.by } : {}), ...(what.speaker.kind === 'agent' ? { agent: what.speaker.id } : {}) } : {}),
           ...(what.do === 'lets' ? { agent: what.agent.id, on: what.on, ...(what.on ? { by: what.by } : {}) } : {}),
+          ...(what.do === 'asks' ? { asks_first: what.asksFirst } : {}),
           ...(what.do === 'model' ? { model: what.model, ...(what.effort !== undefined ? { effort: what.effort } : {}) } : {}),
           ok: did.ok,
           ...(did.ok ? {} : { code: did.code, ...(did.why === undefined ? {} : { why: did.why }) }),
           ...(what.do === 'stop' && did.ok ? { stopped: did.stopped } : {}),
           ...(what.do === 'recall' && did.ok ? { recalled: did.recalled, ...(did.replayed === true ? { replayed: true } : {}), ...(did.why !== undefined ? { why: did.why } : {}) } : {}),
-        })
-        if ((what.do === 'open' || what.do === 'rename' || (what.do === 'lets' && what.on)) && did.ok) await tell()
+        }) } catch (error) {
+          // It is done: whoever asked for it is told so all the same.
+          if (!stopping) log(`${what.do} not noted: ${error.message}`)
+        }
+        if ((what.do === 'open' || what.do === 'rename' || what.do === 'asks' || (what.do === 'lets' && what.on)) && did.ok) await tell()
         try { await bring(ask, { did }) } catch (error) {
           if (!stopping) log(`answer for ${what.do} not sent: ${error.message}`)
         }
