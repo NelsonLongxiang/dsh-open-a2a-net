@@ -1,7 +1,7 @@
 // @vitest-environment node
 /**
  * #909 Slice 0 (S0) foundation acceptance & B1/B2 invariant tests:
- * - Closed 48-entry canonical manifest (`a2a-tools/1`), L1 root definition & legacy alias budgets.
+ * - Closed 47-entry canonical manifest (`a2a-tools/1`), L1 root definition & legacy alias budgets.
  * - Strict fail-closed envelope parsing (no prototype pollution, no caller `contract`, no fuzzy match).
  * - Empty-shell avoidance (`shouldExposeRoot`) and 3-level role-filtered `help` (+ `blueprint/propose` op drilldown).
  * - B1: immutable `ActionIdentity` bound via `WeakMap`, durable `ActionJournal` before/after flush barriers,
@@ -163,8 +163,8 @@ function pilotDispatcher(journal?: ActionJournal) {
 }
 
 describe('#909 S0 manifest completeness and payload budgets', () => {
-  it('matches the 48-action closed manifest and stays strictly under L1 & alias budgets', () => {
-    expect(A2A_TOOL_MANIFEST).toHaveLength(48)
+  it('matches the 47-action closed manifest and stays strictly under L1 & alias budgets', () => {
+    expect(A2A_TOOL_MANIFEST).toHaveLength(47)
     expect([...A2A_ROOT_TOOL_DEFINITION.description].length).toBeLessThanOrEqual(A2A_BUDGETS.rootDescriptionChars)
     const compactBytes = Buffer.byteLength(JSON.stringify(A2A_ROOT_TOOL_DEFINITION), 'utf8')
     expect(compactBytes).toBeLessThanOrEqual(A2A_BUDGETS.rootDefinitionBytes)

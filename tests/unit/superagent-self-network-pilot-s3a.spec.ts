@@ -38,10 +38,10 @@ const visible = async (d: A2aToolDispatcher, c: DispatchCallerContext): Promise<
 }
 
 describe('#909 S3a manifest and enrollment', () => {
-  it('the five actions are s3-core manifest entries; exposure, report, route and task-read are left out', () => {
+  it('the five actions are s3-core manifest entries; report, route and task-read are left out', () => {
     for (const [d, a] of SELF_NETWORK_PILOT_ACTIONS) expect(A2A_TOOL_MANIFEST.find(e => e.domain === d && e.action === a)?.wave, `${d}/${a}`).toBe('s3-core')
     // #1162: task-read writes the task ledger (markConsumed), so it is not a read-only action and moved to a later slice.
-    for (const a of ['exposure', 'report', 'route', 'task-read']) expect(KEYS).not.toContain(`network/${a}`)
+    for (const a of ['report', 'route', 'task-read']) expect(KEYS).not.toContain(`network/${a}`)
     expect(() => selfNetworkCapabilityId('network', 'route')).toThrow()
     expect(() => selfNetworkCapabilityId('network', 'bogus')).toThrow()
     const { enrolled, dispatcher } = setup()

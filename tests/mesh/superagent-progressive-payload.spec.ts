@@ -234,7 +234,7 @@ describe('#909 S4w: what each kind of session is offered, switch off and on', ()
       expect(t.description.startsWith('Legacy alias: a2a builder/'), t.name).toBe(true)
       expect(t.description.length, t.name).toBeLessThanOrEqual(A2A_BUDGETS.legacyAliasChars)
     }
-    const s3CoreNetFile = (name: string): boolean => /^a2a_(task_read|exposure|report|file_fetch|file_grants|file_revoke)$/.test(name)
+    const s3CoreNetFile = (name: string): boolean => /^a2a_(task_read|report|file_fetch|file_grants|file_revoke)$/.test(name)
     for (const kind of ['member', 'observer', 'plain'] as const) {
       const beforeCore = chars(off[kind].filter(t => s3CoreNetFile(t.name)))
       const afterCore = chars(on[kind].filter(t => s3CoreNetFile(t.name)))

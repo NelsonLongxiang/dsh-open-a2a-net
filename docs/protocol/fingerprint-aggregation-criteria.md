@@ -4,8 +4,7 @@
 > stand; the §4 knobs shipped under different names.** The excerpt knob is
 > `exposureExcerpt: 'full' | 'masked' | 'off'` (default `full`; #19 D2).
 > `internalFacts`/`publishInternalFacts` and group `visibility:'private'`
-> do not exist. Visibility is a per-session `linked`/`fleet` tier, and a
-> group takes its strictest member's tier (`src/exposure-store.ts`). The
+> do not exist, and a session has no tier of its own. The
 > knobs table is annotated below.
 
 - **Status**: accepted-as-criteria (work-order P5 / ROUND-2 Cluster C3)
@@ -48,9 +47,7 @@ future surface changes have a stable rubric to argue against.
 *[2026-10-27 note — shipped equivalents: excerpt emission is
 `exposureExcerpt` with modes `full` / `masked` / `off` (`masked` plays the
 `'redacted'` role), default `full`. There is no internalFacts publication
-surface, so F1 has nothing to aggregate. Group visibility is not a knob:
-it follows the strictest member tier (`linked` is the default floor;
-`fleet` is a member opt-up via `a2a_exposure`). Handles are still derived
+surface, so F1 has nothing to aggregate. Group visibility is not a knob. Handles are still derived
 id8.]*
 
 ## 5. Residual statement

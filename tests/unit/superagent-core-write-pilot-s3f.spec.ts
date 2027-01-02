@@ -1,6 +1,6 @@
 // @vitest-environment node
 /**
- * #909 Slice 3f (S3f) — Remaining `s3-core` write/side-effect actions (`network/task-read`, `network/exposure`,
+ * #909 Slice 3f (S3f) — Remaining `s3-core` write/side-effect actions (`network/task-read`,
  * `network/report`, `builder/issue-propose`, `builder/issue-file`) plus S3c `file/*` wiring and `AbortSignal`
  * forwarding on the progressive-disclosure dispatcher (opt-in behind `superagentProgressiveDisclosure`, default OFF).
  */
@@ -11,7 +11,6 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
-import { ExposureStore } from '../../src/exposure-store.ts'
 import { JoinedSessions } from '../../src/joined-store.ts'
 import { registerBuilderIssueTools } from '../../src/superagent/host/builder-tools.ts'
 import { StructuredConsentGate } from '../../src/superagent/host/consent-gate.ts'
@@ -46,9 +45,9 @@ const caller = (session: string, role?: Role, signal?: AbortSignal): DispatchCal
 })
 
 describe('#909 S3f — manifest coverage, help budgets, and s3-core completion', () => {
-  it('covers all remaining s3-core actions and completes 16/16 s3-core wave coverage in PILOT_ALIASES', () => {
+  it('covers all remaining s3-core actions and completes 15/15 s3-core wave coverage in PILOT_ALIASES', () => {
     const s3CoreManifest = A2A_TOOL_MANIFEST.filter(e => e.wave === 's3-core')
-    expect(s3CoreManifest).toHaveLength(16)
+    expect(s3CoreManifest).toHaveLength(15)
     for (const entry of s3CoreManifest) {
       expect(PILOT_ALIASES.has(entry.capabilityId), entry.capabilityId).toBe(true)
       expect(PILOT_ALIASES.get(entry.capabilityId)).toBe(legacyAliasDescription(entry.domain, entry.action))
@@ -70,10 +69,10 @@ describe('#909 S3f — manifest coverage, help budgets, and s3-core completion',
       execute: async (args, exec) => ({ ok: true, tool: name, args, hasSignal: exec !== undefined && 'signal' in exec }),
     })
     const enrolled = enrollCoreWritePilot(dispatcher, id => fakeTool(id))
-    expect(enrolled).toEqual(['network/task-read', 'network/exposure', 'network/report', 'builder/issue-propose', 'builder/issue-file'])
+    expect(enrolled).toEqual(['network/task-read', 'network/report', 'builder/issue-propose', 'builder/issue-file'])
 
-    // Builder sees ONLY builder/issue-* (never network/*); member sees ONLY network/task-read (MEMBER_DENY blocks exposure & report);
-    // ordinary (non-team) session sees all 3 network/* actions (never builder/issue-*); router and assistant see NONE of these five.
+    // Builder sees ONLY builder/issue-* (never network/*); member sees ONLY network/task-read (MEMBER_DENY blocks report);
+    // ordinary (non-team) session sees both network/* actions (never builder/issue-*); router and assistant see NONE of these four.
     const builderRoot = await dispatcher.dispatch(caller('s-builder', 'builder'), { action: 'help' })
     expect(builderRoot.ok && builderRoot.kind === 'help').toBe(true)
     if (builderRoot.ok && builderRoot.kind === 'help') {
@@ -94,7 +93,7 @@ describe('#909 S3f — manifest coverage, help budgets, and s3-core completion',
     const ordinaryRoot = await dispatcher.dispatch(caller('s-plain', undefined), { action: 'help' })
     expect(ordinaryRoot.ok && ordinaryRoot.kind === 'help').toBe(true)
     if (ordinaryRoot.ok && ordinaryRoot.kind === 'help') {
-      expect(ordinaryRoot.value.domains).toEqual([expect.objectContaining({ domain: 'network', actions: 3 })])
+      expect(ordinaryRoot.value.domains).toEqual([expect.objectContaining({ domain: 'network', actions: 2 })])
     }
     const netDomain = await dispatcher.dispatch(caller('s-plain', undefined), { domain: 'network', action: 'help' })
     expect(netDomain.ok && netDomain.kind === 'help').toBe(true)
@@ -111,20 +110,20 @@ describe('#909 S3f — manifest coverage, help budgets, and s3-core completion',
       }
     }
 
-    // Role refusals: non-builder refused on builder/issue-*; builder/router/assistant/member/observer refused on MEMBER_DENY network/exposure & network/report.
+    // Role refusals: non-builder refused on builder/issue-*; builder/router/assistant/member/observer refused on MEMBER_DENY network/report.
     for (const badRole of ['router', 'member', 'observer', 'assistant', undefined] as const) {
       const denied = await dispatcher.dispatch(caller('s-other', badRole), { domain: 'builder', action: 'issue-propose', params: { repo: 'a/b', title: 't', body: 'b' } })
       expect(denied.ok, `issue-propose for ${String(badRole)}`).toBe(false)
     }
     for (const badRole of ['router', 'builder', 'assistant', 'member', 'observer'] as const) {
-      const denied = await dispatcher.dispatch(caller('s-other', badRole), { domain: 'network', action: 'exposure', params: { tier: 'fleet' } })
-      expect(denied.ok, `exposure for ${badRole}`).toBe(false)
+      const denied = await dispatcher.dispatch(caller('s-other', badRole), { domain: 'network', action: 'report', params: { message: 'hello' } })
+      expect(denied.ok, `report for ${badRole}`).toBe(false)
     }
   })
 })
 
 describe('#909 S3f — real tool delegation, peerContent marking, and AbortSignal forwarding', () => {
-  it('delegates network/task-read, network/exposure, and network/report identically to legacy tools with exact peerContent marks', async () => {
+  it('delegates network/task-read and network/report identically to legacy tools with exact peerContent marks', async () => {
     const dir = mkdtempSync(join(tmpdir(), 's3f-net-'))
     dirs.push(dir)
     const ctx = new Context()
@@ -132,7 +131,6 @@ describe('#909 S3f — real tool delegation, peerContent marking, and AbortSigna
     await ctx.plugin(ToolRuntime)
     const progressive = createProgressiveDisclosure()
     const joined = new JoinedSessions(join(dir, 'joined.json'))
-    const exposure = new ExposureStore(join(dir, 'exposure.json'))
     const taskBodies = new TaskBodies(join(dir, 'task-bodies.json'))
     const reportRing: Array<{ at: number; level: 'info' | 'warning' | 'error'; message: string; session: string; task?: string }> = []
     const consumed: string[] = []
@@ -147,7 +145,6 @@ describe('#909 S3f — real tool delegation, peerContent marking, and AbortSigna
       logger: { info: () => {}, warn: () => {} } as never,
       sessionNodes: new Map(),
       joinedSessions: joined,
-      exposureStore: exposure,
       reportRing,
       recordTeamAudit: () => {},
       a2aJoinGateRefusal: () => {},
@@ -155,18 +152,16 @@ describe('#909 S3f — real tool delegation, peerContent marking, and AbortSigna
       routeTrunk: async () => ({ ok: true }),
       alias: progressive.alias,
     })
-    actTools.registerExposure()
     actTools.registerReport()
     registerTaskRead({ ctx, taskBodies, markConsumed: id => consumed.push(id), alias: progressive.alias })
 
     // Legacy tools carry short aliases when progressive disclosure is on.
     expect((ctx.tools.get('a2a_task_read') as unknown as { description: string }).description).toBe(legacyAliasDescription('network', 'task-read'))
-    expect((ctx.tools.get('a2a_exposure') as unknown as { description: string }).description).toBe(legacyAliasDescription('network', 'exposure'))
     expect((ctx.tools.get('a2a_report') as unknown as { description: string }).description).toBe(legacyAliasDescription('network', 'report'))
 
     const roles = new RoleTools({ progressive: progressive.roleHooks, roleOf: () => 'member', agentOf: () => undefined, logger: { warn: () => {} } })
     const done = progressive.finish(ctx, roles, () => {})
-    expect(done.enrolled).toEqual(['a2a_exposure', 'a2a_report', 'a2a_task_read'])
+    expect(done.enrolled).toEqual(['a2a_report', 'a2a_task_read'])
 
     // 1. network/task-read -> remote-capable -> a2aPeerContent: true, marks consumed, refuses other session.
     const readOk = await progressive.dispatcher.dispatch(caller(sessionId, 'member'), { domain: 'network', action: 'task-read', params: { task_id: 'direct-s3f-001' } })
@@ -180,18 +175,7 @@ describe('#909 S3f — real tool delegation, peerContent marking, and AbortSigna
     const readOther = await progressive.dispatcher.dispatch(caller('session-other-s3f', 'member'), { domain: 'network', action: 'task-read', params: { task_id: 'direct-s3f-001' } })
     expect(readOther.ok).toBe(false)
 
-    // 2. network/exposure -> local -> a2aPeerContent: false, updates store (ordinary session; member is refused by MEMBER_DENY).
-    const expDeniedMember = await progressive.dispatcher.dispatch(caller(sessionId, 'member'), { domain: 'network', action: 'exposure', params: { tier: 'fleet' } })
-    expect(expDeniedMember.ok).toBe(false)
-    const expOk = await progressive.dispatcher.dispatch(caller(sessionId, undefined), { domain: 'network', action: 'exposure', params: { tier: 'fleet' } })
-    expect(expOk.ok && expOk.kind === 'action').toBe(true)
-    if (expOk.ok && expOk.kind === 'action') {
-      expect(expOk.value).toEqual({ ok: true, id: sessionId, tier: 'fleet' })
-      expect(expOk.presentationMeta.a2aPeerContent).toBe(false)
-    }
-    expect(exposure.tierOf(sessionId)).toBe('fleet')
-
-    // 3. network/report -> local -> a2aPeerContent: false, appends to reportRing (even unjoined ordinary session).
+    // 2. network/report -> local -> a2aPeerContent: false, appends to reportRing (even unjoined ordinary session).
     const repOk = await progressive.dispatcher.dispatch(caller('session-unjoined-s3f', undefined), { domain: 'network', action: 'report', params: { message: 'off mesh notice', level: 'warning', task: 'tk-9' } })
     expect(repOk.ok && repOk.kind === 'action').toBe(true)
     if (repOk.ok && repOk.kind === 'action') {

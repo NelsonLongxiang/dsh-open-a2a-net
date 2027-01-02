@@ -23,11 +23,11 @@ describe('role tool lists', () => {
 
   it('no role may open or reach sessions, or route or report over A2A', () => {
     const sideChannels = ['subagent', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent', 'a2a_route', 'a2a_report', 'a2a_teams',
-      'a2a_tasks', 'a2a_file_send', 'a2a_team_join', 'a2a_exposure', 'ask_user', 'schedule']
+      'a2a_tasks', 'a2a_file_send', 'a2a_team_join', 'ask_user', 'schedule']
     for (const name of sideChannels) expect(roleToolRefusal('router', name), `router ${name}`).toContain('[superagent-role-tools]')
     // T6: a member keeps every tool but the boundary; read-only network views and the host's other tools are its own.
     for (const role of ['member', 'observer'] as const) {
-      for (const name of ['subagent', 'subagent_fork', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent', 'workflow', 'plugin_manager', 'ask_user_question', 'a2a_route', 'a2a_report', 'a2a_file_send', 'a2a_team_join', 'a2a_team_leave', 'a2a_exposure', 'superagent_route', 'session_new', 'task'])
+      for (const name of ['subagent', 'subagent_fork', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent', 'workflow', 'plugin_manager', 'ask_user_question', 'a2a_route', 'a2a_report', 'a2a_file_send', 'a2a_team_join', 'a2a_team_leave', 'superagent_route', 'session_new', 'task'])
         expect(roleToolRefusal(role, name), `${role} ${name}`).toContain('[superagent-role-tools]')
       for (const name of ['a2a_teams', 'a2a_tasks', 'gitbash', 'mcp__workbench-market__publish', 'create_goal', 'present'])
         expect(roleToolRefusal(role, name), `${role} ${name}`).toBeUndefined()

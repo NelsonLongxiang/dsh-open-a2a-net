@@ -2,7 +2,7 @@
  * #909 Slice 3h (S3h) — non-superagent `s5-high-risk` send/transfer actions on the progressive-disclosure dispatcher:
  * `network/route` (`a2a_route`) and `file/send` (`a2a_file_send`).
  *
- * Completes 100% of `network/*` (8/8) and `file/*` (4/4) canonical actions on `A2aToolDispatcher` behind
+ * Completes 100% of `network/*` (7/7) and `file/*` (4/4) canonical actions on `A2aToolDispatcher` behind
  * `superagentProgressiveDisclosure` (default `false`). Only the three superagent team high-risk actions
  * (`decision/propose`, `decision/decide`, `outbound/request`) remain in `s5-high-risk`.
  *

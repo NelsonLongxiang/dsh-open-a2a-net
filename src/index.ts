@@ -46,7 +46,6 @@ import { fileURLToPath } from 'node:url'
 import { gunzipSync } from 'node:zlib'
 import { JoinedSessions, type JoinedReloadResult } from './joined-store.ts'
 import { createHandoverWake } from './handover-wake.ts'
-import { ExposureStore } from './exposure-store.ts'
 import { HOME_FILES, takesFrom } from './home-layer.ts'
 import { homeA2aBrought, loadSeatNames, onHomeA2aWritten, writeHomeA2a } from './owner-settings.ts'
 import { createLiveNetConfig, forgetPeerEntries, liveChange } from './live-net-config.ts'
@@ -1058,11 +1057,6 @@ export function apply(ctx: Context, bootConfig: Config): void {
   // from the network in silence, and hold the canvas member prune for this process (see pruneCanvasMemberships).
   let joinedCorruptHold = joinedSessions.isCorrupt()
   if (joinedCorruptHold) logger.warn('a2a: joined.json could not be read as a join document; every join intent reads as empty until seats re-join (the unreadable bytes are kept beside it as joined.json.corrupt-*). Canvas member pruning is held for this run.')
-  // #19 D3/D4: per-session exposure tiers — 'linked' floor (the absence
-  // default, so existing members transfer automatically) with a voluntary
-  // 'fleet' opt-up. D4 (成文): group visibility = strictest member tier;
-  // v1 ships no group-level knob by design.
-  const exposureStore = new ExposureStore(join(home, 'a2a', 'exposure.json'))
   // gh#34 owner panel hot-apply state: ownerTeamScope is read at call time, so the panel's write applies WITHOUT a restart;
   // announce is boot-time publishing (restart pending flag for the UI).
   let ownerSeatNames = loadSeatNames(config.seatNames ?? {}, reason => logger.warn(reason))
@@ -3226,7 +3220,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         nudgeEscalations:()=>nudgeObservations.snapshot(),
         sentFromPage: () => sidebarSends.of(''),
         ownerConsentWaiting: () => structuredConsent ? consentWaiting(consentGate.list().filter(record => deadConsent(record) === undefined), Date.now(), consentGate.loadError !== undefined) : undefined,
-        a2aDirPrivacy, ctx, config, logger, home, session, lanIp, PLUGIN_VERSION, controlRoute, clientRoute, peerDoor: () => peerDoor.report(), addressShut: () => ownAddressShut, controlTrustedWithoutKey, readJsonBody, peerFetch, peerStore, peerLinkState, originClaimHeaders, refreshRemoteRows, joinedSessions, exposureStore, cliDeposits, canvasStore, revokeCanvasMember, canvasMigrationState, canvasMemberForWrite, cliHomeForAdd, cliHomeOptions, layoutStore, taskLedger, idempotencyStore, inFlightRoutes, recentActivity, teamAuditRing, reportRing, sessionNodes, liveRoots, mountSessionNode, unloadedSessions, joinedUnloaded: sessionLogHeapBytes, coldJoinedIds, asleepOf: id => { const known = asleepOf(id); return known?.since === undefined && asleepNow(id) ? { ...known, since: droppedAt.get(id) ?? bootStartedAt } : known }, awakeWhyOf: id => awakeWhy.get(id), openInPage: ids => { for (const id of ids) if (liveRoots.has(id)) openInPageAt.set(id, Date.now()) }, wakeGuard: () => wakeCoordinator.snapshot(), parkedFollowups: () => parkedFollowups.observe(queues()), ticketDirs: () => ticketDirRetirer?.state(), teamRolePrompt: () => { const metrics = teamRoleResolver?.metrics(); if (metrics === undefined) return undefined; const teamSessions: Array<{ readonly key: object; readonly events: IndexedEvents }> = []; for (const [id, agent] of liveRoots) if (superagentTeams?.ofSession(id) !== undefined) teamSessions.push({ key: agent, events: sessionEventsOf(agent) }); return { ...metrics, providerCache: providerCacheTracker.summarize(teamSessions) } }, superagentYgl: () => { if (superagentTeams === undefined) return undefined; const hasToolOn = (id: string, name: string): boolean => { try { const agent = ctx.get('agents')?.get(SessionId(id)) as RoleAgent | undefined; return agent?.ctx?.tools?.get(name, scopeKeyOf(agent.ctx)) !== undefined } catch { return false } }; return buildSuperagentYglState({ teams: superagentTeams.rows().flatMap(row => { const team = superagentTeams!.get(row.id); if (team === undefined) return []; const routerId = team.settings.router !== undefined && team.settings.router !== '' ? team.settings.router : null; const routerLoaded = routerId !== null && (liveRoots.has(routerId) || sessionNodes.has(routerId)); return [{ teamId: row.id === '' ? 'primary' : row.id, canvas: team.settings.canvas ?? null, routerSessionId: routerId, routerLoaded, routerPreset: routerId !== null ? (sessionPresetOf(routerId) ?? null) : null, routerRegisteredYglTools: routerId !== null ? YGL_WORK_TOOLS.filter(name => hasToolOn(routerId, name)) : [], routerExtraTools: team.settings.extraTools?.router ?? [], teamMcpServers: team.settings.mcp ?? [], teamMcpStatuses: team.mcp.status() }] }) }) }, id8, sessionLabelOf, sessionTeamOf, localSessionOfHandle, canvasTeamsOfSession, nodeMetadataOf, canvasTeamOf, archivedSessionFilter, syncJoinedFromDisk, pruneArchivedJoins, pruneCanvasMemberships, verifyOriginClaim, callerLinkedToThisHost, cachedCardFetch, authorizationView,
+        a2aDirPrivacy, ctx, config, logger, home, session, lanIp, PLUGIN_VERSION, controlRoute, clientRoute, peerDoor: () => peerDoor.report(), addressShut: () => ownAddressShut, controlTrustedWithoutKey, readJsonBody, peerFetch, peerStore, peerLinkState, originClaimHeaders, refreshRemoteRows, joinedSessions, cliDeposits, canvasStore, revokeCanvasMember, canvasMigrationState, canvasMemberForWrite, cliHomeForAdd, cliHomeOptions, layoutStore, taskLedger, idempotencyStore, inFlightRoutes, recentActivity, teamAuditRing, reportRing, sessionNodes, liveRoots, mountSessionNode, unloadedSessions, joinedUnloaded: sessionLogHeapBytes, coldJoinedIds, asleepOf: id => { const known = asleepOf(id); return known?.since === undefined && asleepNow(id) ? { ...known, since: droppedAt.get(id) ?? bootStartedAt } : known }, awakeWhyOf: id => awakeWhy.get(id), openInPage: ids => { for (const id of ids) if (liveRoots.has(id)) openInPageAt.set(id, Date.now()) }, wakeGuard: () => wakeCoordinator.snapshot(), parkedFollowups: () => parkedFollowups.observe(queues()), ticketDirs: () => ticketDirRetirer?.state(), teamRolePrompt: () => { const metrics = teamRoleResolver?.metrics(); if (metrics === undefined) return undefined; const teamSessions: Array<{ readonly key: object; readonly events: IndexedEvents }> = []; for (const [id, agent] of liveRoots) if (superagentTeams?.ofSession(id) !== undefined) teamSessions.push({ key: agent, events: sessionEventsOf(agent) }); return { ...metrics, providerCache: providerCacheTracker.summarize(teamSessions) } }, superagentYgl: () => { if (superagentTeams === undefined) return undefined; const hasToolOn = (id: string, name: string): boolean => { try { const agent = ctx.get('agents')?.get(SessionId(id)) as RoleAgent | undefined; return agent?.ctx?.tools?.get(name, scopeKeyOf(agent.ctx)) !== undefined } catch { return false } }; return buildSuperagentYglState({ teams: superagentTeams.rows().flatMap(row => { const team = superagentTeams!.get(row.id); if (team === undefined) return []; const routerId = team.settings.router !== undefined && team.settings.router !== '' ? team.settings.router : null; const routerLoaded = routerId !== null && (liveRoots.has(routerId) || sessionNodes.has(routerId)); return [{ teamId: row.id === '' ? 'primary' : row.id, canvas: team.settings.canvas ?? null, routerSessionId: routerId, routerLoaded, routerPreset: routerId !== null ? (sessionPresetOf(routerId) ?? null) : null, routerRegisteredYglTools: routerId !== null ? YGL_WORK_TOOLS.filter(name => hasToolOn(routerId, name)) : [], routerExtraTools: team.settings.extraTools?.router ?? [], teamMcpServers: team.settings.mcp ?? [], teamMcpStatuses: team.mcp.status() }] }) }) }, id8, sessionLabelOf, sessionTeamOf, localSessionOfHandle, canvasTeamsOfSession, nodeMetadataOf, canvasTeamOf, archivedSessionFilter, syncJoinedFromDisk, pruneArchivedJoins, pruneCanvasMemberships, verifyOriginClaim, callerLinkedToThisHost, cachedCardFetch, authorizationView,
         indexUrl: import.meta.url, enforceRefused,
         teamCanvasRefusal: (canvas: string, member: string) => superagentTeams?.canvasMemberRefusal(canvas, member, sessionPresetOf),
         sessionPresetOf, memberAccepting: memberAcceptState,
@@ -6485,12 +6479,8 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
    *   · verified — we hold a signature-valid cached card (the badge's
    *     tick/cross: reachable-and-authentic vs unknown/bad).
    * NOTE (gh#20 review observation, ruling-accepted): the UI's third
-   * colour — fleet blue — has no v1 data source: a peer's #19 exposure
-   * tier is that host's state-face private fact and is NOT published on
-   * its card, so we cannot classify a peer as fleet-visible. The badge
-   * renders two colours (linked green / stranger gray) and the blue slot
-   * lights up the day the card face carries a tier field (or an
-   * a2a_exposure state query is added to fetch it).
+   * colour — fleet blue — has no data source, so the badge renders two
+   * colours (linked green / stranger gray).
    * Pure over warm caches and config; never fetches.
    */
   function peerLinkState(peerUrl: string): { link: 'linked' | 'stranger'; verified: boolean } {
@@ -6740,11 +6730,10 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
 
   const actTools = createActTools({
     ctx, config, logger, joinedSessions,
-    exposureStore, reportRing, recordTeamAudit,
+    reportRing, recordTeamAudit,
     id8, routeTrunk,
     ...(progressive !== undefined ? { alias: progressive.alias } : {}),
   })
-  actTools.registerExposure()
 
   actTools.registerReport()
 

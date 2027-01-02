@@ -454,7 +454,6 @@ describe('#990 Slice 1: read-only member session reset candidate evaluation', ()
         originClaimHeaders: () => ({}),
         refreshRemoteRows: async () => [],
         joinedSessions: { has: () => false, list: () => [], add: () => {}, remove: () => {}, isCorrupt: () => false },
-        exposureStore: { get: () => undefined, list: () => [] },
         cliDeposits: { directoryRows: () => [], mailStats: () => ({ handles: 0, queued: 0, dropped: 0, truncated: 0 }) },
         canvasStore: { onChange: () => () => {}, hasTeam: () => false, list: () => [], teams: () => [] },
         layoutStore: new LayoutStore(join(home, 'canvas-layout.json')),

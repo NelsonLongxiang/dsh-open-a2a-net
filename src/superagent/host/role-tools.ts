@@ -168,7 +168,7 @@ export const TEAM_TOOLS: readonly string[] = [...ROUTER_TOOLS.filter(name => !SC
  * and the A2A network's own sending, joining and settings. The router keeps its list.
  */
 export const MEMBER_DENY: readonly string[] = ['subagent', 'subagent_fork', 'list_subagent_models', 'interrupt_agent', 'list_agents', 'send_message', 'workflow',
-  'plugin_manager', 'ask_user_question', 'a2a_route', 'a2a_file_send', 'a2a_team_join', 'a2a_team_leave', 'a2a_exposure', 'a2a_report']
+  'plugin_manager', 'ask_user_question', 'a2a_route', 'a2a_file_send', 'a2a_team_join', 'a2a_team_leave', 'a2a_report']
 /** Names that start or reach other sessions, whatever plugin brings them: refused at the call even when not hidden. */
 export const BOUNDARY_NAME = /subagent|^task$|^agents?$|^session[_/]|^sessions?$/i
 

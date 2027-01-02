@@ -71,7 +71,6 @@ describe('#282 model tool refusal next steps', () => {
       logger: { info: () => {}, warn: () => {} } as never,
       sessionNodes: new Map(),
       joinedSessions: { has: () => true } as never,
-      exposureStore: { setTier: () => {} } as never,
       reportRing: [],
       recordTeamAudit: () => {},
       a2aJoinGateRefusal: () => {},
@@ -91,7 +90,7 @@ describe('#282 model tool refusal next steps', () => {
       .toBe('A2A route failed (code -32000): ambiguous\nNext: copy @12345678')
   })
 
-  it('a2a_exposure and a2a_report attach actionable next steps and render them', async () => {
+  it('a2a_report attaches actionable next steps and renders them', async () => {
     let now = 1_000_000
     const { ctx, map } = toolRegistry()
     const act = createActTools({
@@ -100,7 +99,6 @@ describe('#282 model tool refusal next steps', () => {
       logger: { info: () => {}, warn: () => {} } as never,
       sessionNodes: new Map(),
       joinedSessions: { has: () => false } as never,
-      exposureStore: { setTier: () => {} } as never,
       reportRing: [],
       recordTeamAudit: () => {},
       a2aJoinGateRefusal: () => {},
@@ -108,19 +106,7 @@ describe('#282 model tool refusal next steps', () => {
       routeTrunk: async () => ({ ok: true }),
       now: () => now,
     })
-    act.registerExposure()
     act.registerReport()
-
-    const exposure = map.get('a2a_exposure')!
-    const noAgent = await exposure.execute({ tier: 'fleet' }, {})
-    expect(noAgent).toMatchObject({ ok: false, error: expect.stringContaining('no agent context') })
-    expect(String(noAgent.next)).toContain('a2a_exposure')
-    expect(exposure.output?.render?.({}, noAgent)?.[0]?.text).toContain('\nNext: ')
-
-    const unjoined = await exposure.execute({ tier: 'fleet' }, { agent: { id: 'session-unjoined' } })
-    expect(unjoined).toMatchObject({ ok: false, error: expect.stringContaining('not joined') })
-    expect(String(unjoined.next)).toContain('/__dsh_a2a/join')
-    expect(exposure.output?.render?.({}, unjoined)?.[0]?.text).toContain('\nNext: ')
 
     const report = map.get('a2a_report')!
     const empty = await report.execute({ message: '   ' }, { agent: { id: 'session-1' } })

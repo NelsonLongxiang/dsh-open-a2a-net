@@ -228,7 +228,6 @@ describe('#1420 GET /__dsh_a2a/superagent/ticket-dirs', () => {
         readJsonBody: (_req: IncomingMessage, _res: ServerResponse, use: (b: Record<string, unknown>) => void) => { use({}) },
         peerStore: { list: () => [] }, peerLinkState: () => ({}), originClaimHeaders: () => ({}), refreshRemoteRows: async () => [],
         joinedSessions: { has: () => false, list: () => [], add: () => {}, remove: () => {}, isCorrupt: () => false },
-        exposureStore: { get: () => undefined, list: () => [] },
         cliDeposits: { directoryRows: () => [], mailStats: () => ({ handles: 0, queued: 0, dropped: 0, truncated: 0 }) },
         canvasStore: { onChange: () => () => {}, hasTeam: () => false, list: () => [], teams: () => [] },
         layoutStore: new LayoutStore(join(adminHome, 'canvas-layout.json')),

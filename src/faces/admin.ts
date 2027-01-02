@@ -41,7 +41,6 @@ import { refreshPeerCard, registerCanvasNotify, type CanvasNotifyDeps } from './
 import { CLI_HANDLE_RE, cliDepositPublicKey, verifyAdmissionQuery, verifyCliDepositAction, verifyForwardCheckQuery, verifyReceiptRead, type CliDepositStore } from '../cli-deposit.ts'
 import type { ForwardPreflightResult } from '../direct-forward.ts'
 import type { Admission } from '../task-auth.ts'
-import type { ExposureStore } from '../exposure-store.ts'
 import type { IdempotencyStore } from '../idempotency-store.ts'
 import { JOIN_CAP, type JoinedSessions } from '../joined-store.ts'
 import type { LayoutStore } from '../layout-store.ts'
@@ -91,7 +90,6 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   readonly originClaimHeaders: (target: OriginClaimTarget) => Record<string, string>
   readonly refreshRemoteRows: () => void
   readonly joinedSessions: JoinedSessions
-  readonly exposureStore: ExposureStore
   readonly cliDeposits: CliDepositStore
   /** superagent p1-mail-admission (M-2): the admission `caller` would get delivering to a deposited handle now. */
   readonly admissionRecheck: (caller: string, handle: string, local: boolean, task?: string) => Admission
@@ -237,7 +235,6 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
     originClaimHeaders,
     refreshRemoteRows,
     joinedSessions,
-    exposureStore,
     cliDeposits,
     canvasStore,
     layoutStore,
@@ -328,9 +325,6 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
               status: liveStatusOf(agent),
               ...(d.awakeWhyOf?.(String(agent.id)) !== undefined ? { awake: d.awakeWhyOf(String(agent.id)) } : {}),
               queued: queuedFor(taskLedger.list(), sessionTeamOf(agent)),
-              // #19 D3: the session's exposure tier (linked floor /
-              // fleet opt-up) — readable on the state face.
-              exposure: exposureStore.tierOf(String(agent.id)),
               // #650: the agent preset it runs, so the board's router picker offers only what a team binding accepts.
               ...(d.sessionPresetOf?.(String(agent.id)) !== undefined ? { preset: d.sessionPresetOf(String(agent.id)) } : {}),
               ...(canvasTeams.length > 0 ? { canvasTeams } : {}),

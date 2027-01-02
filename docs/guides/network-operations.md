@@ -52,12 +52,12 @@
 | 连接 | peerAllowlist / referralLearning | 谁能被学到 |
 | 身份 | OriginClaim 信封验签 | 谁在说话（卡钥=身份锚） |
 | 链接 | canvas refs（句柄精确）/ 双边互种 | 谁与我有运营者建立的链接 |
-| 内容 | 暴露档（#19：linked 下限/fleet 自愿上调） | 链接者看多少 |
+| 内容 | 摘要露多少（`exposureExcerpt`：full / masked / off） | 链接者看多少 |
 
 准入要点：投递面（/a2a/direct）要求共享队（同一 canvas 团队，W1 环路同规）；未验签信封在窗口关闭后按 `untrusted-origin` 拒（与验签败同码）；匿名投递直接拒。已寄存的 `a2a-net` CLI 句柄是本宿主已发布的节点事实，可通过调用方门（f879f0d），其收件进信箱。跨宿画布操作（`/a2a/canvas-op`：create / add-member / remove-member / remove 解散，由本机 `/__dsh_a2a/fleet-canvas-op` 中继并盖信封）同样要求验签 ∧ 链接。
 
 ### 应用方法
-组链接=在 A2A 工作台建 canvas team 加远端句柄（操作者手势），或双边 peers 互种；成员暴露档经 `a2a_exposure` 工具调（缺席=linked 下限）。
+组链接=在 A2A 工作台建 canvas team 加远端句柄（操作者手势），或双边 peers 互种。
 
 ### 使用场景
 - 跨机团队：canvas 编排即链接图——板上画的每个跨宿团队就是一条边。
@@ -65,7 +65,7 @@
 
 ## 四、路由与协作（功能）
 
-常用的模型工具（全部的用 `a2a-net tools` 看）：`a2a_whoami`（自内省）、`a2a_report`（未入网会话的单向上报通道：免加入门、记录发送会话、每会话 30s 一次、≤4000 字、同文 10 分钟 3 次熔断）、`a2a_teams`（目录，`teamScope` 开启时只在已加入团队范围内作答）、`a2a_route`（同步时本机目标最多等 180s 回复，超时以「已投递」形态释放并转回执契约；`async: true` 不等；`context_id` 续聊；模型工具不能直接路由裸进程队）、`a2a_status`（舰队/在途/活动环，作用域内）、`a2a_tasks`（三层账本）、`a2a_probe`（可达性探测，作用域内）、`a2a_exposure`（暴露档调档，#19）。status/probe 的 joined-team 范围含本机显式加入的 canvas 成员关系；fresh peer card 的 `canvasOrg.members` 只有与本机已加入的 session handle 可解析匹配时才证明该 peer 对这一 joined team 有服务面。该信息面筛选只是可见/探测范围，不代替接收端的 OriginClaim 验签与目标队成员准入。
+常用的模型工具（全部的用 `a2a-net tools` 看）：`a2a_whoami`（自内省）、`a2a_report`（未入网会话的单向上报通道：免加入门、记录发送会话、每会话 30s 一次、≤4000 字、同文 10 分钟 3 次熔断）、`a2a_teams`（目录，`teamScope` 开启时只在已加入团队范围内作答）、`a2a_route`（同步时本机目标最多等 180s 回复，超时以「已投递」形态释放并转回执契约；`async: true` 不等；`context_id` 续聊；模型工具不能直接路由裸进程队）、`a2a_status`（舰队/在途/活动环，作用域内）、`a2a_tasks`（三层账本）、`a2a_probe`（可达性探测，作用域内）。status/probe 的 joined-team 范围含本机显式加入的 canvas 成员关系；fresh peer card 的 `canvasOrg.members` 只有与本机已加入的 session handle 可解析匹配时才证明该 peer 对这一 joined team 有服务面。该信息面筛选只是可见/探测范围，不代替接收端的 OriginClaim 验签与目标队成员准入。
 
 收件方看到 `[A2A direct] (task <id>) from "<caller>"` 前缀的用户消息；回执契约 `[A2A receipt] task <id> <一行结局>` 经账本对账。
 
