@@ -14,7 +14,7 @@ import { zstdDecompressSync } from 'node:zlib'
 import { choiceSaid, effortsOf, modelOf } from './claude-models.ts'
 import type { IndexedEvents } from './session-events.ts'
 import { questionLine } from './owner-asks.ts'
-import { chatReader } from './session-chat-log.ts'
+import { chatReader, saidInStep } from './session-chat-log.ts'
 import { OWNER_REQUEST_ID, readSpeaker, type Speaker } from './superagent/host/owner-delegate-scope.ts'
 import { stripWindowPictures } from './session-pictures.ts'
 import { hideSecrets } from './session-templates.ts'
@@ -852,9 +852,11 @@ export const waitsOf: Readonly<Record<string, (path: string, before?: number, al
  * What a log tells of words on their way to its session: they `came` into its line, or stand there as said, by a `person` or via `peer` inbox, and after
  * they `waited` in the line or not. What it does not say is undefined.
  */
-export interface WordStep { readonly place: number; readonly at: number; readonly text?: string | undefined; readonly came?: boolean; readonly person?: boolean; readonly peer?: boolean; readonly waited?: boolean | undefined }
+export interface WordStep { readonly place: number; readonly at: number; readonly text?: string | undefined; readonly came?: boolean; readonly person?: boolean; readonly peer?: boolean; readonly waited?: boolean | undefined; /** Codex read it beside a tool's result, out of a hook of ours. */ readonly hooked?: boolean; /** The number Codex has it under from whoever sent it. */ readonly key?: string }
 /** How Claude Code says where the words of a row come from. Those of several sayings are nobody's own. */
 const WAITED: Readonly<Record<string, boolean>> = { queued: true, typed: false, suggestion_accepted: false }
+/** The number of a person's words in a row of Codex, in either form of its history. */
+const keyOf = ({ client_id: id, item }: Record<string, unknown>): { readonly key?: string } => { const key = id ?? object(item).client_id; return typeof key === 'string' ? { key } : {} }
 /** Those steps from a place in the log of another harness's session on, the oldest first; `end` is where to go on from the next time. */
 export function wordSteps(harness: string, path: string, from: number): { readonly steps: readonly WordStep[]; readonly end: number } {
   const steps: WordStep[] = []
@@ -866,7 +868,7 @@ export function wordSteps(harness: string, path: string, from: number): { readon
       end ??= Object.keys(row).length === 0 ? at : at + Buffer.byteLength(line) + 1
       if (at < from) break
       const entry = read(row)
-      if (entry.role === 'user' && (entry.text !== undefined || (entry.images ?? 0) > 0)) steps.push({ place: at, at: entry.at ?? NaN, text: entry.text ?? '', person: true })
+      if (entry.role === 'user' && (entry.text !== undefined || (entry.images ?? 0) > 0)) steps.push({ place: at, at: entry.at ?? NaN, text: entry.text ?? '', person: true, ...(harness === 'codex' && saidInStep(object(row.payload)) !== undefined ? { hooked: true } : {}), ...keyOf(object(row.payload)) })
     }
     return { steps: steps.reverse(), end: end ?? from }
   }
@@ -1073,14 +1075,13 @@ const codexPage = (path: string, asked: EventsAsked): EventsPage => {
     const isEvent = line.includes('"event_msg"')
     const isResp = !isEvent && line.includes('"response_item"')
     if (!isEvent && !isResp) return { place, events: [] }
-    if (isResp && saidOnly && !line.includes('_call"')) return { place, events: [] }
-    const row = rowOf(line)
-    if (row.type === 'response_item') {
+    if (isResp && saidOnly && !line.includes('_call"') && !line.includes('"developer"')) return { place, events: [] }
+    const row = rowOf(line), { at, role, text, images } = read(row)
+    if (row.type === 'response_item' && role === undefined) {
       const payload = object(row.payload)
       const at = chatInstant(row.timestamp) ?? chatInstant(payload.completed_at_ms)
       return { place, events: codexStepEvents(payload, place, at, saidOnly) }
     }
-    const { at, role, text, images } = read(row)
     const imgCount = role === 'user' && typeof images === 'number' && images > 0 ? images : 0
     if (role === undefined || (text === undefined && imgCount === 0)) return { place, events: [] }
     const content: Block[] = [

@@ -12,6 +12,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
 import { gzipSync } from 'node:zlib'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import { codexHook } from '../../cli/codex-step.mjs'
 import { MACHINE_LOST_MS } from '../../src/machine-reports.ts'
 import { asks } from '../asking.ts'
 import { codexAt, place, reply, THREAD, TWO } from '../codex.ts'
@@ -605,6 +606,21 @@ describe('the program itself', () => {
     expect(await b.say({ id: one, text: 'and then home', mode: 'queue', request_id: 'r-2' })).toMatchObject({ status: 200, delivered: 'queued', until: 'turn' }); expect(codex.waits()).toEqual(['and then home'])
     expect(await b.call('POST', 'user/session/stop', { id: one, request_id: 's-1' }, stops(b as never))).toEqual({ status: 200, ok: true, id: one, stopped: true, command: 'goes-on', resumed: true, request_id: 's-1' }); await vi.waitFor(() => { expect(codex.waits()).toEqual([]) }, { timeout: 5_000, interval: 50 })
     expect((await b.call('GET', `user/session?id=${one}&format=events&limit=10`)).events.filter((event: { type: string }) => event.type === 'user/message').map((event: { data: { content: Array<{ text: string }> } }) => event.data.content[0]!.text)).toEqual(['plan the trip', 'by the north', 'and then home'])
+  }, 60_000)
+
+  it('puts words into the turn of Codex without such a server by a hook that its user has let run, and takes them back before; what no tool took along waits in its line', async () => {
+    const one = `codex:${THREAD}`, desk = deskWith(), codex = codexAt(desk.home), dir = join(desk.home, '.a2a', 'codex-hook'), was = Object.getOwnPropertyDescriptor(process, 'platform')!; codex.alone(); codex.starts(); codex.user('plan the trip')
+    writeFileSync(join(desk.bin, 'powershell.exe'), '#!/bin/sh\necho 4C4C4544\n', { mode: 0o755 }); writeFileSync(join(desk.bin, 'cmd.exe'), `#!/bin/sh\nexec "${process.execPath}" "\${3%/*}/hook.mjs" "\${3%/*}"\n`, { mode: 0o755 }); vi.stubEnv('PATH', `${desk.bin}:${process.env.PATH!}`); onTestFinished(() => { vi.unstubAllEnvs() })
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true }); try { codexHook(desk.home, true) } finally { Object.defineProperty(process, 'platform', was) } codex.lets(`cmd.exe /d /c "${join(dir, 'hook.cmd')}"`); rmSync(join(dir, 'hook.mjs'))
+    const env = { NODE_OPTIONS: `--import data:text/javascript,${encodeURIComponent('Object.defineProperty(process, "platform", { value: "win32" })')}`, A2A_CODEX_BIN: codex.program }, { b, program, printed } = await runsAt({ ...desk, env }, '--sources', 'codex', '--send-to', 'codex', '--interval', '60')
+    await vi.waitFor(async () => { expect((await b.of(one))?.can, printed()).toEqual(['read', 'say', 'rename', 'goal', 'steer', 'queue', 'recall', 'lets']) }, { timeout: 15_000, interval: 100 }); expect((await b.of(one)).cannot).toEqual({ stop: 'no-server', model: 'no-entry' })
+    const page = async (): Promise<Record<string, any>> => { const { events, queued } = await b.call('GET', `user/session?id=${one}&format=events&limit=10`); return { said: events.filter((event: { type: string }) => event.type === 'user/message').map(({ data }: { data: Record<string, any> }) => [data.content[0].text, data.source.request_id]), queued } }
+    const step = { status: 200, delivered: 'queued', until: 'step' }, back = (said: string): Promise<object> => b.call('POST', 'user/session/recall', { id: one, said, speaker: OWNER, request_id: `b-${said}`, browser: BROWSER }, b.voice)
+    expect(await b.say({ id: one, text: 'by the north' })).toMatchObject(step); expect(await page()).toEqual({ said: [['plan the trip', undefined]], queued: [{ at: expect.any(Number), said: 'r-1' }] })
+    expect(await codex.tool()).toEqual(['（属主本人从网页发来的话，插在这一轮中间：）\n\nby the north']); expect(await page()).toEqual({ said: [['plan the trip', undefined], ['by the north', 'r-1']], queued: [] }); expect(codex.waits()).toEqual([])
+    expect(await b.say({ id: one, text: 'not by the south', request_id: 'r-2' })).toMatchObject(step); expect(await back('r-2')).toMatchObject({ status: 200, recalled: true }); expect(await codex.tool()).toEqual([])
+    expect(await b.say({ id: one, text: 'and then home', request_id: 'r-3' })).toMatchObject(step); codex.ends(); await vi.waitFor(() => { expect(codex.waits(), printed()).toEqual(['and then home']) }, { timeout: 10_000, interval: 100 }); await vi.waitFor(async () => { expect((await page()).queued).toMatchObject([{ said: 'r-3' }]) }, { timeout: 5_000, interval: 100 }); expect(await back('r-3')).toMatchObject({ status: 200, recalled: true }); expect(codex.waits()).toEqual([])
+    expect(existsSync(join(dir, 'on'))).toBe(true); program.kill('SIGTERM'); await once(program, 'close'); expect(existsSync(join(dir, 'on'))).toBe(false)
   }, 60_000)
 
   it.skipIf(process.platform !== 'darwin')('steers and stops Codex on macOS over its shared server, and reports no-server when disconnected', async () => {

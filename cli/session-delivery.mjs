@@ -156,18 +156,41 @@ async function codexQueueAsk(file, home, method, params, ms) {
   return await askCodexStdio(file, env, method, params, ms)
 }
 
-/** List pending Codex queuedSubmission ids in FIFO order for a thread (works with or without the shared daemon): all of them, or undefined where not all can be told. */
-export async function listCodexQueue(home, file, id, { ask = codexQueueAsk } = {}) {
-  const ids = []
+/** What waits in Codex' own line for a thread, in order (with or without the shared daemon): all of it as `{ id, key, text }`, `key` the number whoever put it there gave it; or undefined where not all can be told. */
+async function codexLine(home, file, id, ask = codexQueueAsk) {
+  const all = []
   for (let page = 0, cursor; page < 20; page++) {
     const { data, nextCursor } = (await ask(file, home, 'thread/queue/list', { threadId: id, ...(cursor !== undefined ? { cursor } : {}), limit: 50 }, 5_000))?.result ?? {}
     if (!Array.isArray(data)) return undefined
-    for (const item of data) if (typeof item?.id === 'string') ids.push(item.id)
-    if (typeof nextCursor !== 'string' || nextCursor === '') return ids
+    for (const item of data) if (typeof item?.id === 'string') all.push({ id: item.id, key: item.clientUserMessageId, text: (Array.isArray(item.input) ? item.input : []).map(part => part?.text ?? '').join('') })
+    if (typeof nextCursor !== 'string' || nextCursor === '') return all
     cursor = nextCursor
   }
   return undefined
 }
+/** The ids of it. */
+export const listCodexQueue = async (home, file, id, { ask } = {}) => (await codexLine(home, file, id, ask))?.map(one => one.id)
+/** @returns the number that words have there now; undefined when nobody knows whether they arrived. */
+async function putInLine(home, file, id, text) {
+  const out = await runLocal(file, ['queue', '--thread', id, '--message=' + text, '--resume'], 10500, '', codexEnv(home))
+  const receipt = /^Queued message ([\da-f-]+) for thread ([\da-f-]+)\.$/i.exec(out ?? '')
+  return receipt && UUID.test(receipt[1]) && receipt[2] === id ? receipt[1] : undefined
+}
+/** That line for what has waited for a step in vain (`codex-step.mjs`): the program is looked for anew each time, as for any other words. */
+export const codexOwnLine = home => ({
+  /** Puts words there under a number of ours, by which that line and then the session's log have them. @returns their number there as `{ id }`; `{}` when nobody knows whether they arrived; undefined when they did not. */
+  async put(id, text, key) {
+    const file = await codexBinary()
+    if (file === undefined || !await codexReady(file, home)) return undefined
+    const out = await codexQueueAsk(file, home, 'thread/queue/add', { threadId: id, input: [{ type: 'text', text, text_elements: [] }], clientUserMessageId: key }, 8_000), at = out?.result?.queuedSubmission?.id
+    if (typeof at !== 'string') return out === undefined || out.refused !== undefined ? undefined : {}
+    const told = await askCodex(file, codexEnv(home), 'thread/queue/start', { threadId: id }, 2_500)
+    // A server that its windows share takes up the line only of a session it has open.
+    if (/^resume the thread/.test(told?.refused ?? '')) await askCodex(file, codexEnv(home), 'thread/resume', { threadId: id, excludeTurns: true }, 8_000)
+    return { id: at }
+  },
+  async list(id) { const file = await codexBinary(); return file === undefined ? undefined : await codexLine(home, file, id) },
+})
 
 /** Atomically remove one queued submission from Codex by its exact `queuedSubmissionId` (never by text). */
 export async function recallCodex(home, reader, file, id, queueId, valid, { ask = codexQueueAsk } = {}) {
@@ -181,7 +204,7 @@ export async function recallCodex(home, reader, file, id, queueId, valid, { ask 
   return { ok: false, code: 'no-recall', why: 'no-server' }
 }
 
-async function toCodex(home, reader, file, row, id, text, valid, helpers) {
+async function toCodex(home, reader, file, row, id, text, valid, helpers, steps) {
   if (await codexBinary() !== file || !await codexReady(file, home) || !valid()) return closed
   const path = reader.log(home, id)
   if (!path) return closed
@@ -195,12 +218,18 @@ async function toCodex(home, reader, file, row, id, text, valid, helpers) {
     // What it answers something is being written meanwhile; what runs a command reads it at once.
     if (told?.result !== undefined) return await isRead(3_000) ? { delivered: 'steered' } : { delivered: 'queued', until: 'step' }
     if (told?.sent) return unknown
-    // No such server, or it has not got the session or that turn: nothing of the words is there. They wait for the end of the turn.
+    // No such server, or it has not got the session or that turn: nothing of the words is there. A hook takes them along after the next tool, or they wait for the end of the turn.
+    if (steps !== undefined) {
+      const key = steps.newKey()
+      helpers.queued?.(key)
+      steps.lay(id, key, text, from, helpers.agent === true)
+      if (await isRead(3_000)) return { delivered: 'steered' }
+      return { delivered: 'queued', ...(steps.waiting(id).includes(key) ? { until: 'step' } : {}) }
+    }
   }
-  const out = await runLocal(file, ['queue', '--thread', id, '--message=' + text, '--resume'], 10500, '', codexEnv(home))
-  const receipt = /^Queued message ([\da-f-]+) for thread ([\da-f-]+)\.$/i.exec(out ?? '')
-  if (!receipt || !UUID.test(receipt[1]) || receipt[2] !== id) return unknown
-  helpers.queued?.(receipt[1])
+  const queued = await putInLine(home, file, id, text)
+  if (queued === undefined) return unknown
+  helpers.queued?.(queued)
   if (works) return { delivered: 'queued', until: 'turn' }
   // At rest it takes up its line within ten seconds, unless no window or app of Codex has it open.
   await goOn(home, file, id)
@@ -344,7 +373,7 @@ async function stopPi(home, reader, server, id, valid) {
  * Prepare the private delivery table before publishing capabilities; unavailable clients stay readable. Each way in takes words, and has what can be done with the turn
  * the session is in (`ways`) and what ends it (`stop`), where something does. One with `console` is no such way: that is the process whose window is typed into.
  */
-export async function nativeRoutes(kind, rows, { home, reader, skip, typing = () => true, current }) {
+export async function nativeRoutes(kind, rows, { home, reader, skip, typing = () => true, current, steps }) {
   const routes = new Map()
   if (!rows.length || !canSendTo(kind)) return routes
   const server = kind === 'pi-web' ? reader.piServer(home) : undefined
@@ -355,6 +384,7 @@ export async function nativeRoutes(kind, rows, { home, reader, skip, typing = ()
   if (file && !await codexReady(file, home)) return routes
   const windows = kind === 'claude-code' && typing() ? await windowsOf(home, rows) : undefined
   const there = kind === 'codex' ? await inServer(home, reader, file, rows.some(row => row.state === 'working')).catch(() => new Set()) : undefined
+  const hook = kind === 'codex' && await steps?.hooked(file).catch(() => false) === true ? steps : undefined
   for (const row of rows) {
     const id = row.id.slice(kind.length + 1)
     if (windows?.has(row.id)) { routes.set(row.id, { console: windows.get(row.id), ways: HARNESSES[kind].ways }); continue }
@@ -368,12 +398,17 @@ export async function nativeRoutes(kind, rows, { home, reader, skip, typing = ()
         if (target) routes.set(row.id, Object.assign((text, helpers) => toClaude(home, reader, skip, row, target, text, helpers, valid), { ways: { steer: true, stop: 'no-entry', recall: 'no-entry' } }))
       } else if (kind === 'codex') {
         const can = there.has(id) || 'no-server'
-        const send = (text, helpers) => toCodex(home, reader, file, row, id, text, valid, helpers)
+        const send = (text, helpers) => toCodex(home, reader, file, row, id, text, valid, helpers, hook)
         routes.set(row.id, Object.assign(send, {
-          ways: { steer: can, queue: true, stop: can, recall: true },
+          ways: { steer: hook !== undefined || can, queue: true, stop: can, recall: true },
           stop: () => stopCodex(home, reader, file, id, valid),
-          listQueue: () => listCodexQueue(home, file, id),
-          recall: queueId => recallCodex(home, reader, file, id, queueId, valid),
+          // What lies for the hook goes in before what waits for the turn's end.
+          listQueue: async () => { const own = steps?.waiting(id) ?? [], its = await listCodexQueue(home, file, id); return its && [...own, ...its] },
+          recall: async said => {
+            const own = steps === undefined ? { queueId: said } : await steps.recall(said)
+            if (own === undefined) return { ok: false, code: 'recall-unconfirmed' }
+            return typeof own === 'boolean' ? { ok: true, recalled: own } : await recallCodex(home, reader, file, id, own.queueId, valid)
+          },
         }))
       } else if (kind === 'pi-web') {
         routes.set(row.id, Object.assign((text, helpers) => toPi(home, reader, server, row, id, text, valid, helpers), { ways: { steer: true, queue: true, stop: true, recall: true }, images: true, stop: () => stopPi(home, reader, server, id, valid) }))
