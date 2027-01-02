@@ -50,6 +50,8 @@ export interface DirectForwardDeps {
   locate?(team: string): { next: string }
   dispatch(url: string, request: ForwardRequest, guard: string): Promise<A2aRouteResult>
   ledger: TaskLedger
+  /** What arrived at that host, or may have, and with what it was answered: the words, for the teams that hear them. */
+  said?(message: { readonly task: string; readonly at: number; readonly from: string; readonly team: string; readonly to: string; readonly text: string; readonly peer: string; readonly birth: OutboundBirth }, result: A2aRouteResult): void
   activity(team: string, peer: string, ok: boolean): void
   /** Records a forward allowed to skip team-scope as the receipt of an admitted task (via=receipt-of-admitted), with its kind. */
   audit?(via: 'receipt-of-admitted', taskId: string, team: string, kind: AdmittedReceipt['kind']): void
@@ -341,6 +343,7 @@ export function createDirectForward(d: DirectForwardDeps) {
         if(!receipt)try{d.ledger.reserveDispatch(request.taskId,peerDispatchFingerprint(request));reserved=true}catch{return refuse('durable dispatch capacity unavailable; nothing forwarded')}
         // The same selected-peer snapshot supplies both return-link gate and settlement birth.
         dispatchAttempted = true
+        const begun = Date.now()
         const answer = await d.dispatch(url, plainTeam === request.team ? request : { ...request, team: plainTeam }, guard)
         // A remote peer's failure is never this home's pre-dispatch proof.
         const normalized = answer.ok ? answer : (({ delivery: _remoteDelivery, ...failure }) => failure)(answer)
@@ -359,6 +362,7 @@ export function createDirectForward(d: DirectForwardDeps) {
             // #1477 3b-3b-ii-d: sent through the relay, the row keeps what the main route keeps: the grant, B's pairing here and
             // the key pinned for B, which a result coming back through the relay is checked against.
             ...(result.ok && result.relay !== undefined ? { relayGrantId: result.relay.grantId, targetPairId: result.relay.targetPairId, peerKey: result.relay.peerKey } : {}) }
+          d.said?.({ task: request.taskId, at: begun, from: request.caller, team: plainTeam, to: deliveredTo ?? plainTeam, text: request.message, peer: url, birth }, result)
           // Exactly one outbound row. A completed sync response is receiptless bookkeeping.
           if (result.ok && result.receiverBookkeeping!=='failed' && (result.task_status === 'TASK_STATE_COMPLETED'&&(result.replyFinal===true||result.bridge==='native-teams'||result.receipt==='mailbox') || result.receipt === 'none')) d.ledger.trackReceiptless(request.taskId, plainTeam, url, request.contextId, briefOf(request.message), { kind: 'cli', id: request.caller }, birth)
           else d.ledger.track(request.taskId, plainTeam, url, request.contextId, briefOf(request.message), { kind: 'cli', id: request.caller }, birth)

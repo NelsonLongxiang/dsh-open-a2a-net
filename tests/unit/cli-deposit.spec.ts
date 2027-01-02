@@ -281,6 +281,14 @@ describe('superagent p1-mail-proof: rows carry the host proof and the task a rec
     expect(rows(store(dir).s)).toEqual(expected)
   })
 
+  it('notes when a row was given out, the first time, and what was answered to whom it came from; nobody is given these notes, and they survive a restart', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cli-notes-store-')), { s } = store(dir)
+    for (const from of ['ops/1', 'ops/2']) s.mail(H, from, from, undefined, { taskId: 't' }); const [two, one] = s.readMail(H); s.markRead(H, [one!]); const at = s.readMail(H)[1]!.read_at; expect(at).toEqual(expect.any(Number)); s.markRead(H, [one!])
+    s.answered(H, 't', 'ops/1', ' done\n'); s.answered(H, 't', 'ops/3', 'no'); s.answered(H, 'u', 'ops/2', 'no'); s.answered('other/a1b2c3d4e5f60718', 't', 'ops/2', 'no')
+    const is = [two, { ...one, read_at: at, answer: { at: expect.any(Number), text: 'done' } }]; expect(s.readMail(H)).toEqual(is); s.mail(H, 'ops/1', 'more'); expect(store(dir).s.readMail(H).slice(1)).toEqual(is)
+    for (const row of s.readMailbox(H).mail) { expect(row).not.toHaveProperty('read_at'); expect(row).not.toHaveProperty('answer') }
+  })
+
   it('a damaged snapshot never promotes a row: unknown proof values and non-string receipt_for are dropped on restore', () => {
     const dir = mkdtempSync(join(tmpdir(), 'cli-proof-bad-'))
     const { s } = store(dir)
