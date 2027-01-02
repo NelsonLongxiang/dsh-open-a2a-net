@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { registerUserSessionFaces, userSessionRefusalNext } from '../../src/faces/user-sessions.ts'
-import { heldLets, heldOpen } from '../../src/held-session-control.ts'
+import { heldAsks, heldLets, heldOpen } from '../../src/held-session-control.ts'
 import { heldRow } from '../../src/harness-sessions.ts'
 import { MACHINE_LOST_MS, MachineReports, readMachineReport, REPORT_BODY_MAX_BYTES } from '../../src/machine-reports.ts'
 import { ownerOnlySpeaker, PromptIdempotency } from '../../src/user-sessions.ts'
@@ -648,6 +648,46 @@ describe('held remote session control, unified sayInWindow path, host-owned erro
     const attic = (sessions: object[]): ReturnType<typeof h.call> => h.call('POST', '/__dsh_a2a/user/sessions', h.tokens.tokRep, { machine: { id: 'ddeeff001122', name: 'Attic' }, home: '998877665544', sessions })
     await attic([{ ...row, id: 'claude-code:far-1' }]); for (const answer of [await look('claude-code:far-1'), await choose({ id: 'claude-code:far-1', request_id: 'm-far' })]) expect(answer).toMatchObject({ status: 504, json: { code: 'machine-silent', error: 'Attic did not answer in time' } })
     await attic([{ ...row, id: win }]); for (const answer of [await look(win), await choose({ request_id: 'm-two' })]) expect(answer).toMatchObject({ status: 409, json: { code: 'ambiguous-session' } })
+  })
+
+  it('lets the owner, and nobody else, say that a session opened from here asks no more, or asks again: once for one number, with who and when', async () => {
+    const h = await startHost(), { tokVoice } = h.tokens, seen: Array<Record<string, any>> = [], path = '/__dsh_a2a/user/session/asks', id = 'claude-code:held-1', at = 1_760_000_000_500
+    const held = { harness: 'claude-code', name: 'x', state: 'idle', say: true, folder: '/tmp/w', asksFirst: true, ways: { steer: 'no-entry', queue: true, stop: true, recall: true, asks: true } }, { folder: _f, asksFirst: _a, ...window } = held
+    const ask = { key: 'k1', at, kind: 'execute', title: 'Run', command: 'echo ok', options: [{ key: 'once', kind: 'allow_once', name: 'Allow once' }] }
+    expect(await h.call('POST', '/__dsh_a2a/user/sessions', h.tokens.tokRep, { machine: h.machine, home: h.home, sessions: [
+      { ...held, id, skipped: true }, { ...held, id: 'claude-code:asking-1', state: 'stopped', why: 'dialog', asks: [ask] }, { ...held, id: 'claude-code:old-1', ways: { ...held.ways, asks: undefined } },
+      { ...held, id: 'claude-code:off-1', asksFirst: false, asksSince: { at, by: 'Owner', more: 1 } }, { ...window, id: 'claude-code:win-1' },
+      { ...window, id: 'claude-code:shut-1', state: 'stopped', why: 'exited', say: undefined, mute: 'exited', skipped: true }, { ...window, id: 'claude-code:open-1', skipped: true },
+    ] })).toMatchObject({ status: 200 })
+    const rows = Object.fromEntries(((await h.call('GET', '/__dsh_a2a/user/sessions', tokVoice)).json.sessions as Array<Record<string, any>>).map(row => [String(row.id).slice('claude-code:'.length), row]))
+    expect(Object.entries(rows).filter(([, row]) => row.can?.includes('asks')).map(([name]) => name)).toEqual(['asking-1', 'held-1', 'off-1']); expect(rows['old-1']!.cannot.asks).toBe('older'); expect(rows['win-1']!.cannot ?? {}).not.toHaveProperty('asks')
+    expect(rows['off-1']).toMatchObject({ asksFirst: false, asksSince: { at, by: 'Owner' } }); expect(rows['off-1']!.asksSince).not.toHaveProperty('more'); expect(['shut-1', 'open-1', 'win-1', 'held-1'].map(name => rows[name]!.skipped)).toEqual([true, true, undefined, undefined])
+
+    const press = (over: Record<string, unknown> = {}, token = tokVoice): ReturnType<typeof h.call> => h.call('POST', path, token, { session: id, asks_first: false, request_id: 'a-1', speaker: OWNER_SPEAKER, browser: BROWSER, ...over })
+    h.setResponder(async what => { seen.push(what); return { did: { ok: true, asksFirst: what.does!.asksFirst, at, by: 'Owner', theirs: 'x' } } })
+    // None of these reaches the machine: who may not bring the owner's own words, an agent in the owner's place, an agent, nobody named, no browser, no number, no clear word.
+    for (const token of [h.tokens.tokLegacy, h.tokens.tokPrompt, h.tokens.tokDeputy, h.tokens.tokModelOnly, h.tokens.tokList, h.tokens.tokRep]) expect((await press({}, token)).status).toBe(403)
+    for (const [over, status, code] of [[{ speaker: DEPUTY_SPEAKER }, 403, 'owner-voice-required'], [{ speaker: { kind: 'agent', id: 'a', name: 'b' } }, 403, 'owner-voice-required'], [{ speaker: undefined }, 403, 'owner-voice-required'],
+      [{ browser: undefined }, 400, 'browser'], [{ request_id: undefined }, 400, 'request-id'], [{ asks_first: undefined }, 400, 'asks_first'], [{ asks_first: 'no' }, 400, 'asks_first'], [{ session: 'claude-code:' }, 400, 'session'],
+      [{ session: 'claude-code:none' }, 404, 'unknown-session'], [{ session: 'claude-code:win-1' }, 409, 'not-held'], [{ session: 'claude-code:shut-1' }, 409, 'not-held'], [{ session: 'claude-code:old-1' }, 409, 'no-asks']] as const) {
+      const answer = await press(over); expect(answer, code).toMatchObject({ status, json: { ok: false, code } }); if (status !== 400) expect(answer.json.next, code).toEqual(expect.any(String))
+    }
+    expect(seen).toEqual([]); expect((await press({ session: 'claude-code:old-1' })).json).toMatchObject({ why: 'older' })
+
+    const done = { ok: true, session: id, asks_first: false, at, by: 'Owner', request_id: 'a-1' }
+    expect(await press()).toEqual({ status: 200, json: done }); expect(await press()).toEqual({ status: 200, json: { ...done, replayed: true } }); expect(await press({ asks_first: true })).toMatchObject({ status: 409, json: { code: 'request-id-conflict' } })
+    expect(seen.splice(0)).toMatchObject([{ does: { do: 'asks', session: id, asksFirst: false, speaker: OWNER_SPEAKER }, request: 'a-1', browser: { mark: BROWSER_MARK, name: BROWSER.name } }])
+    expect((await press({ asks_first: true, request_id: 'a-2' })).json).toMatchObject({ ok: true, asks_first: true }); expect(await press({ session: 'claude-code:asking-1', request_id: 'a-3' })).toMatchObject({ status: 200 })
+    const lines = readFileSync(h.auditPath, 'utf8').trim().split('\n').map(line => JSON.parse(line) as Record<string, any>).filter(line => line.action === 'asks' && line.outcome === 'asks-requested')
+    expect(lines.map(line => [line.target, line.asksFirst, line.speaker?.name, line.browser?.name, line.request_id])).toEqual([[id, false, 'Owner', BROWSER.name, 'a-1'], [id, true, 'Owner', BROWSER.name, 'a-2'], ['claude-code:asking-1', false, 'Owner', BROWSER.name, 'a-3']])
+    // A machine that says another thing holds than what was asked for has not done it.
+    h.setResponder(async () => ({ did: { ok: true, asksFirst: true, at } })); expect(await press({ request_id: 'a-4' })).toMatchObject({ status: 502, json: { ok: false, code: 'failed' } })
+  })
+
+  it('asks nothing of the machine before it was written down here who wants that', async () => {
+    const does = vi.fn(async () => undefined), row = { id: 'claude-code:held-1', harness: 'claude-code', name: 'x', state: 'idle', say: true, folder: '/tmp/w', asksFirst: true, ways: { steer: 'no-entry', queue: true, stop: true, recall: true, asks: true }, reporter: 'r', machine: { id: 'm', name: 'm' } }
+    const d = { reports: { sessions: () => [row] }, asks: { hears: () => true, does }, asksIdem: new PromptIdempotency(), auditRefusal: vi.fn() }, commit = vi.fn(() => false), answer = await heldAsks(d as never, { delegate: undefined, scope: undefined, commit } as never, { session: 'claude-code:held-1', asks_first: false, speaker: OWNER_SPEAKER, browser: BROWSER }, { ok: true, clientRequestId: 'w-1', auditRequestId: 'w-1' } as never)
+    expect(commit).toHaveBeenCalledWith(expect.objectContaining({ action: 'asks', asksFirst: false })); expect(answer).toMatchObject({ status: 503, auditRefused: true }); expect(does).not.toHaveBeenCalled()
   })
 
   /** A host that is told of sessions of another machine, one of them in a window there, and the owner who opens that to an agent. */

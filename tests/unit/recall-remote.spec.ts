@@ -68,7 +68,7 @@ describe('row can/cannot.recall across harnesses and older reporters', () => {
     expect(byId.get(`pi-web:${uuid3}`)!.cannot).toEqual({ recall: 'no-entry', model: 'no-entry', lets: 'older' })
     expect(byId.get('claude-code:win-1')!.cannot).toEqual({ recall: 'no-entry', model: 'older', lets: 'older' })
     expect(byId.get('antigravity:held-1')!.can).toContain('recall')
-    expect(byId.get('antigravity:held-1')!.cannot).toEqual({ steer: 'no-entry', model: 'no-entry', lets: 'older' })
+    expect(byId.get('antigravity:held-1')!.cannot).toEqual({ steer: 'no-entry', model: 'no-entry', lets: 'older', asks: 'older' })
     expect(byId.get('claude-code:old-1')!.cannot).toEqual({ recall: 'older', model: 'older', lets: 'older' })
 
     // When does channel is disconnected, recall degrades to lost

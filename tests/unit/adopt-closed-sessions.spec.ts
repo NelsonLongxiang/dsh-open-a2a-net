@@ -11,7 +11,8 @@ import { format } from 'node:util'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ACP_HARNESSES, type AcpHarness } from '../../src/acp-harnesses.ts'
 import { AcpRefusal, AcpSessions } from '../../src/acp-sessions.ts'
-import { createClosedSessionProbe, readClosedSessions, type ClosedSessionProbe } from '../../src/closed-sessions.ts'
+import { createClosedSessionProbe, readClosedSessions, type ClosedSession, type ClosedSessionProbe } from '../../src/closed-sessions.ts'
+import { asksNobody } from '../../src/permission-mode.ts'
 import { registerUserSessionFaces } from '../../src/faces/user-sessions.ts'
 import { readDid, readDoes, SessionsDoer } from '../../src/harness-sessions.ts'
 import { MachineReports } from '../../src/machine-reports.ts'
@@ -222,6 +223,22 @@ describe('sessions that were closed on this machine', () => {
     const many = found()!; expect(many).toHaveLength(30); expect([many[0]!.at, many[29]!.at]).toEqual([T + 130, T + 101])
   })
 
+  it('tells of one in which nobody was asked any more when a person had it last in its window, and of no other', () => {
+    const root = tmpDir('closed-skipped-'), home = join(root, 'home'), work = join(root, 'work'), T = 1_790_000_000_000, probe = createClosedSessionProbe({ processes: () => undefined }); mkdirSync(join(home, '.claude', 'sessions'), { recursive: true })
+    const modes = { always: ['default', 'bypassPermissions'], back: ['bypassPermissions', 'default'], never: [], edits: ['acceptEdits'] }
+    for (const [name, chosen] of Object.entries(modes)) { const file = seedClaudeLog(home, name, work, { at: T, by: ['cli', 'cli'] }); appendFileSync(file, [...chosen.map(permissionMode => ({ type: 'permission-mode', permissionMode })), { type: 'user', permissionMode: 'default' }].map(line => `${JSON.stringify(line)}\n`).join('')) }
+    const skipped = (rows: readonly ClosedSession[]): string[] => rows.flatMap(row => 'skipped' in row ? [`${row.id} ${String(row.skipped)}`] : []), list = probe.list(home, { harnesses: ['claude-code'], validateFolder: folder => folder })
+    expect(list).toHaveLength(4); expect(skipped(list)).toEqual(['claude-code:always true']); expect(skipped(probe.windows(home, 'claude-code', { open: new Set(), since: T - 1, leaves: () => false })!.sessions)).toEqual(['claude-code:always true'])
+    expect(probe.lookup(home, 'claude-code', 'always')).toMatchObject({ skipped: true }); expect(probe.lookup(home, 'claude-code', 'back')).not.toHaveProperty('skipped')
+    // Also where much was written after it, in a line that was not whole yet, and after it was chosen anew.
+    const far = join(home, 'far.jsonl'), mode = (permissionMode: string): string => `${JSON.stringify({ type: 'permission-mode', permissionMode })}\n`, much = `${JSON.stringify({ type: 'user', text: 'x'.repeat(900) })}\n`.repeat(2000)
+    writeFileSync(far, mode('bypassPermissions') + much); expect([asksNobody(far), asksNobody(far)]).toEqual([true, true]); appendFileSync(far, much); expect(asksNobody(far)).toBe(true)
+    const line = mode('default'); appendFileSync(far, line.slice(0, 30)); expect(asksNobody(far)).toBe(true); appendFileSync(far, line.slice(30)); expect(asksNobody(far)).toBe(false)
+    appendFileSync(far, JSON.stringify({ type: 'user', text: mode('bypassPermissions') }) + '\n'); expect(asksNobody(far)).toBe(false); writeFileSync(far, mode('bypassPermissions')); expect(asksNobody(far)).toBe(true); appendFileSync(far, `${JSON.stringify({ type: 'user', read: { type: 'permission-mode', permissionMode: 'default' } })}\n`); expect(asksNobody(far)).toBe(true); expect(asksNobody(join(home, 'none'))).toBe(false)
+    // Over the wire only that word goes through.
+    expect(skipped(readClosedSessions(list)!)).toEqual(['claude-code:always true']); expect(skipped(readClosedSessions(list.map(row => ({ ...row, skipped: 'yes' })))!)).toEqual([])
+  })
+
   it('finds one in which a person only looked, beside what cannot be read, and behind more logs than are read at once', () => {
     const root = tmpDir('closed-behind-'), home = join(root, 'home'), work = join(root, 'work'), T = 1_790_000_000_000, raw = ({ id }: { id: string }): string => id.slice('claude-code:'.length); mkdirSync(join(home, '.claude', 'sessions'), { recursive: true })
     const looks = (probe = createClosedSessionProbe({ processes: () => undefined }), look = () => probe.windows(home, 'claude-code', { open: new Set(), since: T - 1000, leaves: () => false })) => ({ look, windows: () => look()?.sessions.map(raw), list: () => probe.list(home, { harnesses: ['claude-code'], validateFolder: folder => folder }).map(raw) }), { windows, list } = looks()
@@ -337,7 +354,7 @@ describe('going on with one', () => {
     // Adopt Claude Code without passing folder or name -> keeps exact id & name, uses session/resume + default mode
     const ccId = await acp.open({ harness: 'claude-code', session: 'claude-code:orig-cc-1', asksFirst: true, request: 'req-cc-1' })
     expect(ccId).toBe('claude-code:orig-cc-1')
-    expect(acp.list().find(s => s.id === ccId)).toMatchObject({ id: ccId, name: 'My Claude Chat', folder: work, asksFirst: true })
+    expect(acp.list().find(s => s.id === ccId)).toMatchObject({ id: ccId, name: 'My Claude Chat', folder: work, asksFirst: true, asksSince: { at: expect.any(Number) } })
     expect(acp.closed().map(c => c.id)).toEqual(['antigravity:orig-ag-1']) // moved out of closed
 
     // One that is at hand is given again, unless it was to be asked otherwise than it is; a number stands for one request
@@ -673,7 +690,7 @@ describe('/__dsh_a2a/user/session/open', () => {
     responder = async (what) => { seen.push(what); return { did: { ok: true, id: String(what.session), folder: '/tmp/work/sub' } } }
     const ok1 = await call('POST', '/__dsh_a2a/user/session/open', { machine: machine.id, home, session: 'antigravity:a-1', speaker, browser, request_id: 'r-adopt-1' })
     expect(ok1).toMatchObject({ status: 200, json: { ok: true, id: 'antigravity:a-1', harness: 'antigravity', folder: '/tmp/work/sub', asksFirst: true, request_id: 'r-adopt-1' } })
-    expect(seen).toEqual([{ do: 'open', harness: 'antigravity', session: 'antigravity:a-1', asksFirst: true }])
+    expect(seen).toEqual([{ do: 'open', harness: 'antigravity', session: 'antigravity:a-1', asksFirst: true, by: speaker.name }])
 
     // Replaying same request_id returns replayed: true without calling machine again
     const ok2 = await call('POST', '/__dsh_a2a/user/session/open', { machine: machine.id, home, session: 'antigravity:a-1', speaker, browser, request_id: 'r-adopt-1' })

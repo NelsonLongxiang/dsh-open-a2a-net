@@ -8,6 +8,7 @@ import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, s
 import { basename, join, posix, win32 } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { asksNobody } from './permission-mode.ts'
 
 export interface ClosedSession {
   /** `<harness>:<native session id>`. */
@@ -16,6 +17,8 @@ export interface ClosedSession {
   readonly folder: string
   /** Last activity / speech timestamp in epoch milliseconds. */
   readonly at: number
+  /** Nobody was asked before a step when a person had it last in its own window. */
+  readonly skipped?: true
 }
 
 export interface ClosedWindowOptions {
@@ -31,6 +34,7 @@ export interface ClosedSessionMeta {
   readonly folder: string
   readonly name: string
   readonly at: number
+  readonly skipped?: true
 }
 
 export interface ClosedListOptions {
@@ -147,7 +151,7 @@ function readClaudeHead(filePath: string): { readonly cwd?: string; readonly nam
 }
 
 /** When it was last at work, the name it was given last, where it was run last, and in what: Claude Code writes all of it again near the end of its log. */
-function readClaudeTail(filePath: string): { readonly at: number; readonly name?: string; readonly cwd?: string; readonly by?: string } {
+function readClaudeTail(filePath: string): { readonly at: number; readonly name?: string; readonly cwd?: string; readonly by?: string; readonly skipped?: true } {
   let fd: number | undefined
   try {
     const { size } = statSync(filePath)
@@ -173,21 +177,21 @@ function readClaudeTail(filePath: string): { readonly at: number; readonly name?
       if (typeof sign === 'string' && (by === undefined || ofProgram(by))) by = sign
     }
     const name = given ?? made
-    return { at: latest, ...(name !== undefined ? { name } : {}), ...(cwd !== undefined ? { cwd } : {}), ...(by !== undefined ? { by } : {}) }
+    return { at: latest, ...(name !== undefined ? { name } : {}), ...(cwd !== undefined ? { cwd } : {}), ...(by !== undefined ? { by } : {}), ...(asksNobody(filePath) ? { skipped: true as const } : {}) }
   } finally {
     if (fd !== undefined) try { closeSync(fd) } catch { /* ignore */ }
   }
 }
 
 /** What the log of a session tells. When it was last at work is in its rows: the file itself is written again when the window is closed, or copied. */
-interface ClaudeLog { readonly folder?: string; readonly name?: string; readonly at: number; /** In what a person had it last, `cli` is a window; else the program that ran it. */ readonly by?: string }
+interface ClaudeLog { readonly folder?: string; readonly name?: string; readonly at: number; /** In what a person had it last, `cli` is a window; else the program that ran it. */ readonly by?: string; readonly skipped?: true }
 /** Undefined when it cannot be read. */
 function readClaudeLog(filePath: string, mtimeMs: number): ClaudeLog | undefined {
   let tail: ReturnType<typeof readClaudeTail>, head: ReturnType<typeof readClaudeHead>
   try { tail = readClaudeTail(filePath); head = readClaudeHead(filePath) } catch { return undefined }
   // A person's session stays that when a program ran it last (`claude -p --resume`, or going on with it from the owner's page).
   const folder = head.cwd ?? tail.cwd, by = ofProgram(tail.by) && head.by === 'cli' ? head.by : tail.by ?? head.by, name = tail.name ?? head.name
-  return { at: tail.at || Math.trunc(mtimeMs), ...(folder !== undefined ? { folder } : {}), ...(name !== undefined ? { name } : {}), ...(by !== undefined ? { by } : {}) }
+  return { at: tail.at || Math.trunc(mtimeMs), ...(folder !== undefined ? { folder } : {}), ...(name !== undefined ? { name } : {}), ...(by !== undefined ? { by } : {}), ...(tail.skipped ? { skipped: true } : {}) }
 }
 const nameOf = (name: unknown, folder: string, rawId: string): string => cut(cleanLine(name || basename(folder) || rawId), 200) || rawId
 
@@ -308,7 +312,7 @@ export function createClosedSessionProbe(deps: ProbeDeps = {}): ClosedSessionPro
       const log = readClaudeLog(filePath, stat.mtimeMs)
       if (log?.folder === undefined) return undefined
       const folder = validateFolder?.(log.folder) ?? log.folder
-      return { folder, name: nameOf(log.name, folder, rawId), at: log.at }
+      return { folder, name: nameOf(log.name, folder, rawId), at: log.at, ...(log.skipped ? { skipped: true } : {}) }
     }
     if (harness === 'antigravity') {
       const found = agyConversations(join(home, '.gemini', 'antigravity-cli'), rawId)?.[0]
@@ -357,10 +361,10 @@ export function createClosedSessionProbe(deps: ProbeDeps = {}): ClosedSessionPro
       const open = liveClaudeIds(home, opts.ignorePids)
       let added = 0
       if (open !== undefined) try {
-        for (const { rawId, folder: where, name, at, by } of claudeLogs(home, id => open.has(id) || held.has(`claude-code:${id}`))) {
+        for (const { rawId, folder: where, name, at, by, skipped } of claudeLogs(home, id => open.has(id) || held.has(`claude-code:${id}`))) {
           const folder = where === undefined || ofProgram(by) ? undefined : opts.validateFolder(where)
           if (folder === undefined) continue
-          out.push({ id: `claude-code:${rawId}`, name: nameOf(name, folder, rawId), folder, at })
+          out.push({ id: `claude-code:${rawId}`, name: nameOf(name, folder, rawId), folder, at, ...(skipped ? { skipped } : {}) })
           if (++added >= CLOSED_SESSIONS_MAX) break
         }
       } catch { /* a folder that cannot be read: what was found stands */ }
@@ -393,12 +397,12 @@ export function createClosedSessionProbe(deps: ProbeDeps = {}): ClosedSessionPro
   function windows(home: string, harness: string, { open, since, leaves }: ClosedWindowOptions): { sessions: ClosedSession[]; more: boolean } | undefined {
     let more = false
     const out: ClosedSession[] = [], isOpen = (rawId: string): boolean => open.has(`${harness}:${rawId}`)
-    const add = (rawId: string, name: unknown, folder: string, at: number): void => { if (at > since) out.push({ id: `${harness}:${rawId}`, name: nameOf(name, folder, rawId), folder, at }) }
+    const add = (rawId: string, name: unknown, folder: string, at: number, skipped?: true): void => { if (at > since) out.push({ id: `${harness}:${rawId}`, name: nameOf(name, folder, rawId), folder, at, ...(skipped ? { skipped } : {}) }) }
     try {
       if (harness === 'claude-code') {
         const filed = filedClaudeIds(home)
         if (filed === undefined) return undefined
-        for (const { rawId, folder, name, at, by } of claudeLogs(home, id => isOpen(id) || filed.has(id), since, () => { more = true })) if (by === 'cli' && folder !== undefined && !leaves(folder)) add(rawId, name, folder, at)
+        for (const { rawId, folder, name, at, by, skipped } of claudeLogs(home, id => isOpen(id) || filed.has(id), since, () => { more = true })) if (by === 'cli' && folder !== undefined && !leaves(folder)) add(rawId, name, folder, at, skipped)
       } else if (harness === 'antigravity') {
         const agyDir = join(home, '.gemini', 'antigravity-cli'), conversations = agyConversations(agyDir)
         if (conversations === undefined) return undefined
@@ -435,7 +439,7 @@ export function readClosedSessions(raw: unknown): ClosedSession[] | undefined {
     if (!isAbsFolder(folder)) continue
     if (typeof at !== 'number' || !Number.isSafeInteger(at) || at <= 0) continue
     seen.add(id)
-    out.push({ id, name, folder, at })
+    out.push({ id, name, folder, at, ...(r.skipped === true ? { skipped: true } : {}) })
   }
   out.sort((a, b) => b.at - a.at)
   return out.slice(0, CLOSED_SESSIONS_MAX)

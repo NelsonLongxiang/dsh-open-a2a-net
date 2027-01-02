@@ -26,6 +26,7 @@ export interface AcpAsk {
   readonly changes?: readonly { readonly path: string; readonly before?: string; readonly after: string }[]
   readonly options: readonly { readonly key: string; readonly kind: string; readonly name: string }[]
 }
+export interface AsksSince { readonly at: number; readonly by?: string }
 export interface AcpSession {
   /** `<harness>:<the harness's own session id>`. */
   readonly id: string; readonly harness: string; readonly folder: string
@@ -44,6 +45,8 @@ export interface AcpSession {
   readonly asks: readonly AcpAsk[]
   /** Whether a person is asked before a step that needs consent; otherwise this program says yes to each. */
   readonly asksFirst: boolean
+  /** Since when that is so, and who chose it, where that was written down. */
+  readonly asksSince?: AsksSince
   /** Words that wait for the end of the turn. */
   readonly waits: readonly { readonly key: string; readonly text: string; readonly at: number }[]
   /** The last thing it said: the first 2,000 characters, and when. Kept in the file too. */
@@ -88,7 +91,7 @@ interface Stored {
   readonly harness: string; readonly folder: string; readonly cliHome: string; name: string; customName?: boolean
   /** True when adopted from a closed native terminal session (writes back to its original store). */
   readonly adopted?: true
-  asksFirst: boolean; model?: string; effort?: string; said?: { readonly text: string; readonly at: number }; pgid?: number
+  asksFirst: boolean; asksSince?: AsksSince; model?: string; effort?: string; said?: { readonly text: string; readonly at: number }; pgid?: number
   stoppedByHuman?: boolean; mtimeMs: number; config?: readonly RawOpt[]
   /** The number of the request that opened it. */
   readonly request?: string
@@ -361,11 +364,11 @@ export class AcpSessions {
     return [...this.store.entries()].map(([id, r]) => {
       const l = this.liveFor(id)
       const working = l.state === 'working'
-      return { id, harness: r.harness, folder: r.folder, name: r.name, state: l.state, ...(l.why !== undefined ? { why: l.why } : {}), ...(l.error !== undefined ? { error: l.error } : {}), ...(working && l.since !== undefined ? { since: l.since } : {}), ...(working && l.activeAt !== undefined ? { activeAt: l.activeAt } : {}), ...(l.failed !== undefined ? { failed: l.failed } : {}), asks: l.asks.map(a => a.ask), asksFirst: r.asksFirst, waits: r.waits.map(({ key, text, at }) => ({ key, text, at })), ...(r.said ? { said: r.said } : {}), ...(r.model !== undefined ? { model: r.model } : {}), ...(r.effort !== undefined ? { effort: r.effort } : {}), ...(l.context !== undefined ? { context: l.context } : {}), running: Boolean(l.proc?.alive), ...(l.proc?.alive && typeof l.proc.pid === 'number' && l.proc.pid > 0 ? { pid: l.proc.pid } : {}), mtimeMs: r.mtimeMs }
+      return { id, harness: r.harness, folder: r.folder, name: r.name, state: l.state, ...(l.why !== undefined ? { why: l.why } : {}), ...(l.error !== undefined ? { error: l.error } : {}), ...(working && l.since !== undefined ? { since: l.since } : {}), ...(working && l.activeAt !== undefined ? { activeAt: l.activeAt } : {}), ...(l.failed !== undefined ? { failed: l.failed } : {}), asks: l.asks.map(a => a.ask), asksFirst: r.asksFirst, ...(r.asksSince !== undefined ? { asksSince: r.asksSince } : {}), waits: r.waits.map(({ key, text, at }) => ({ key, text, at })), ...(r.said ? { said: r.said } : {}), ...(r.model !== undefined ? { model: r.model } : {}), ...(r.effort !== undefined ? { effort: r.effort } : {}), ...(l.context !== undefined ? { context: l.context } : {}), running: Boolean(l.proc?.alive), ...(l.proc?.alive && typeof l.proc.pid === 'number' && l.proc.pid > 0 ? { pid: l.proc.pid } : {}), mtimeMs: r.mtimeMs }
     })
   }
   /** Under the number of one `request` one session, also when this program was started anew before anybody heard of it. */
-  async open(ask: { harness: string; session?: string; folder?: string; name?: string; asksFirst: boolean; model?: string; effort?: string; request?: string }): Promise<string> {
+  async open(ask: { harness: string; session?: string; folder?: string; name?: string; asksFirst: boolean; by?: string; model?: string; effort?: string; request?: string }): Promise<string> {
     this.notEnded()
     const harness = this.harness(ask.harness)
     if (ask.session !== undefined) return await this.adopt(harness, ask as typeof ask & { readonly session: string })
@@ -388,7 +391,7 @@ export class AcpSessions {
       if (ask.model !== undefined || ask.effort !== undefined) opts = await this.applyOptions(proc, begun.rawId, opts, ask)
       this.notEnded()
       const parsed = currentChoices(opts), now = this.now(), id = `${harness.id}:${begun.rawId}`
-      const rec: Stored = { harness: harness.id, folder, name: ask.name ?? basename(folder), customName: ask.name !== undefined, asksFirst: ask.asksFirst, waits: [], cliHome, pgid: proc.pid, mtimeMs: now, ...(ask.request !== undefined ? { request: ask.request } : {}), ...(parsed.model !== undefined ? { model: parsed.model } : {}), ...(parsed.effort !== undefined ? { effort: parsed.effort } : {}) }
+      const rec: Stored = { harness: harness.id, folder, name: ask.name ?? basename(folder), customName: ask.name !== undefined, asksFirst: ask.asksFirst, asksSince: { at: now, ...(ask.by !== undefined ? { by: ask.by } : {}) }, waits: [], cliHome, pgid: proc.pid, mtimeMs: now, ...(ask.request !== undefined ? { request: ask.request } : {}), ...(parsed.model !== undefined ? { model: parsed.model } : {}), ...(parsed.effort !== undefined ? { effort: parsed.effort } : {}) }
       rec.config = opts; boundId = id
       this.live.set(id, Object.assign(this.freshLive(), { proc, idleAt: now })); this.store.set(id, rec); this.emitChanged(id)
       return id
@@ -399,7 +402,7 @@ export class AcpSessions {
     }
   }
 
-  private async adopt(harness: AcpHarness, ask: { harness: string; session: string; folder?: string; name?: string; asksFirst: boolean; model?: string; effort?: string; request?: string }): Promise<string> {
+  private async adopt(harness: AcpHarness, ask: { harness: string; session: string; folder?: string; name?: string; asksFirst: boolean; by?: string; model?: string; effort?: string; request?: string }): Promise<string> {
     const id = ask.session
     if (!id.startsWith(`${harness.id}:`)) throw new AcpRefusal('unknown-session', `Session id does not match harness: ${id}`)
     const rawId = rawIdOf(id, harness.id)
@@ -440,7 +443,7 @@ export class AcpSessions {
       this.notEnded()
       this.notInWindow(id, harness.id)
       const parsed = currentChoices(opts), now = this.now()
-      const rec: Stored = { harness: harness.id, folder, name: found.name, customName: false, adopted: true, asksFirst: ask.asksFirst, waits: [], cliHome, pgid: proc.pid, mtimeMs: now, ...(ask.request !== undefined ? { request: ask.request } : {}), ...(parsed.model !== undefined ? { model: parsed.model } : {}), ...(parsed.effort !== undefined ? { effort: parsed.effort } : {}) }
+      const rec: Stored = { harness: harness.id, folder, name: found.name, customName: false, adopted: true, asksFirst: ask.asksFirst, asksSince: { at: now, ...(ask.by !== undefined ? { by: ask.by } : {}) }, waits: [], cliHome, pgid: proc.pid, mtimeMs: now, ...(ask.request !== undefined ? { request: ask.request } : {}), ...(parsed.model !== undefined ? { model: parsed.model } : {}), ...(parsed.effort !== undefined ? { effort: parsed.effort } : {}) }
       rec.config = opts; boundId = id
       this.live.set(id, Object.assign(this.freshLive(), { proc, idleAt: now })); this.store.set(id, rec); this.emitChanged(id)
       return id
@@ -496,6 +499,25 @@ export class AcpSessions {
       if (live.proc?.alive) await this.closeProc(id, true)
     }
     await turn.done; return true
+  }
+  /**
+   * Whether a person is asked before each step from now on, or this program says yes to it. What stands open already waits for the person all the same,
+   * and nothing else of the session changes: its program goes on as it is.
+   * @returns what holds now, and since when; what held already keeps its time.
+   */
+  asks(id: string, first: boolean, by?: string): AsksSince & { readonly asksFirst: boolean } {
+    this.notEnded()
+    const rec = this.store.get(id)
+    if (!rec) throw new AcpRefusal('unknown-session', `Unknown session: ${id}`)
+    const { asksFirst, asksSince } = rec, chosen = asksFirst !== first || asksSince === undefined
+    if (chosen || !this.store.kept) {
+      if (chosen) { rec.asksFirst = first; rec.asksSince = { at: this.now(), ...(by === undefined ? {} : { by }) } }
+      this.store.set(id, rec)
+      // What only this program knew would be the other way round after its next start. Until then it asks rather than not.
+      if (!this.store.kept) { if (!first) { rec.asksFirst = asksFirst; rec.asksSince = asksSince }; this.emitChanged(id); throw new AcpRefusal('failed', 'This could not be written down') }
+      this.emitChanged(id)
+    }
+    return { asksFirst: first, ...rec.asksSince! }
   }
   answer(id: string, key: string, option: string): boolean {
     this.notEnded()

@@ -3,7 +3,7 @@
  * @module @nelsonlongxiang/dsh-open-a2a-net/harness-sessions
  */
 import { posix, win32 } from 'node:path'
-import { AcpRefusal, type AcpSession, type AcpSessions } from './acp-sessions.ts'
+import { AcpRefusal, type AcpSession, type AcpSessions, type AsksSince } from './acp-sessions.ts'
 import { letIn, REPORTED_ID_SHAPE, type LetIn } from './machine-reports.ts'
 import type { BrowserMark } from './machine-say.ts'
 import type { Answered } from './owner-asks.ts'
@@ -16,8 +16,10 @@ import { readModelNow, readModels, type ModelNow, type ModelRow } from './user-s
  * (`stop`, `answer` with `answers` to what it asks its user); speaking goes through `sayInWindow` / `sayer`.
  */
 export type HarnessDoes =
-  | { readonly do: 'open'; readonly harness: string; readonly session?: string; readonly folder?: string; readonly asksFirst: boolean; readonly name?: string; readonly model?: string; readonly effort?: string }
+  | { readonly do: 'open'; readonly harness: string; readonly session?: string; readonly folder?: string; readonly asksFirst: boolean; readonly by?: string; readonly name?: string; readonly model?: string; readonly effort?: string }
   | { readonly do: 'stop'; readonly session: string }
+  /** Whether the owner is asked before each step of a session that A2A-NET opened, from now on. */
+  | { readonly do: 'asks'; readonly session: string; readonly asksFirst: boolean; readonly speaker: Speaker }
   | { readonly do: 'answer'; readonly session: string; readonly key: string; readonly option: string; readonly answers?: undefined }
   | { readonly do: 'answer'; readonly session: string; readonly key: string; readonly answers: readonly Answered[] }
   | { readonly do: 'rename'; readonly session: string; readonly name: string; readonly speaker: Speaker }
@@ -36,6 +38,8 @@ export type HarnessDid =
       readonly folder?: string
       /** The name stored by the target program, and whether open windows show it immediately or only after reopening. */
       readonly name?: string; readonly shows?: 'now' | 'reopen'
+      /** What holds now, since when, and by whom. */
+      readonly asksFirst?: boolean; readonly at?: number; readonly by?: string
       /** Whether its turn was seen to end. It had none when this is false: with `why: 'helpers'` it only waits for what it began beside the talk. */
       readonly stopped?: boolean; readonly why?: 'helpers' | 'read' | 'gone'
       /** What became of the command that ran, when one did; and whether words that waited were taken up at once. */
@@ -51,7 +55,7 @@ export type HarnessDid =
 
 /** What the owner's list says of such a session beside what it says of every other. */
 export interface HeldRow {
-  readonly folder: string; readonly asksFirst: boolean
+  readonly folder: string; readonly asksFirst: boolean; readonly asksSince?: AsksSince
   /** How many words wait for it. */
   readonly queued?: number
   readonly asks?: readonly RowAsk[]
@@ -87,6 +91,8 @@ const isWords = (v: unknown): v is string => typeof v === 'string' && v.length >
 const isFolder = (v: unknown): v is string =>
   typeof v === 'string' && v.length > 0 && v.length <= FOLDER_MAX && !v.includes('\0') && (posix.isAbsolute(v) || win32.isAbsolute(v))
 const isName = (v: unknown): v is string => typeof v === 'string' && v.trim().length > 0 && v.length <= SHORT_MAX && !/[\r\n]/.test(v)
+/** Undefined when it is none. */
+const sinceIn = (v: unknown): AsksSince | undefined => isRecord(v) && isFiniteNum(v.at) ? { at: v.at, ...(isName(v.by) ? { by: v.by } : {}) } : undefined
 const cutStr = (s: string, max: number): { readonly text: string; readonly cut: boolean } =>
   s.length > max ? { text: s.slice(0, max), cut: true } : { text: s, cut: false }
 
@@ -162,6 +168,7 @@ export class SessionsDoer {
         case 'open':
           return sessions.open({
             harness: what.harness, asksFirst: what.asksFirst,
+            ...(what.by !== undefined ? { by: what.by } : {}),
             ...(what.session !== undefined ? { session: what.session } : {}),
             ...(what.folder !== undefined ? { folder: what.folder } : {}),
             ...(what.name !== undefined ? { name: what.name } : {}),
@@ -172,6 +179,8 @@ export class SessionsDoer {
             const folder = what.session !== undefined ? sessions.list().find(s => s.id === id)?.folder : undefined
             return { ok: true as const, id, ...(folder !== undefined ? { folder } : {}) }
           }, fail)
+        case 'asks':
+          return Promise.resolve({ ok: true, ...sessions.asks(what.session, what.asksFirst, what.speaker.name) })
         case 'stop':
           return sessions.stop(what.session).then(stopped => ({ ok: true as const, stopped }), fail)
         case 'answer':
@@ -199,6 +208,7 @@ export function readDoes(value: unknown): HarnessDoes | undefined {
       if (value.effort !== undefined && !isShort(value.effort)) return undefined
       return {
         do: 'open', harness: value.harness, asksFirst: value.asksFirst,
+        ...(isName(value.by) ? { by: value.by } : {}),
         ...(hasSession ? { session: value.session as string } : {}),
         ...(value.folder !== undefined ? { folder: value.folder as string } : {}),
         ...(value.name !== undefined ? { name: value.name } : {}),
@@ -214,6 +224,11 @@ export function readDoes(value: unknown): HarnessDoes | undefined {
       const speaker = readSpeaker(value.speaker), { session, model, effort } = value
       if (typeof session !== 'string' || !REPORTED_ID_SHAPE.test(session) || !isName(model) || (effort !== undefined && !isName(effort)) || speaker?.kind !== 'owner' || speaker.via !== undefined) return undefined
       return { do: 'model', session, model, ...(effort !== undefined ? { effort } : {}), speaker }
+    }
+    case 'asks': {
+      const { session, asksFirst } = value, speaker = readSpeaker(value.speaker)
+      if (typeof session !== 'string' || !REPORTED_ID_SHAPE.test(session) || typeof asksFirst !== 'boolean' || speaker?.kind !== 'owner' || speaker.via !== undefined) return undefined
+      return { do: 'asks', session, asksFirst, speaker }
     }
     case 'rename': {
       if (typeof value.session !== 'string' || !REPORTED_ID_SHAPE.test(value.session)) return undefined
@@ -260,6 +275,10 @@ export function readDid(what: HarnessDoes, value: unknown): HarnessDid | undefin
       if (typeof value.id !== 'string' || !REPORTED_ID_SHAPE.test(value.id)) return undefined
       const folder = isFolder(value.folder) ? value.folder : undefined
       return { ok: true, id: value.id, ...(folder !== undefined ? { folder } : {}) }
+    }
+    case 'asks': {
+      const since = sinceIn(value)
+      return since === undefined || value.asksFirst !== what.asksFirst ? undefined : { ok: true, asksFirst: what.asksFirst, ...since }
     }
     case 'stop':
       if (typeof value.stopped !== 'boolean') return undefined
@@ -348,6 +367,7 @@ export function heldRow(session: AcpSession): HeldRow {
   return {
     folder: session.folder,
     asksFirst: session.asksFirst,
+    ...(session.asksSince !== undefined ? { asksSince: session.asksSince } : {}),
     ...(session.waits.length > 0 ? { queued: session.waits.length } : {}),
     ...(asks && asks.length > 0 ? { asks } : {}),
   }
@@ -356,6 +376,7 @@ export function heldRow(session: AcpSession): HeldRow {
 export function readHeldRow(value: unknown): HeldRow | undefined {
   if (!isRecord(value)) return undefined
   if (!isFolder(value.folder) || typeof value.asksFirst !== 'boolean') return undefined
+  const asksSince = sinceIn(value.asksSince)
   let queued: number | undefined
   if (value.queued !== undefined) {
     if (typeof value.queued !== 'number' || !Number.isInteger(value.queued) || value.queued < 0) return undefined
@@ -376,6 +397,7 @@ export function readHeldRow(value: unknown): HeldRow | undefined {
   return {
     folder: value.folder,
     asksFirst: value.asksFirst,
+    ...(asksSince !== undefined ? { asksSince } : {}),
     ...(queued !== undefined ? { queued } : {}),
     ...(asks !== undefined ? { asks } : {}),
   }

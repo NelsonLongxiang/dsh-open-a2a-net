@@ -11,6 +11,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, isAbsolute, join, relative, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { asksNobody } from '../lib/permission-mode.js'
 import { harnessId } from './harness.mjs'
 
 const SAID_MAX = 2000
@@ -190,9 +191,9 @@ export function rowOf(home, harness, sessionId, { pid, works, name, state: { sin
 }
 
 /** The row of one whose window is closed: what its log says is all there is of it. */
-export function closedRow(home, { id, name, folder, at }) {
+export function closedRow(home, { id, name, folder, at, skipped }) {
   const [harness] = id.split(':', 1), own = id.slice(harness.length + 1), { log, tells, given } = HARNESSES[harness], { at: last = at, said } = endOf(log(home, own), tells)
-  return { id, name: cut(given?.(home, own) ?? name, 200), harness, state: 'stopped', why: 'exited', mute: 'exited', works: () => folder, mtimeMs: last, ...(said === undefined ? {} : { said: { ...said, text: cut(said.text, SAID_CLOSED) } }) }
+  return { id, name: cut(given?.(home, own) ?? name, 200), harness, state: 'stopped', why: 'exited', mute: 'exited', ...(skipped ? { skipped } : {}), works: () => folder, mtimeMs: last, ...(said === undefined ? {} : { said: { ...said, text: cut(said.text, SAID_CLOSED) } }) }
 }
 
 /** Whether a session was started in a folder of one of these names, or below one. */
@@ -226,11 +227,11 @@ export function claudeCodeSessions(home, skip = []) {
   for (const file of files.sort((a, b) => Number(runs(a)) - Number(runs(b)) || (a.statusUpdatedAt ?? 0) - (b.statusUpdatedAt ?? 0))) one.set(file.sessionId, file)
   return [...one.values()].map(file => {
     const log = endOf(claudeCodeLog(home, file.sessionId), claudeCodeTells)
-    return rowOf(home, 'claude-code', file.sessionId, {
+    return { ...rowOf(home, 'claude-code', file.sessionId, {
       // Once its list of sessions was opened Claude Code has moved this one into the background: whatever the window shows from then on is another.
       pid: file.parkedJobId === undefined ? file.pid : undefined, works: () => file.cwd,
       name: String(file.name ?? basename(String(file.cwd ?? file.sessionId))), state: stateOf(file, runs(file), log), log, tells: claudeCodeTells, at: file.statusUpdatedAt,
-    })
+    }), ...(log.path !== undefined && asksNobody(log.path) ? { skipped: true } : {}) }
   })
 }
 

@@ -776,6 +776,20 @@ describe('a2a-net user report --interval --open', () => {
     expect(readLog(sb.logFile).filter(row => row.event === 'recv' && JSON.stringify(row).includes('of an agent')).map(row => row.at >= answered)).toEqual(goes ? [true] : []); expect(open()).toHaveLength(meanwhile === 'closed' ? 0 : 1)
   }, 60_000)
 
+  it('has one ask no more for its owner at a browser that was let in, and for nobody else; says so at once, and of a closed one that it was so there', async () => {
+    const host = await createMockHost(), sb = makeSandbox(), OWNER = { kind: 'owner', id: 'u-1', name: 'Morgan' }, logs = join(sb.home, '.claude', 'projects', '-work'); sb.installFakeAgy(['--profile', 'agy']); sb.writeDelegate(host.baseUrl); for (const dir of [logs, join(sb.home, '.claude', 'sessions')]) mkdirSync(dir, { recursive: true })
+    for (const [name, mode] of [['shut-1', 'bypassPermissions'], ['shut-2', 'default']] as const) writeFileSync(join(logs, `${name}.jsonl`), `${JSON.stringify({ type: 'user', cwd: sb.work, entrypoint: 'cli', timestamp: new Date().toISOString(), message: { content: 'how many boxes?' } })}\n${JSON.stringify({ type: 'permission-mode', permissionMode: mode })}\n`)
+    // One whose window stands open, too.
+    writeFileSync(join(logs, 'on-1.jsonl'), `${JSON.stringify({ type: 'permission-mode', permissionMode: 'bypassPermissions' })}\n`); writeFileSync(join(sb.home, '.claude', 'sessions', 'on-1.json'), JSON.stringify({ pid: process.pid, sessionId: 'on-1', cwd: sb.work, status: 'idle' }))
+    sb.spawnReport(host.baseUrl, ['--open', sb.work]); await waitFor(() => host.reports[0])
+    const id = (await host.ask({ does: { do: 'open', harness: 'antigravity', folder: sb.work, asksFirst: true }, request: 'open-1' })).did.id as string, rows = (): Array<Record<string, any>> => host.reports.at(-1)!.body.sessions as never, row = (): Record<string, any> => rows().find(one => one.id === id)!
+    expect(row()).toMatchObject({ ways: { asks: true }, asksFirst: true }); await waitFor(() => rows().some(one => String(one.id).includes(':shut-'))); expect(rows().filter(one => String(one.id).includes(':shut-')).map(one => [one.id, one.skipped]).sort()).toEqual([['claude-code:shut-1', true], ['claude-code:shut-2', undefined]]); expect(rows().find(one => one.id === 'claude-code:on-1')).toMatchObject({ state: 'idle', skipped: true })
+    const asks = (more: object): Promise<Record<string, any>> => host.ask({ does: { do: 'asks', session: id, asksFirst: false, speaker: OWNER }, ...more }); const before = host.reports.length
+    for (const [browser, request] of [[REFUSED_BROWSER, 'a-1'], [undefined, 'a-2']] as const) expect((await asks({ browser, request })).did).toMatchObject({ ok: false }); expect((await asks({ request: 'a-3', does: { do: 'asks', session: id, asksFirst: false, speaker: { kind: 'agent', id: 'mcp:helper', name: 'Helper' } } })).did?.ok).not.toBe(true); expect(host.reports.length).toBe(before)
+    const { did } = await asks({ request: 'a-4' }); expect(did).toMatchObject({ ok: true, asksFirst: false, at: expect.any(Number), by: 'Morgan' }); expect(row()).toMatchObject({ asksFirst: false, asksSince: { at: did.at, by: 'Morgan' } })
+    expect(readFileSync(join(sb.cliHome, 'said.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as Record<string, unknown>).filter(line => line.do === 'asks').map(({ ok, asks_first }) => [ok, asks_first])).toContainEqual([true, false])
+  }, 30_000)
+
   it('tells of the latest hundred of the sessions it opened, so that those in windows find room', async () => {
     const host = await createMockHost(), sb = makeSandbox(), acp = join(sb.cliHome, 'acp')
     sb.installFakeAgy(); sb.writeDelegate(host.baseUrl); mkdirSync(acp, { recursive: true })

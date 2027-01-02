@@ -122,6 +122,15 @@ describe('SessionsDoer, readDoes/readDid, and heldRow', () => {
     for (const one of [open, close]) { lets.mockRejectedValueOnce(new Error('no room')); expect(await doer.do(one)).toEqual({ ok: false, code: 'failed' }); expect(warnings.splice(0)).toEqual([expect.stringContaining('no room')]); expect(await new SessionsDoer(fakeSessions() as unknown as AcpSessions, log).do(one)).toEqual({ ok: false, code: 'older' }) }
   })
 
+  it('has a session ask no more, or again, only for its owner, and tells since when and who said so', async () => {
+    const asks = vi.fn(() => ({ asksFirst: false, at: 7, by: 'Morgan' })), sessions = { ...fakeSessions(), asks }, doer = new SessionsDoer(sessions as unknown as AcpSessions, { warn: () => {} }), speaker = { kind: 'owner' as const, id: 'user:one', name: 'Morgan' }
+    const what = { do: 'asks' as const, session: 'claude-code:one', asksFirst: false, speaker }; expect(readDoes({ ...what, extra: 1 })).toEqual(what); expect(await doer.do(what, 'a-1')).toEqual({ ok: true, asksFirst: false, at: 7, by: 'Morgan' }); expect(asks).toHaveBeenCalledWith('claude-code:one', false, 'Morgan')
+    for (const other of [{ speaker: undefined }, { speaker: { kind: 'agent', id: 'mcp:helper', name: 'Helper' } }, { speaker: { kind: 'colleague', id: 'user:two', name: 'Robin' } }, { speaker: { ...speaker, via: { id: 'mcp:helper', name: 'Helper' } } }, { asksFirst: 'no' }, { session: 'one' }]) expect(readDoes({ ...what, ...other }), JSON.stringify(other)).toBeUndefined()
+    // Whoever opens one says from the beginning whether it asks, and is told of as the one who did.
+    const open = { do: 'open' as const, harness: 'fake', folder: '/w', asksFirst: false, by: 'Morgan' }; expect(readDoes(open)).toEqual(open); expect(readDoes({ ...open, by: 7 })).not.toHaveProperty('by'); await doer.do(open); expect(sessions.open).toHaveBeenLastCalledWith(expect.objectContaining({ asksFirst: false, by: 'Morgan' }))
+    const row = heldRow({ id: 'fake:s1', harness: 'fake', folder: '/w', name: 'W', state: 'idle', asksFirst: false, asksSince: { at: 7, by: 'Morgan' }, running: true, mtimeMs: 1, waits: [], asks: [] } as unknown as AcpSession); expect(row).toMatchObject({ asksFirst: false, asksSince: { at: 7, by: 'Morgan' } }); expect(readHeldRow(row)).toEqual(row)
+  })
+
   it('validates untrusted readDoes/readDid inputs (stripping raw error text) and truncates heldRow asks safely', () => {
     expect(readDoes({ do: 'open', harness: 'claude-code', folder: '/tmp/w', asksFirst: true, text: 'ignored', extra: 1 })).toEqual({ do: 'open', harness: 'claude-code', folder: '/tmp/w', asksFirst: true })
     expect(readDoes({ do: 'open', harness: 'ok', folder: 'relative/path', asksFirst: true })).toBeUndefined()

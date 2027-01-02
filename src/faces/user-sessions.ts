@@ -18,7 +18,7 @@ import { dshEventsPage, dshLast, dshShift, readEventsPage, readsOn, standing, ty
 import { ANSWER_BODY_MAX_BYTES, askedFor, MachineAsks } from '../machine-asks.ts'
 import { AWAY_BYTES_MOST, lookAway, openAway, type Away } from '../machine-files.ts'
 import { dshOpenInfo, type DshOpenDeps } from '../dsh-open.ts'
-import { heldAnswer, heldLets, heldModel, heldModels, heldOpen, heldRecall, heldRename, heldStop, type HeldDeps, type HeldOutcome } from '../held-session-control.ts'
+import { heldAnswer, heldAsks, heldLets, heldModel, heldModels, heldOpen, heldRecall, heldRename, heldStop, type HeldDeps, type HeldOutcome } from '../held-session-control.ts'
 import { sayInWindow, SayFlights } from '../machine-say.ts'
 import { IMAGE_MAX_BYTES, SessionImages } from '../session-images.ts'
 import { OwnerReleases, releaseFile, RELEASE_POLL_MS } from '../user-session-release.ts'
@@ -508,7 +508,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
   /** A turn is stopped wherever the host runs it: also in a session that a reset left so that nothing is said to it. */
   const atWorkHere = (id: string): PromptAgent | undefined => hostDeps.agent(id) ?? loaded(id) as PromptAgent | undefined
   const stopDeps = { ...hostDeps, live: (id: string) => atWorkHere(id) !== undefined, agent: atWorkHere, idem: new PromptIdempotency() }
-  const answerIdem = new PromptIdempotency(), openIdem = new PromptIdempotency(), renameIdem = new PromptIdempotency(), recallIdem = new PromptIdempotency(), letsIdem = new PromptIdempotency()
+  const answerIdem = new PromptIdempotency(), openIdem = new PromptIdempotency(), renameIdem = new PromptIdempotency(), recallIdem = new PromptIdempotency(), letsIdem = new PromptIdempotency(), asksIdem = new PromptIdempotency()
   const queue: QueueDeps | undefined = d.queue === undefined ? undefined : { ...d.queue, agent: hostDeps.agent, joined: hostDeps.joined }, takenBack = new PromptIdempotency()
   /** One of the host's services; undefined also while its provider is inactive. */
   const service = (name: string): unknown => { try { return d.ctx.get(name as never) } catch { return undefined } }
@@ -601,7 +601,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
     has: id => loaded(id) !== undefined || d.scanSessionLogList().some(row => row.id === id),
     warn: message => d.warn?.(message),
   }
-  const heldDeps: HeldDeps = { reports: d.machineReports, asks, stopIdem: stopDeps.idem, answerIdem, openIdem, renameIdem, recallIdem, modelIdem: chosen, letsIdem, ...(dshOpen !== undefined ? { dshOpen } : {}), warn: message => d.warn?.(message), auditRefusal }
+  const heldDeps: HeldDeps = { reports: d.machineReports, asks, stopIdem: stopDeps.idem, answerIdem, openIdem, renameIdem, recallIdem, modelIdem: chosen, letsIdem, asksIdem, ...(dshOpen !== undefined ? { dshOpen } : {}), warn: message => d.warn?.(message), auditRefusal }
   const sendHeld = (res: ServerResponse, out: HeldOutcome, reqId: string): void => { if (out.auditRefused) auditRefused(res); else sendJson(res, out.status, out.response, { 'X-DSH-Request-Id': reqId }) }
   /** A page of what a session did: from its log here, or from the machine that tells of it. The newest says how it stands. */
   const eventsOf = async (id: string, asked: EventsAsked): Promise<EventsPage | { readonly status: number; readonly code: string; readonly error: string }> => {
@@ -966,6 +966,22 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       }, 10_000)
     }),
   }), 'a2a: user session lets route')
+
+  d.ctx.effect(() => registerFace(webServer, {
+    kind: 'exact',
+    path: '/__dsh_a2a/user/session/asks',
+    handler: d.controlRoute((req, res) => {
+      if (req.method !== 'POST') { sendJson(res, 405, { ok: false, code: 'method', error: 'POST only' }); return }
+      const proof = prove(req, res); if (proof === undefined) return
+      const read = unlessRead(req, res, proof, 'asks')
+      d.readJsonBody(req, res, async body => {
+        read()
+        const f = body as Record<string, unknown>, asked = resolveRequestIdForAction(f.request_id, req.headers[OWNER_REQUEST_ID_HEADER])
+        if (!asked.ok) { answer(res, proof, 'asks', f.session, NO_REQUEST_ID, asked.auditRequestId, false); return }
+        sendHeld(res, await heldAsks(heldDeps, proof, f, asked), asked.auditRequestId)
+      }, 10_000)
+    }),
+  }), 'a2a: user session asks route')
 
   d.ctx.effect(() => registerFace(webServer, {
     kind: 'exact',

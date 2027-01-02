@@ -1,6 +1,6 @@
 // @vitest-environment node
 /** Sessions of other harnesses opened over ACP: setup, meta, queuing, stopping, permission asks, state updates, and slot limits. */
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ACP_HARNESSES } from '../../src/acp-harnesses.ts'
@@ -259,6 +259,38 @@ describe('a session of another harness, opened over ACP', () => {
     }, WAIT)
   })
 
+  it('asks no more from the moment its owner says so, and asks again when they take that back: in the same program and its next, with the record as it was', async () => {
+    const e = makeEnv('acp-asks-', cleanups), at = (harnesses = [e.harness('plain', [])]) => AcpSessions.at({ dir: e.dir, home: e.home, log: e.log, harnesses }), acp = await at(); let ended = false
+    cleanups.push(async () => { if (!ended) await acp.end() })
+    const id = await acp.open({ harness: 'plain', folder: e.work, asksFirst: true, by: 'Morgan' }), row = (of = acp) => sessionOf(of, id)!, idle = (of = acp) => vi.waitFor(() => { expect(row(of)).toMatchObject({ state: 'idle', asks: [] }) }, WAIT)
+    const stands = (of = acp) => vi.waitFor(() => { const ask = row(of).asks[0]; expect(ask).toBeDefined(); return ask! }, WAIT)
+    const begun = row().asksSince!; expect(begun).toEqual({ at: expect.any(Number), by: 'Morgan' })
+    await acp.say(id, 'one [[ask]]'); const open = await stands(), proc = row().pid
+
+    // What stands open waits for its owner all the same; what is asked after that is allowed, once each.
+    const off = acp.asks(id, false, 'Robin'); expect(off).toEqual({ asksFirst: false, at: expect.any(Number), by: 'Robin' }); expect(row()).toMatchObject({ asksFirst: false, asksSince: { at: off.at, by: 'Robin' }, asks: [{ key: open.key }] })
+    // A program that is killed now has it, too.
+    expect(JSON.parse(readFileSync(join(e.dir, 'sessions.json'), 'utf8'))).toMatchObject({ [id]: { asksFirst: false, asksSince: { at: off.at, by: 'Robin' } } })
+    expect(acp.answer(id, open.key, 'yes')).toBe(true); await idle(); await acp.say(id, 'two [[ask]]'); await vi.waitFor(() => { expect(e.readLog().filter(r => r.event === 'perm-outcome')).toHaveLength(2) }, WAIT); await idle(); expect(row().pid).toBe(proc)
+    // Said once more it keeps its time and who said it first.
+    expect(acp.asks(id, false, 'Morgan')).toEqual(off); expect(() => acp.asks('plain:none', false, 'Robin')).toThrow(AcpRefusal)
+
+    // It holds when this program is started again, and taken back it asks there.
+    await acp.end(); ended = true; const next = await at(); cleanups.push(() => next.end())
+    expect(row(next)).toMatchObject({ asksFirst: false, asksSince: { at: off.at, by: 'Robin' } }); await next.say(id, 'three [[ask]]'); await vi.waitFor(() => { expect(e.readLog().filter(r => r.event === 'perm-outcome')).toHaveLength(3) }, WAIT); await idle(next)
+    expect(next.asks(id, true)).toEqual({ asksFirst: true, at: expect.any(Number) }); await next.say(id, 'four [[ask]]'); const again = await stands(next); expect(next.answer(id, again.key, 'yes')).toBe(true); await idle(next)
+  })
+
+  it('does not say that one asks no more, or asks again, while that cannot be written down', async () => {
+    const e = makeEnv('acp-asks-disk-', cleanups), acp = await AcpSessions.at({ dir: e.dir, home: e.home, log: e.log, harnesses: [e.harness('plain', [])] }); cleanups.push(() => acp.end())
+    const id = await acp.open({ harness: 'plain', folder: e.work, asksFirst: true, by: 'Morgan' }), row = () => sessionOf(acp, id)!, before = row().asksSince, block = join(e.dir, `sessions.json.tmp-${String(process.pid)}`)
+    mkdirSync(block); expect(() => acp.asks(id, false, 'Robin')).toThrow(AcpRefusal); expect(row()).toMatchObject({ asksFirst: true, asksSince: before })
+    rmSync(block, { recursive: true }); expect(acp.asks(id, false, 'Robin')).toMatchObject({ asksFirst: false, by: 'Robin' })
+    // It asks again from now on, and is not said to until it would after a restart, too.
+    mkdirSync(block); for (let i = 0; i < 2; i++) expect(() => acp.asks(id, true, 'Morgan')).toThrow(AcpRefusal); expect(row()).toMatchObject({ asksFirst: true, asksSince: { by: 'Morgan' } })
+    rmSync(block, { recursive: true }); expect(acp.asks(id, true, 'Morgan')).toMatchObject({ asksFirst: true, by: 'Morgan' }); expect(JSON.parse(readFileSync(join(e.dir, 'sessions.json'), 'utf8'))).toMatchObject({ [id]: { asksFirst: true } })
+  })
+
   it('has Claude Code ask before it does anything, also after it was taken up again, and opens none that cannot be made to ask', async () => {
     const e = makeEnv('acp-mode-', cleanups), { asksIn } = ACP_HARNESSES.find(h => h.id === 'claude-code')!
     const acp = await AcpSessions.at({
@@ -385,7 +417,7 @@ createInterface({ input: process.stdin }).on('line', l => {
     for (const pid of gcPids) await vi.waitFor(() => { expect(isAlive(pid)).toBe(false) }, WAIT)
   })
 
-  it('defines isolated settings for antigravity, disables owner hooks for claude-code, and blocks path traversal in log lookup', () => {
+  it('defines isolated settings for antigravity, runs the hooks of its owner for claude-code, and blocks path traversal in log lookup', () => {
     const e = makeEnv('acp-harnesses-', cleanups)
     const agy = ACP_HARNESSES.find(h => h.id === 'antigravity')!
     const cc = ACP_HARNESSES.find(h => h.id === 'claude-code')!
@@ -395,7 +427,7 @@ createInterface({ input: process.stdin }).on('line', l => {
     expect(agy.settings?.value).toEqual({ toolPermission: 'request-review' })
     // Each is put into the mode that asks, whatever mode it would begin in.
     expect(ACP_HARNESSES.map(h => h.asksIn)).toEqual(['default', 'default'])
-    expect((cc.meta as { claudeCode?: { options?: { settings?: { disableAllHooks?: boolean } } } })?.claudeCode?.options?.settings?.disableAllHooks).toBe(true)
+    expect(cc.meta).toEqual({ claudeCode: { options: { settingSources: ['user', 'project', 'local'], allowDangerouslySkipPermissions: false } } })
 
     // Create real files at traversal targets so only safeRawId blocks them.
     const agyValid = join(own, 'antigravity-cli', 'brain', 'ok-id', '.system_generated', 'logs', 'transcript_full.jsonl')

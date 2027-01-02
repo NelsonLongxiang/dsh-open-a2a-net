@@ -62,8 +62,8 @@ export function letIn(value: unknown): LetIn | undefined {
 /** Whether the owner lets this agent speak to a session of another machine, with words that come with this delegate. */
 export const letsIn = ({ opened }: Pick<SessionElsewhere, 'opened'>, agent: string | undefined, by: string | null | undefined): boolean => opened?.some(one => one.id === agent && one.by === by) === true
 
-const TURN = ['steer', 'queue', 'stop', 'recall', 'model'] as const
-/** With the turn a session is in: `steer` puts words into it, `queue` keeps them for its end, `stop` ends it, `recall` takes back waiting owner words; and `model`, what it runs on, can be chosen. `true`, or the word for why it cannot be done. */
+const TURN = ['steer', 'queue', 'stop', 'recall', 'model', 'asks'] as const
+/** With the turn a session is in: `steer` puts words into it, `queue` keeps them for its end, `stop` ends it, `recall` takes back waiting owner words; and `model`, what it runs on, can be chosen; so can `asks`, whether the owner is asked before each step, of one that was opened from here. `true`, or the word for why it cannot be done. */
 export type TurnWays = Partial<Readonly<Record<typeof TURN[number], true | string>>>
 /** One session of a harness, as its machine tells of it. */
 export interface ReportedSession {
@@ -82,6 +82,8 @@ export interface ReportedSession {
   readonly stuck?: { readonly since: number; readonly why: string }
   /** When its window was closed, if the program there saw it open before; then `mute` is `exited`. */
   readonly closedAt?: number
+  /** In a window: nobody is asked before a step there, or was when a person had it there last. */
+  readonly skipped?: true
   /** Since when it has been at work. */
   readonly since?: number
   /** When it last did something while at work. */
@@ -111,6 +113,7 @@ export interface ReportedSession {
   /** Present when this session is opened and managed by `a2a-net user report --open` (`HeldRow`). */
   readonly folder?: string
   readonly asksFirst?: boolean
+  readonly asksSince?: HeldRow['asksSince']
   readonly queued?: number
   readonly asks?: HeldRow['asks']
   /** Memory footprint of this session (measured process tree, shared server group, or DSH estimate). */
@@ -145,12 +148,13 @@ export function turnWays(row: SessionElsewhere, says: boolean, does: boolean): T
   if (not !== undefined) {
     // Recalling a held/expired message never types into a window, so neither `off` (no-typing / no `--say`) nor `exited` (it is closed) disables recall when advertised.
     const canRecall = (not === 'off' || not === 'exited') && row.ways?.recall === true ? (does ? true : 'lost') : not
-    return { steer: not, stop: not, recall: canRecall, model, lets }
+    return { steer: not, stop: not, recall: canRecall, model, ...(held ? { asks: not } : {}), lets }
   }
   // A session opened from here takes words when its turn is over, and could be stopped before its machine said so in this field.
   // An older reporter that omits `recall` cannot recall (`older`).
-  const base: TurnWays = row.ways ?? (held ? { steer: 'no-entry', queue: true, stop: true, recall: 'older' } : { steer: 'older', stop: 'older', recall: 'older' })
-  const ways: TurnWays = { ...base, recall: base.recall ?? 'older', model }
+  const { asks = 'older', ...told } = row.ways ?? {}
+  const base: TurnWays = row.ways !== undefined ? told : (held ? { steer: 'no-entry', queue: true, stop: true, recall: 'older' } : { steer: 'older', stop: 'older', recall: 'older' })
+  const ways: TurnWays = { ...base, recall: base.recall ?? 'older', model, ...(held ? { asks } : {}) }
   return { ...Object.fromEntries(TURN.flatMap(way => ways[way] === undefined ? [] : [[way, ways[way] === true && !(way === 'steer' || way === 'queue' ? says : does) ? 'lost' : ways[way]]])), lets }
 }
 /** One reachable machine that runs `user report --open` and can open new or closed ACP sessions in its allowed folders. */
@@ -238,7 +242,7 @@ function readSession(value: unknown): ReportedSession | string {
   }
   const memory = readSessionMemory(s.memory)
   return {
-    id: s.id, name, harness: s.harness, state: s.state, ...(s.why !== undefined ? { why: s.why } : {}), ...(s.why === 'limit' && s.until !== undefined ? { until: s.until as number } : {}), ...(s.dialogSince !== undefined ? { dialogSince: s.dialogSince as number } : {}), ...(stuck !== undefined ? { stuck: { since: stuck.since as number, why: stuck.why as string } } : {}), ...(s.why === 'exited' && s.closedAt !== undefined ? { closedAt: s.closedAt as number } : {}), ...(s.since !== undefined ? { since: s.since as number } : {}),
+    id: s.id, name, harness: s.harness, state: s.state, ...(s.why !== undefined ? { why: s.why } : {}), ...(s.why === 'limit' && s.until !== undefined ? { until: s.until as number } : {}), ...(s.dialogSince !== undefined ? { dialogSince: s.dialogSince as number } : {}), ...(stuck !== undefined ? { stuck: { since: stuck.since as number, why: stuck.why as string } } : {}), ...(s.why === 'exited' && s.closedAt !== undefined ? { closedAt: s.closedAt as number } : {}), ...(held === undefined && s.skipped === true ? { skipped: true as const } : {}), ...(s.since !== undefined ? { since: s.since as number } : {}),
     ...(s.activeAt !== undefined ? { activeAt: s.activeAt as number } : {}),
     ...(failed !== undefined ? { failed: { code: failed.code as string, at: failed.at as number, ...(failed.after !== undefined ? { after: failed.after as number } : {}) } } : {}),
     ...(waiting.length > 0 ? { waiting: waiting.map(m => ({ what: m.what as string, ...(m.by !== undefined ? { by: m.by as string } : {}), since: m.since as number, ...(m.seq !== undefined ? { seq: m.seq as number } : {}), ...(m.key !== undefined ? { key: m.key as string, ...asked(m.questions) } : {}) })) } : {}),
