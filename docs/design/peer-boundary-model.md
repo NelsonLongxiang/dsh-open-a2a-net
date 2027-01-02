@@ -65,6 +65,9 @@ With `teamScope: true` (default), admission depends on the caller’s form.
 - **Same-zone session handle (`<zone>/<id8>`)**: the shared-team check uses
   canvas membership records; a cross-host member of this zone also needs
   a remote member reference or a bidirectional `canvasOrg` on the peer card.
+  Two sessions of this host also share a team when the card of a host listed
+  here names both of them in one of its canvas teams; that counts between
+  these two only.
   When the target is a known session or canvas, the caller must share a team
   with that target (F5).
 - **Foreign-zone session handle**: the receiving host checks the canvas remote

@@ -102,6 +102,8 @@ export interface AdmissionRecords {
   canvasRemoteMembersOf(name: string): readonly string[]
   /** The canvasOrg lists of the warm peer-card cache. */
   peerOrgs(): Iterable<readonly PeerOrgEntry[]>
+  /** Those of the hosts this one lists alone: not of one that was only referred to, or that a session has looked at. */
+  listedPeerOrgs?(): Iterable<readonly PeerOrgEntry[]>
   liveNodeIds(): readonly string[]
   cliDeposited(handle: string): boolean
   /** An operator-pinned CLI home, absent for ambiguous/unlinked CLI refs. */
@@ -132,7 +134,8 @@ const teamlessText = (caller: string): string =>
  * canvas memberships (W2②); a handle that
  * resolves to no local session is a cross-host member whose basis is this
  * host's remote member refs (#43) and the warm cache's two-way canvasOrg
- * (gh#71 ②). F5: with a target, the intersection is at target level.
+ * (gh#71 ②). F5: with a target, the intersection is at target level, where a
+ * team on a listed peer's card that names both ends counts for a local caller too.
  */
 export function sameZoneAdmission(r: AdmissionRecords, caller: string, targetTeam?: string): Admission {
   // Declared team → the rule that declared it, in first-hit order.
@@ -200,13 +203,13 @@ export function sameZoneAdmission(r: AdmissionRecords, caller: string, targetTea
         for (const name of r.canvasNames()) {
           if (r.canvasMembersOf(name).includes(targetTeam)) targetLinks.add(r.canvasTeamOf(name))
         }
-        for (const org of r.peerOrgs()) {
+        // A caller that lives here as the target does has not been checked by its host: of those teams only a listed host's counts.
+        for (const org of callerSessionId === undefined ? r.peerOrgs() : r.listedPeerOrgs?.() ?? []) {
           for (const e of org) {
             if (typeof e.team !== 'string' || e.team === '' || !Array.isArray(e.members)) continue
-            if (e.members.includes(caller) && e.members.includes(targetTeam) && !targetLinks.has(e.team)) {
-              targetLinks.add(e.team)
-              viaCacheOnly.set(e.team, true)
-            }
+            if (!e.members.includes(caller) || !e.members.includes(targetTeam)) continue
+            declare(e.team, 'peer-org')
+            if (!targetLinks.has(e.team)) { targetLinks.add(e.team); viaCacheOnly.set(e.team, true) }
           }
         }
       }

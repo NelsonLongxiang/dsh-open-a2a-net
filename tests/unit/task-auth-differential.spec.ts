@@ -89,7 +89,8 @@ function makeOld(w: W) {
             if (!Array.isArray(org)) continue
             for (const e of org) {
               if (typeof e.team !== 'string' || e.team === '' || !Array.isArray(e.members)) continue
-              if (e.members.includes(caller) && e.members.includes(targetTeam)) targetLinks.add(e.team)
+              // Deliberate update: a team of another host that has both ends is a local caller's as well, for this target.
+              if (e.members.includes(caller) && e.members.includes(targetTeam)) { targetLinks.add(e.team); declared.add(e.team) }
             }
           }
         }
@@ -162,6 +163,12 @@ function makeRecords(w: W): AdmissionRecords {
     canvasMembersOf: name => canvasStore.membersOf(name),
     canvasRemoteMembersOf: name => canvasStore.remoteMembersOf(name),
     peerOrgs: function * () {
+      for (const cached of cardCache.values()) {
+        const org = (cached.card as { canvasOrg?: PeerOrgEntry[] } | undefined)?.canvasOrg
+        if (Array.isArray(org)) yield org
+      }
+    },
+    listedPeerOrgs: function * () {
       for (const cached of cardCache.values()) {
         const org = (cached.card as { canvasOrg?: PeerOrgEntry[] } | undefined)?.canvasOrg
         if (Array.isArray(org)) yield org

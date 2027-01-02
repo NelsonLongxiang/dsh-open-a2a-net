@@ -10,7 +10,9 @@
  */
 import { mkdtempSync } from '../temp-dirs.ts'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { generateKeyPairSync } from 'node:crypto'
 import { mkdirSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { Context, Service } from '@deepseek-ai/cordis'
@@ -20,6 +22,7 @@ import TimerService from '@deepseek-ai/cordis-plugin-timer'
 import WebServer from '@deepseek-ai/dsh-host-webserver'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
+import { signCard } from '../../src/card.ts'
 import { apply, type Config } from '../../src/index.ts'
 
 class FakeMultiAgents extends Service {
@@ -37,7 +40,7 @@ type Mounted = {
   dispose: () => Promise<void>
 }
 
-async function mount(canvas: Array<{ name: string; members: string[] }>, joined: string[]): Promise<Mounted> {
+async function mount(canvas: Array<{ name: string; members: string[] }>, joined: string[], peers: string[] = []): Promise<Mounted> {
   const ctx = new Context()
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
@@ -58,7 +61,7 @@ async function mount(canvas: Array<{ name: string; members: string[] }>, joined:
     announce: false,
     agentName: 'i43 node',
     teamScope: true,
-    peers: [],
+    peers,
     delegates: [],
     sessionNodes: true,
     stateColdRowsTtlMs: 5_000,
@@ -160,5 +163,45 @@ describe('issue #43 same-zone cross-host admission', () => {
     }).then(async r => await r.json() as Record<string, any>)
     expect(String(toOutsider.error)).toContain('shares no team with target')
     expect(second.steer).not.toHaveBeenCalled()
+  }, 30_000)
+})
+
+describe('two sessions of this host that only a team of another host has together', () => {
+  const A = 'session-aaaaaaaa11111111', B = 'session-bbbbbbbb22222222'
+  const ORG = { canvasOrg: [{ name: 'x', team: 'other/canvas/x', members: ['dsh/aaaaaaaa', 'dsh/bbbbbbbb'] }] }
+  /** Another host: nothing but its card. */
+  const elsewhere = async (session: string, more: Record<string, unknown>): Promise<string> => {
+    const card = { ...signCard({ name: session, session, team: 'other', capabilities: {}, expiresAt: Date.now() + 86_400_000 }, generateKeyPairSync('ed25519').privateKey), ...more }
+    const server = createServer((_req, res) => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(card)) })
+    await new Promise<void>(done => { server.listen(0, '127.0.0.1', done) })
+    mounted.push(async () => { await new Promise<void>(done => { server.close(() => { done() }); server.closeAllConnections() }) })
+    return `http://127.0.0.1:${String((server.address() as { port: number }).port)}`
+  }
+  const two = async (peers: string[]) => {
+    const m = await mount([], [A, B], peers), heard = vi.fn()
+    mounted.push(m.dispose)
+    const agents = [A, B].map(id => ({ id: SessionId(id), session: { events: [] as unknown[] }, steer: vi.fn(), followup: id === B ? heard : vi.fn() }) as unknown as Agent)
+    for (const agent of agents) { m.agents.agents.push(agent); m.ctx.emit('agent/created', { agent }) }
+    const tools = (m.ctx as unknown as { tools: { get(name: string): { execute(args: unknown, run: unknown): Promise<Record<string, unknown>> } } }).tools
+    const call = (tool: string, args: unknown) => tools.get(tool).execute(args, { signal: new AbortController().signal, agent: agents[0] })
+    return { call, heard, say: () => call('a2a_route', { team: 'dsh/bbbbbbbb', message: 'hello', async: true }) }
+  }
+
+  it('reach each other when that host is listed here', async () => {
+    const t = await two([await elsewhere('listed', ORG)])
+    await t.call('a2a_teams', {})
+    await t.say()
+    expect(t.heard).toHaveBeenCalledOnce()
+  }, 30_000)
+
+  it('do not when it is an address the sender looked at, or one that a listed host told of', async () => {
+    const looked = await two([])
+    expect(JSON.stringify(await looked.call('a2a_probe', { url: await elsewhere('stranger', ORG) }))).toContain('reachable')
+    expect(JSON.stringify(await looked.say())).toContain('declares no team membership')
+
+    const told = await two([await elsewhere('listed', { peers: [await elsewhere('told', ORG)] })])
+    await vi.waitFor(async () => { expect(JSON.stringify(await told.call('a2a_teams', {}))).toContain('told') }, { timeout: 10_000, interval: 200 })
+    expect(JSON.stringify(await told.say())).toContain('declares no team membership')
+    for (const t of [looked, told]) expect(t.heard).not.toHaveBeenCalled()
   }, 30_000)
 })
