@@ -209,14 +209,13 @@ describe('pages of a session whose log was cut', () => {
     expect(anew).toBeUndefined()
   })
 
-  it('find a copy larger than any log that is read, and of a log that has much itself', () => {
+  it('are there however large the log is, or a copy of it', () => {
     const rows = [...history().slice(0, 3), said(randomBytes(1_200_000).toString('base64')), ...history().slice(3)], log = session(rows), copy = log.cut('k1'), meta = copy.replace('.bak', '.meta.json'), size = 300 * 1024 * 1024
     // Its last piece was never written whole.
     truncateSync(copy, size); writeFileSync(meta, JSON.stringify({ ...JSON.parse(readFileSync(meta, 'utf8')) as object, beforeBytes: size }))
     expect(told(walk(log.path, { limit: 5, chars: 4000 }))).toEqual(told(walk(whole(rows), ALL)))
     rmSync(copy); expect(walk(log.path, ALL).filter(event => words(event).startsWith('更早的内容在备份里'))).toHaveLength(1)
-    truncateSync(log.path, size)
-    expect(() => dshEventsPage(log.path, ALL)).toThrow('session log exceeds the size cap')
+    const before = walk(log.path, ALL); truncateSync(log.path, size); expect(walk(log.path, ALL)).toEqual(before)
   })
 })
 

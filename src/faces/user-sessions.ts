@@ -613,8 +613,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
         const queued = asked.before === undefined && queue !== undefined ? ownerQueued(queue, id, asked) : undefined
         return asked.before === undefined ? { ...page, ...(queued !== undefined ? { queued } : {}), now: standsHere(id, path, page.now) } : page
       } catch (error) {
-        const large = isTranscriptBufferCapError(error) || (error as { code?: unknown }).code === 'too-large'
-        return large ? { status: 413, code: 'too-large', error: 'the session log is too large to read' } : { status: 500, code: 'unreadable', error: 'the session log could not be read' }
+        return isTranscriptBufferCapError(error) ? { status: 413, code: 'too-large', error: 'the session log is too large to read' } : { status: 500, code: 'unreadable', error: 'the session log could not be read' }
       }
     }
     const { machine, reporter, state, why, since, activeAt, ambiguous } = d.machineReports?.sessions().find(row => row.id === id) ?? {}
