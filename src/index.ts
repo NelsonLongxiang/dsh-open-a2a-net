@@ -5452,6 +5452,12 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
   // decision over these records; the closures below are thin wrappers, so
   // the faces' refusal texts and the authorization record (S2) can never
   // disagree. Records are read at decision time, never copied.
+  function * orgsOn(cached: Iterable<{ readonly card?: unknown }>): Generator<readonly PeerOrgEntry[]> {
+    for (const { card } of cached) {
+      const org = (card as { canvasOrg?: PeerOrgEntry[] } | undefined)?.canvasOrg
+      if (Array.isArray(org)) yield org.map(row=>({ ...row,members:Array.isArray(row.members)?row.members.map((ref: string)=>splitQualifiedMember(ref)&&localHandleResolver()(ref)!==undefined?splitQualifiedMember(ref)!.handle:ref):row.members }))
+    }
+  }
   const admissionRecords: AdmissionRecords = {
     zone: config.team,
     get teamScope() { return ownerTeamScope },
@@ -5463,12 +5469,8 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     canvasMembersOf: name => canvasLocalMembersOf(name),
     canvasRemoteMembersOf: name => canvasStore.remoteMembersOf(name),
     canvasRequestersOf: name => canvasStore.requestersOf(name),
-    peerOrgs: function * () {
-      for (const cached of cardCache.values()) {
-        const org = (cached.card as { canvasOrg?: PeerOrgEntry[] } | undefined)?.canvasOrg
-        if (Array.isArray(org)) yield org.map(row=>({ ...row,members:Array.isArray(row.members)?row.members.map((ref: string)=>splitQualifiedMember(ref)&&localHandleResolver()(ref)!==undefined?splitQualifiedMember(ref)!.handle:ref):row.members }))
-      }
-    },
+    peerOrgs: () => orgsOn(cardCache.values()),
+    listedPeerOrgs: () => orgsOn(resolutionPeers().flatMap(url => cardCache.get(url) ?? [])),
     liveNodeIds: () => [...sessionNodes.values()].map(agent => String(agent.id)),
     cliDeposited: handle => cliDeposits.get(handle) !== undefined,
     cliHomeOf: handle => canvasStore.cliHomeOf(handle),

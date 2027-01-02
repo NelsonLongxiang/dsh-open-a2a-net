@@ -20,6 +20,8 @@ interface World {
   joined?: string[]
   canvas?: Record<string, string[]>
   orgs?: PeerOrgEntry[][]
+  /** Those of the hosts that are listed here; all of them, when this is left out. */
+  listed?: PeerOrgEntry[][]
   live?: string[]
   cli?: string[]
   cliHome?: string
@@ -38,6 +40,7 @@ function records(w: World = {}): AdmissionRecords {
     canvasMembersOf: name => canvas[name] ?? [],
     canvasRemoteMembersOf: name => (canvas[name] ?? []).filter(m => m.includes('/')),
     peerOrgs: () => w.orgs ?? [],
+    listedPeerOrgs: () => w.listed ?? w.orgs ?? [],
     liveNodeIds: () => w.live ?? [],
     cliDeposited: handle => (w.cli ?? []).includes(handle),
     cliHomeOf: () => w.cliHome,
@@ -148,15 +151,22 @@ describe('gh#114 S1: refusal texts are the faces\' texts, byte for byte', () => 
     expect(refusalOf(callerAdmission(records(), 'someone'))).toBe('caller_session "someone" matches no node fact on this host (joined session id, live node label, or deposited CLI handle) — free-form caller labels are self-description and are not admissible (N3). Pass caller_session as <zone>/<id8> with an operator-established link.')
   })
 
-  it('a target-level peer-org link opens the target, is labelled peer-org, and never adds to the caller\'s declared list', () => {
+  it('a target-level peer-org link opens the target, is labelled peer-org, and is the caller\'s team for that target only', () => {
     const r = records({ joined: [A, B], canvas: { far: [A] }, orgs: [[{ team: 'dsh/canvas/far', members: ['dsh/aaaaaaaa', 'dsh/bbbbbbbb'] }]] })
     // Only the cached org links the target: without the cache this is refused, so the rule is peer-org (review of PR #126 P2).
     expect(sameZoneAdmission(r, 'dsh/aaaaaaaa', 'dsh/bbbbbbbb')).toEqual({ ok: true, via: 'peer-org', rule: 'peer-org', basis: ['peer-org:dsh/canvas/far'] })
     // When this host's own canvas also holds the target, the firm basis wins.
     const firm = records({ joined: [A, B], canvas: { far: [A, B] }, orgs: [[{ team: 'dsh/canvas/far', members: ['dsh/aaaaaaaa', 'dsh/bbbbbbbb'] }]] })
     expect(sameZoneAdmission(firm, 'dsh/aaaaaaaa', 'dsh/bbbbbbbb')).toMatchObject({ rule: 'canvas-shared', basis: ['dsh/canvas/far'] })
-    const lonely = records({ joined: [A, B], orgs: [[{ team: 'dsh/canvas/far', members: ['dsh/aaaaaaaa', 'dsh/bbbbbbbb'] }]] })
-    expect(refusalOf(sameZoneAdmission(lonely, 'dsh/aaaaaaaa', 'dsh/bbbbbbbb'))).toMatch(/^caller "dsh\/aaaaaaaa" declares no team membership/)
+    // Both live here, and only a team of another host has both: in this team alone, or beside a team of this host that does not hold the target.
+    for (const canvas of [{}, { near: [A] }]) expect(sameZoneAdmission(records({ joined: [A, B], canvas, orgs: [[{ team: 'dsh/canvas/far', members: ['dsh/aaaaaaaa', 'dsh/bbbbbbbb'] }]] }), 'dsh/aaaaaaaa', 'dsh/bbbbbbbb')).toEqual({ ok: true, via: 'peer-org', rule: 'peer-org', basis: ['peer-org:dsh/canvas/far'] })
+    // It opens nothing else: neither this host, nor a canvas team here of the same name, nor a session that is not in it.
+    for (const target of [undefined, 'dsh', 'dsh/canvas/far', 'dsh/cccccccc']) expect(sameZoneAdmission(records({ joined: [A, B, C], canvas: { far: [C] }, orgs: [[{ team: 'dsh/canvas/far', members: ['dsh/aaaaaaaa', 'dsh/bbbbbbbb'] }]] }), 'dsh/aaaaaaaa', target).ok, String(target)).toBe(false)
+    // A host that is not listed here cannot say so; and where a canvas team here of the same name has the target alone, it is still the peer's word.
+    expect(sameZoneAdmission(records({ joined: [A, B], orgs: [[{ team: 'dsh/canvas/far', members: ['dsh/aaaaaaaa', 'dsh/bbbbbbbb'] }]], listed: [] }), 'dsh/aaaaaaaa', 'dsh/bbbbbbbb').ok).toBe(false)
+    expect(sameZoneAdmission(records({ joined: [A, B], canvas: { far: [A] }, orgs: [[{ team: 'dsh/canvas/far', members: ['dsh/aaaaaaaa', 'dsh/bbbbbbbb'] }]], listed: [] }), 'dsh/aaaaaaaa', 'dsh/bbbbbbbb').ok).toBe(false)
+    expect(sameZoneAdmission(records({ joined: [A, B], canvas: { far: [B] }, orgs: [[{ team: 'dsh/canvas/far', members: ['dsh/aaaaaaaa', 'dsh/bbbbbbbb'] }]] }), 'dsh/aaaaaaaa', 'dsh/bbbbbbbb')).toEqual({ ok: true, via: 'peer-org', rule: 'peer-org', basis: ['peer-org:dsh/canvas/far'] })
+    for (const members of [['dsh/aaaaaaaa'], ['dsh/bbbbbbbb'], ['dsh/aaaaaaaa', 'dsh/cccccccc']]) expect(sameZoneAdmission(records({ joined: [A, B], orgs: [[{ team: 'dsh/canvas/far', members }]] }), 'dsh/aaaaaaaa', 'dsh/bbbbbbbb').ok, members.join()).toBe(false)
   })
 })
 
