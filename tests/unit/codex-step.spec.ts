@@ -133,6 +133,15 @@ describe('what no tool has taken along', () => {
     faster(8); const d = await at(); await d.owner('take the ferry'); d.codex.shares(); d.codex.ends(); await vi.waitFor(() => { d.look(); expect(d.page().at(-1)).toEqual(['take the ferry', 'o-1', 'Morgan']) }, { timeout: 8_000 }); expect(d.codex.waits()).toEqual([]); expect(lie(d)).toEqual(nothing)
   }, 20_000)
 
+  it('is taken up at once also where that server has the session not open yet, and the turn was stopped', async () => {
+    faster(8); const d = await at(); await d.owner('take the ferry'); d.codex.shares('closed'); d.codex.stops(); await vi.waitFor(() => { d.look(); expect(d.page().at(-1)).toEqual(['take the ferry', 'o-1', 'Morgan']) }, { timeout: 8_000 }); expect(d.codex.waits()).toEqual([]); expect(lie(d)).toEqual(nothing)
+  }, 20_000)
+
+  it('is given once also where the same words went in beside it and nothing in its folder can be changed', async () => {
+    faster(8); const d = await at(), taken = join(d.dir, 'taken'); await d.owner('go on'); await d.owner('go on'); await Promise.all([d.codex.tool(), d.codex.tool({ meanwhile: () => { chmodSync(taken, 0o500) } })]); d.look(); d.look(); chmodSync(taken, 0o700)
+    d.codex.ends(); await new Promise(go => setTimeout(go, 1_500)); d.look(); expect(lie(d)).toEqual(nothing); expect(d.codex.waits()).toEqual([]); expect(d.page().slice(1)).toEqual([['go on', 'o-1', 'Morgan'], ['go on', 'o-2', 'Morgan']])
+  }, 20_000)
+
   it('goes into Codex\' own line when the turn is over, without its first line, under the same number of ours', async () => {
     faster(8); const d = await at(); d.opens(); await d.says('mind the tide'); await d.owner('take the ferry'); d.codex.ends(); await vi.waitFor(() => { d.look(); expect(d.codex.waits()).toHaveLength(2) }, { timeout: 5_000, interval: 5 }); await vi.waitFor(() => { d.look(); expect(lie(d)).toEqual(nothing) }, { interval: 5 }); expect(d.logged).toEqual([])
     expect(d.codex.waits().sort()).toEqual(['take the ferry', `${LEAD}mind the tide`].sort()); expect((await d.listed()).sort()).toEqual(['a-1', 'o-1']); expect(await d.codex.tool()).toEqual([])
