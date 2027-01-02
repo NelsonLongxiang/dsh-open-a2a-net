@@ -100,14 +100,16 @@ export interface Said {
   /** When anything of it changed last: what comes later than the last one somebody has read is new to them. */
   readonly seq: number
   readonly task: string
+  /** One sentence of the owner's to several members: the same at each of them. */
+  readonly said?: string
   readonly at: number
   /** `host`: from the workbench of a host, or a script there. `unproved`: it only says it is `name`, and nothing proved it. */
-  readonly from: { readonly handle?: string; readonly name: string; readonly kind: 'agent' | 'host'; readonly unproved?: true }
+  readonly from: { readonly handle?: string; readonly name: string; readonly kind: 'agent' | 'host' | 'owner'; readonly unproved?: true }
   readonly to: { readonly handle: string; readonly name: string }
   readonly text: string
   readonly cut?: true
-  /** `waiting` until it was read, then `taken`; `done` with its receipt; `dead`: nothing comes of it any more, `why` says how that came. */
-  readonly state: 'waiting' | 'taken' | 'done' | 'dead'
+  /** `waiting` until it was read, then `taken`; `done` with its receipt; `dead`: nothing comes of it any more, `why` says how that came; `unsure`, of what the owner said to several: nobody can tell now. */
+  readonly state: 'waiting' | 'taken' | 'done' | 'dead' | 'unsure'
   readonly why?: 'cancelled' | 'abandoned' | 'evicted' | 'failed' | 'no-receipt'
   readonly taken_at?: number
   readonly done_at?: number

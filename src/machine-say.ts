@@ -122,7 +122,8 @@ export function browserIn(value: unknown): BrowserMark | undefined {
   return { mark: createHash('sha256').update(id).digest('hex'), name: name.trim() }
 }
 
-type Answer = { readonly status: number; readonly response: Record<string, unknown> }
+/** `unsure`: the words may have gone in all the same. */
+type Answer = { readonly status: number; readonly response: Record<string, unknown>; readonly unsure?: true }
 
 type Went = 'steered' | 'queued'
 /** `click`: that window holds them back until somebody lets them in there. */
@@ -244,7 +245,8 @@ export async function sayInWindow(d: WindowDeps, input: OwnerPromptInput & { rea
     const answer = known === undefined ? silent(`${row.machine.name} did not say in time whether it typed them`)
       : refuse(known.status, known.code, known.error, typeof confirm === 'string' && /^[A-Z]{4}$/.test(confirm) ? { confirm } : code === 'image-gone' ? { images: [...new Set(pictures.ids)].filter(one => Array.isArray(images) && images.includes(one)) } : reason)
     d.commit({ ...line, phase: 'delivery-failed', outcome: 'delivery-failed', code: answer.response.code, ...reason })
-    return { answer }
+    // That machine had them, and does not say, or cannot, that it left them alone.
+    return { answer: known === undefined || known.status >= 500 || known.why === 'unsent' ? { ...answer, unsure: true } : answer }
   }
   if (held === undefined) return (await hand(TYPES_MS)).answer
   const grant = d.images!.grant(row.reporter, pictures.ids!)

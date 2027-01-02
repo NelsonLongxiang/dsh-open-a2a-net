@@ -41,7 +41,10 @@ export interface SidebarSend {
 }
 
 const KEEP = 50
-const KEEP_MS = 7 * 24 * 3600_000
+/** Stands for the session of what the owner said to several of a team: it is on no page of these, has a limit of its own, and nothing of what was answered is kept here. */
+export const TO_SEVERAL = 'team/say'
+const KEEP_TO_SEVERAL = 512
+const KEEP_MS = 7 * 24 * 3600_000, KEEP_TO_SEVERAL_MS = 72 * 3600_000
 
 /** What a word weighs on the page: an answer that counts, a note, a word in between that counts, one that does not count. */
 const weight = (word: SidebarReturn): number => word.settled ? word.disposition === 'result' ? 3 : word.disposition === 'note' ? 2 : 1 : 0
@@ -77,7 +80,8 @@ export class SidebarSends {
     if (send.taskId === '') return
     this.prune()
     this.rows = [...this.rows.filter(row => row.taskId !== send.taskId), { taskId: send.taskId, session: send.session, sender: send.sender, address: send.address, ...(send.to !== undefined ? { to: send.to } : {}), brief: cut(send.text, 200), at: new Date(this.now()).toISOString(), returns: [], ...(send.owed === true ? { owed: true as const } : {}) }]
-    while (this.rows.length > KEEP) this.rows.splice(Math.max(0, this.rows.findIndex(row => row.ended === true)), 1)
+    const several = send.session === TO_SEVERAL, its = this.rows.filter(row => (row.session === TO_SEVERAL) === several), over = its.length - (several ? KEEP_TO_SEVERAL : KEEP)
+    if (over > 0) { const gone = new Set([...its.filter(row => row.ended === true), ...its.filter(row => row.ended !== true)].slice(0, over)); this.rows = this.rows.filter(row => !gone.has(row)) }
     this.save()
   }
 
@@ -97,7 +101,7 @@ export class SidebarSends {
     const word = { at: new Date(this.now()).toISOString(), from: from.slice(0, 200), disposition, ...(envelope?.outcome !== undefined ? { outcome: envelope.outcome } : {}), summary, ...(envelope?.question !== undefined ? { question: cut(envelope.question.text, 500) } : {}), settled }
     if (disposition === 'result' && settled) row.ended = true
     if (holder !== undefined) row.to = holder
-    this.put(row, word)
+    if (row.session === TO_SEVERAL) this.save(); else this.put(row, word)
     return true
   }
 
@@ -131,8 +135,7 @@ export class SidebarSends {
   }
 
   private prune(): void {
-    const floor = this.now() - KEEP_MS
-    this.rows = this.rows.filter(row => Date.parse(row.at) >= floor)
+    this.rows = this.rows.filter(row => this.now() - Date.parse(row.at) <= (row.session === TO_SEVERAL ? KEEP_TO_SEVERAL_MS : KEEP_MS))
   }
 
   private save(): void {

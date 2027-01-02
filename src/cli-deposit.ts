@@ -676,6 +676,15 @@ export class CliDepositStore {
     this.mark(handle, row => row.read_at === undefined && seqs.has(row.seq) ? { read_at: this.now() } : undefined)
   }
 
+  /** Takes a message back out of its mailbox, unless it was read there. */
+  takeBack(handle: string, taskId: string): 'recalled' | 'read' | 'gone' {
+    const rows = this.mailbox.get(handle) ?? [], row = rows.find(one => one.task_id === taskId && one.receipt_for === undefined)
+    if (row === undefined || row.read_at !== undefined) return row === undefined ? 'gone' : 'read'
+    this.mailbox.set(handle, rows.filter(one => one !== row))
+    this.requestPersist()
+    return 'recalled'
+  }
+
   /** What `handle` answered `to` about a task it holds from there, without a receipt the ledger waited for. The last one counts. */
   answered(handle: string, taskId: string, to: string, text: string): void {
     const plain = (label: string): string => splitQualifiedMember(label)?.handle ?? label

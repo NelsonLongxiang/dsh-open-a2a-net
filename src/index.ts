@@ -209,6 +209,7 @@ import { registerSessionLogFaces } from './faces/session-log.ts'
 import { registerUserSessionFaces } from './faces/user-sessions.ts'
 import { registerDeskFaces } from './faces/desk.ts'
 import { registerTeamFaces } from './faces/teams.ts'
+import { SaidBook } from './team-say.ts'
 import { FarWords, fromBodies, fromMail, talkOf, type FarMessage } from './team-talk.ts'
 import { TRUSTED_PROOFS } from './superagent/a2a-watch.ts'
 import { rosterOf, type Neighbour, type RosterSources, type Team } from './team-roster.ts'
@@ -258,7 +259,7 @@ import { createCachedSessionLogHealthReader, DEFAULT_SESSION_LOG_TOTAL_WARN_MIB,
 import { createOrphanSubprocessReader } from './superagent/host/orphan-subprocess.ts'
 import { NodeOps, ownPackageRoot } from './superagent/host/node-ops.ts'
 import {registerReceiptCapacityFace} from './faces/receipt-capacity.ts'
-import { cut, SidebarSends, type SidebarSend } from './sidebar-sends.ts'
+import { cut, SidebarSends, TO_SEVERAL, type SidebarSend } from './sidebar-sends.ts'
 import { KeptWords, type KeptWord } from './kept-words.ts'
 import { keptKey, wordsFor, type QueueDeps, type QueuedWords } from './user-session-queue.ts'
 import { SessionResets, type HostSchedules, type ModelChoice, type ResetAgent, type ResetGoals, type ResetPlugin, type SessionReset } from './user-session-reset.ts'
@@ -1141,8 +1142,10 @@ export function apply(ctx: Context, bootConfig: Config): void {
   const taskBodies = new TaskBodies(join(home, 'a2a', 'task-bodies.json'))
   // What members of teams here sent to members on other hosts, for the owner's page of a team.
   const farWords = new FarWords(join(home, 'a2a', 'team-talk.json'), message => { logger.warn(message) })
+  // What the owner said to some of a team by name.
+  const saidBook = new SaidBook(join(home, 'a2a', 'team-say.json'), message => { logger.warn(message) })
   ctx.effect(() => {
-    const timer = setInterval(() => { farWords.tidy() }, 3_600_000)
+    const timer = setInterval(() => { farWords.tidy(); saidBook.tidy() }, 3_600_000)
     timer.unref?.()
     return () => { clearInterval(timer) }
   }, 'a2a: words for other hosts')
@@ -6159,29 +6162,43 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       return { id: machine.id, name: machine.name, ...sample.stats }
     }
     const machineReports = new MachineReports(join(home, 'a2a', 'machine-reports.json'), undefined, id => ownerDelegates.ended(id))
+    const teamsNow = async (): Promise<Team[]> => {
+      const there = await neighbours(), own = localHandleResolver(), asleep = new Map(unloadedRows().map(({ team, name }) => [team, name])), seats = new Map(cliDeposits.seats().map(row => [row.handle, row])), runs = new Map(machineReports.sessions().flatMap(row => row.ambiguous === true ? [] : [[row.id, row.machine] as const]))
+      const d: RosterSources = {
+        sessionOf: ref => isRemoteMemberRef(ref) ? own(ref) : ref,
+        own: id => { const handle = `${config.team}/${id8(id)}`, node = sessionNodes.get(id); return { handle, name: node === undefined ? asleep.get(handle) ?? handle : nodeMetadataOf(node).name, joined: node !== undefined || joinedSessions.has(id), live: node !== undefined } },
+        machine, neighbours: there,
+        homeOf: handle => canvasStore.cliHomeOf(handle),
+        seat: handle => seats.get(handle),
+        runsOn: session => { const its = runs.get(session); return its && { id: its.id, name: its.name } },
+      }
+      return plainTeams().map(name => { const label = canvasStore.labelOf(name); return { name, team: canvasTeamOf(name), ...(label !== undefined ? { label } : {}), members: rosterOf(canvasStore.membersOf(name), d) } })
+    }
     registerTeamFaces(webServer, {
-      ctx, controlRoute,
-      teams: async (): Promise<Team[]> => {
-        const there = await neighbours(), own = localHandleResolver(), asleep = new Map(unloadedRows().map(({ team, name }) => [team, name])), seats = new Map(cliDeposits.seats().map(row => [row.handle, row])), runs = new Map(machineReports.sessions().flatMap(row => row.ambiguous === true ? [] : [[row.id, row.machine] as const]))
-        const d: RosterSources = {
-          sessionOf: ref => isRemoteMemberRef(ref) ? own(ref) : ref,
-          own: id => { const handle = `${config.team}/${id8(id)}`, node = sessionNodes.get(id); return { handle, name: node === undefined ? asleep.get(handle) ?? handle : nodeMetadataOf(node).name, joined: node !== undefined || joinedSessions.has(id), live: node !== undefined } },
-          machine, neighbours: there,
-          homeOf: handle => canvasStore.cliHomeOf(handle),
-          seat: handle => seats.get(handle),
-          runsOn: session => { const its = runs.get(session); return its && { id: its.id, name: its.name } },
-        }
-        return plainTeams().map(name => { const label = canvasStore.labelOf(name); return { name, team: canvasTeamOf(name), ...(label !== undefined ? { label } : {}), members: rosterOf(canvasStore.membersOf(name), d) } })
-      },
-      talk: team => talkOf(team, {
+      ctx, controlRoute, teams: teamsNow,
+      // What the owner said to some of them stands in a book of its own.
+      talk: team => [...saidBook.talk(team.name), ...talkOf(team, {
         // A look never puts a row away.
         rows: taskLedger.peek(), archived: taskLedger.archive(),
         kept: [...fromBodies(taskBodies.all()), ...team.members.flatMap(({ handle }) => fromMail(handle, cliDeposits.readMail(handle))), ...farWords.all()],
         // A book of deliveries that is damaged says so at each look; the rest is told all the same.
         delivery: task => { try { return taskLedger.deliveryFor(task) } catch { return undefined } },
-      }),
+      })],
     })
-    armedRelease = registerUserSessionFaces(webServer, { ctx, machineReports, machine: () => machine, localMachineStats, sessionMemory, dshOpen: { presetOf: sessionPresetOf, checkMemory: () => { const a = wakeCoordinator.check(''); return a.allow ? undefined : refusedWake(a.reason, a.detail) }, join: joinLocalSession }, transcriptCache, queue: waiting, resets, awaken: woken, wake: wakeForHandover, wakes, memberAccept: { get: memberAcceptState, set: (id, accepting) => { memberAccept.set(id, accepting); for (const team of superagentTeams?.all() ?? []) team.pass() } }, releasePath: join(home, 'a2a', 'user-releases.json'), ownerDelegates, warn: message => logger.warn(message), controlRoute, readJsonBody, liveSessions: ownerFaceSeats, joinedSessions: ownerFaceJoined, archived: id => archivedSessionFilter()?.(id) === true, sessionLogRoots, scanSessionLogList, nameOf: agent => nodeMetadataOf(agent as Agent).name, teamOf: agent => sessionTeamOf(agent as Agent), asleepRow: id => { const asleep = asleepOf(id), saved = storedOf(id); return asleep?.since === undefined && !asleepNow(id) ? undefined : { name: asleep?.name, team: `${config.team}/${id8(id)}`, ...(saved?.old === true ? {} : { choice: saved?.choice, goal: saved?.goal, objective: saved?.objective }) } }, heardAt: id => heardAt.get(id), asked: id => ownerAsks.of(id), answerAsk: (id, key, answers) => ownerAsks.answer(id, key, answers), folderOf, sessionName: id => { const agent = liveRoots.get(id); return agent !== undefined ? nodeMetadataOf(agent).name : (ownerSeatNames[id] ?? idleReleased.get(id)?.name ?? stored.get(id)?.name) }, clearSeatName, readStored: async () => { await readStored().catch(() => {}) }, outside, clicks, pickup: id => goalPickup?.told(id), deputyConfirm: () => config.ownerDeputyNeedsOwner, taint: id => markLineage(sessionNodes.get(id), 'relay'), ticketNotice: (id, text) => superagentTeams?.ofSession(id)?.proxyPromptNotice(id, text), prompted: (id, text) => { superagentTeams?.ofSession(id)?.notedProxyPrompt(id, text) }, roleOf: id => superagentTeams?.ofSession(id)?.roleOf(id) ?? (superagentTeams?.all().some(team => team.isObserver(id)) === true ? 'observer' : null) })
+    armedRelease = registerUserSessionFaces(webServer, { teamSay: {
+      book: saidBook, teams: teamsNow, deposited: handle => cliDeposits.get(handle) !== undefined, mailOf: handle => cliDeposits.readMail(handle), unmail: (handle, task) => cliDeposits.takeBack(handle, task),
+      homeOf: async handle => {
+        const homes = new Set((await neighbours()).flatMap(row => row.team === handle ? [row.home] : []))
+        return canvasStore.cliHomeOf(handle) ?? (homes.size === 1 ? [...homes][0] : undefined)
+      },
+      mail: async (handle, task, text) => {
+        const came = await dispatchLocalCandidate(handle, text, config.team, undefined, new AbortController().signal, true, task, config.team)
+        if (came === undefined || !came.ok) return { state: came?.acceptance === 'unknown' ? 'unsure' : 'failed', code: 'not-delivered', error: came?.error ?? 'its mailbox is not here any more' }
+        // The ledger has no row of it: whoever sees the state of this host would see there what was answered. That comes to the page's own book, and wakes nobody.
+        sidebarSends.register({ taskId: task, session: TO_SEVERAL, sender: config.team, address: config.team, to: handle, text: '' })
+        return { state: 'sent' }
+      },
+    }, ctx, machineReports, machine: () => machine, localMachineStats, sessionMemory, dshOpen: { presetOf: sessionPresetOf, checkMemory: () => { const a = wakeCoordinator.check(''); return a.allow ? undefined : refusedWake(a.reason, a.detail) }, join: joinLocalSession }, transcriptCache, queue: waiting, resets, awaken: woken, wake: wakeForHandover, wakes, memberAccept: { get: memberAcceptState, set: (id, accepting) => { memberAccept.set(id, accepting); for (const team of superagentTeams?.all() ?? []) team.pass() } }, releasePath: join(home, 'a2a', 'user-releases.json'), ownerDelegates, warn: message => logger.warn(message), controlRoute, readJsonBody, liveSessions: ownerFaceSeats, joinedSessions: ownerFaceJoined, archived: id => archivedSessionFilter()?.(id) === true, sessionLogRoots, scanSessionLogList, nameOf: agent => nodeMetadataOf(agent as Agent).name, teamOf: agent => sessionTeamOf(agent as Agent), asleepRow: id => { const asleep = asleepOf(id), saved = storedOf(id); return asleep?.since === undefined && !asleepNow(id) ? undefined : { name: asleep?.name, team: `${config.team}/${id8(id)}`, ...(saved?.old === true ? {} : { choice: saved?.choice, goal: saved?.goal, objective: saved?.objective }) } }, heardAt: id => heardAt.get(id), asked: id => ownerAsks.of(id), answerAsk: (id, key, answers) => ownerAsks.answer(id, key, answers), folderOf, sessionName: id => { const agent = liveRoots.get(id); return agent !== undefined ? nodeMetadataOf(agent).name : (ownerSeatNames[id] ?? idleReleased.get(id)?.name ?? stored.get(id)?.name) }, clearSeatName, readStored: async () => { await readStored().catch(() => {}) }, outside, clicks, pickup: id => goalPickup?.told(id), deputyConfirm: () => config.ownerDeputyNeedsOwner, taint: id => markLineage(sessionNodes.get(id), 'relay'), ticketNotice: (id, text) => superagentTeams?.ofSession(id)?.proxyPromptNotice(id, text), prompted: (id, text) => { superagentTeams?.ofSession(id)?.notedProxyPrompt(id, text) }, roleOf: id => superagentTeams?.ofSession(id)?.roleOf(id) ?? (superagentTeams?.all().some(team => team.isObserver(id)) === true ? 'observer' : null) })
     webBoundHost = peerDoor.report()?.host ?? (webServer as { host?: '127.0.0.1' | '0.0.0.0' }).host
     registerNetDoctorFaces(webServer, {
       ctx, controlRoute, verifyOriginClaim, peerKeyAdmits, keyPrecheck: peerKeyPrecheck, peerConfigured: configuredSeedCaller,
