@@ -276,6 +276,8 @@ a2a-net terminal start --team lab/canvas/report --work "$WORK" --next "$NEXT"
 
 各节点只列本机托管的终端。市场按已有的节点授权分别取清单，点开一项才向原节点读取当前一屏。完整地址作为单个查询参数交给 `URLSearchParams` 编码，团队名中的斜杠在地址内已编码。不要拆地址或自己解两次码。三个 GET 的前缀都是 `/__dsh_a2a/user`。
 
+与盘的只读接口一样，三个 GET 都可传一个合法的 `request_id` 查询参数，或用 `X-DSH-Request-Id` 请求头。查询参数优先，重复或格式错误的查询参数会被拒绝。该编号只用于查看审计，从响应头取回，不选择停机回执，也不改变可见范围。
+
 | 请求 | 成功响应 |
 |---|---|
 | `GET /terminals?team=…` | `{ items, asOf }`。省略团队时列出本机所有可见的活动终端。每项给 `team, address, host, hostName, opener, hand, openedAt, folder, next, handAway, idleMs, handIdleMs, disk, piece`。清单不读屏。 |

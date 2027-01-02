@@ -6330,7 +6330,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       // Cordis filters warn out of its default INFO buffer. Keep owner notices visible by default.
       notify: (team, usage) => logger.info('a2a: team disk capacity %s', JSON.stringify({ team, ...usage })),
       links: {
-        sign: originClaimHeaders, send: peerFetch, proof: remoteCliProof,
+        sign: originClaimHeaders, send: peerFetch, proof: remoteCliProof, secretEqual,
         linkKey: origin => config.peers.includes(origin) ? linkKeyMap.get(origin) : undefined,
         peer: async (req, rawBody) => {
           const url = String(req.headers['x-a2a-caller-url'] ?? '')

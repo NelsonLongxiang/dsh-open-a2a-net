@@ -8,6 +8,7 @@ const execute = promisify(execFile)
 const project = 'team/disk'
 const commandMs = 60_000
 class CommandTimeout extends DiskError {}
+export class CommitDeclined extends DiskError {}
 // Separate CLI processes can race a Store check on mount with a branch fork.
 // Admit one command per home on this host. The drives and edits stay concurrent.
 const admissions = new Map<string, Promise<void>>()
@@ -75,14 +76,28 @@ export class LayerFS {
     } catch (e) {
       // execFile can report its deadline as a killed child. External signals
       // and truncated replies give no reliable refusal, even with JSON on stderr.
-      const failure = e as { killed?: boolean; signal?: string; code?: string | number; stderr: string }
+      const failure = e as { killed?: boolean; signal?: string; code?: string | number; stdout?: string; stderr: string }
       if (failure.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw new DiskError('unresolved')
       if (failure.code === 'ETIMEDOUT' || (failure.killed && performance.now() - started >= commandMs)) {
         throw new CommandTimeout('unresolved')
       }
       if (failure.killed || failure.signal) throw new DiskError('unresolved')
-      let refusal: unknown
-      try { refusal = JSON.parse(failure.stderr).error } catch { /* no reliable answer */ }
+      let reply: Record<string, unknown> | undefined
+      try { reply = JSON.parse(failure.stderr) } catch { /* no reliable answer */ }
+      const refusal = reply?.error
+      // Only a synchronous refusal from the actual workspace commit is negative
+      // evidence. A later commit.get failure says nothing about publication.
+      if (args[0] === 'workspace' && args[1] === 'commit' && failure.code === 125 &&
+          failure.stdout === '' && reply && typeof reply.message === 'string' && reply.message.length &&
+          reply.detail == null && Object.keys(reply).every(k => ['error', 'message', 'fix', 'detail'].includes(k))) {
+        if (refusal === 'Capacity') throw new CommitDeclined('quota')
+        if (refusal === 'Busy') throw new CommitDeclined('busy')
+        // The pinned WinFsp service gives this reply for a known unpublished
+        // failure. A generic Unavailable, lost result or changed wording stays pending.
+        if (refusal === 'Unavailable' && reply.message === 'WinFsp service declined the requested operation') {
+          throw new CommitDeclined('unavailable')
+        }
+      }
       if (refusal === 'Busy') throw new DiskError('busy')
       if (refusal === 'Conflict' && args[1] === 'unmount' && args[3] === '--if-unchanged') throw new DiskError('dirty')
       if (refusal === 'NotFound') throw new DiskError('not-found')

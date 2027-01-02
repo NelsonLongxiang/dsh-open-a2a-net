@@ -9,6 +9,7 @@ import { browserOwnerProof } from '../superagent/host/owner-proof.ts'
 import { ownerLedger, ownerQuery, type OwnerQuery } from '../terminal/owner-view.ts'
 import { ownerReadEnabled, type Policy } from '../terminal/settings.ts'
 import type { TerminalService } from '../terminal/service.ts'
+import { newOwnerAuditRequestId, OWNER_REQUEST_ID, OWNER_REQUEST_ID_HEADER } from '../user-sessions.ts'
 import { registerFace } from './route-policy.ts'
 
 type Handler = (req: IncomingMessage, res: ServerResponse) => void
@@ -59,10 +60,18 @@ export function registerTerminalViews(server: WebServer, host: ViewHost, d: View
       }
       const proof = prove()
       if (!proof.ok) return refuse(res, proof.code)
-      const query = ownerQuery(view, new URL(req.url!, 'http://local').searchParams)
+      // This identifier belongs to the browser audit only. Never treat it as a
+      // stop receipt or pass it to the signed terminal service.
+      const params = new URL(req.url!, 'http://local').searchParams
+      const given = params.get('request_id') ?? req.headers[OWNER_REQUEST_ID_HEADER]
+      const valid = typeof given === 'string' && OWNER_REQUEST_ID.test(given) && params.getAll('request_id').length <= 1
+      const id = valid ? given : newOwnerAuditRequestId()
+      res.setHeader('X-DSH-Request-Id', id)
+      if (valid) params.delete('request_id')
+      const query = ownerQuery(view, params)
       const allowed = () => active && ownerReadEnabled(d.config) &&
         (query?.team === undefined || d.policy(query.team).on)
-      const audit = (outcome: string) => proof.commit({ action: 'terminal.' + view, outcome, ...(query?.team && { target: query.team }) })
+      const audit = (outcome: string) => proof.commit({ action: 'terminal.' + view, request_id: id, outcome, ...(query?.team && { target: query.team }) })
       if (!query || !allowed()) { audit('not-found'); return missing(res) }
       let value, unavailable = false
       try { value = await snapshot(host, d, query) }

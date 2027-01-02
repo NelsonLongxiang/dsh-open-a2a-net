@@ -18,6 +18,7 @@ export interface Links {
   sign(target: OriginClaimTarget): Record<string, string>
   send: typeof globalThis.fetch
   linkKey(origin: string): string | undefined
+  secretEqual(expected: string, presented: string): boolean
   peer(req: IncomingMessage, body: Uint8Array): Promise<OriginClaimVerdict>
   proof(handle: string, claim: Claim): Promise<RemoteCliProof | undefined>
 }
@@ -78,13 +79,17 @@ const write = (res: ServerResponse, status: number, body: string, headers?: Reco
   res.end(body)
 }
 
-export function syncHandler(file: string, links: Links, disk: DiskNode) {
+export function syncHandler(file: string, links: Links, disk: Pick<DiskNode, 'request'>) {
   return async (req: IncomingMessage, res: ServerResponse) => {
     const absent = () => write(res, 404, JSON.stringify(refused('not-found')))
     try {
       const url = String(req.headers['x-a2a-caller-url'] ?? '')
-      if (req.method !== 'POST' || forbidden(req) || !safeOrigin(url) || !links.linkKey(url)
-        || !req.headers['x-a2a-caller-sig3']) {
+      // Reject before buffering. peer() repeats the check after the body arrives
+      // so a revoked link cannot finish a request under the old configuration.
+      const keyHeader = req.headers['x-api-key']
+      const link = safeOrigin(url) ? links.linkKey(url) : undefined
+      if (req.method !== 'POST' || forbidden(req) || !link || typeof keyHeader !== 'string' ||
+        !links.secretEqual(link, keyHeader) || !req.headers['x-a2a-caller-sig3']) {
         req.resume()
         return absent()
       }

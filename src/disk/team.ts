@@ -13,7 +13,7 @@ import type { Principal } from './protocol.ts'
 import { MainDesk, type Installation } from './main.ts'
 import { MainLog, mainRef, type Anchor } from './main-log.ts'
 import { seat, type MainAuthority } from './main-roles.ts'
-import { LayerFS, type Pin, type Volume } from './layerfs.ts'
+import { CommitDeclined, LayerFS, type Pin, type Volume } from './layerfs.ts'
 
 // WinFsp can return ENOENT when enumerating an empty volume root. An actual
 // subdirectory has ordinary empty-folder semantics. Never convert ENOENT to [].
@@ -271,6 +271,14 @@ export class TeamDisk {
       return await this.#settle(intent, commit, history)
     } catch (err) {
       if (!submitted || (err instanceof DiskError && err.code === 'conflict')) throw err
+      // A confirmed refusal and a confirmed staging unmount have both reached
+      // us. No result can be published for this attempt. Preserve the proposal,
+      // the editor and its signed request receipt, freeing only our pending slot.
+      // Member saves and handoffs have separate reservation and outbox semantics.
+      if (install && err instanceof CommitDeclined) {
+        await history.finish(intent).catch(() => { throw new DiskError('unresolved', { attempt }) })
+        throw new DiskError(err.code, { attempt })
+      }
       throw new DiskError('unresolved', { last: (await history.latest(ref))?.commit, attempt })
     }
   }

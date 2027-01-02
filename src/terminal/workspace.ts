@@ -57,7 +57,7 @@ export function workspaceAccess(provider: () => TerminalWorkspaces | undefined) 
 }
 
 export type Grant = { ok: true; work: string; piece: string; openedFrom: string }
-  | { ok: false; code: 'not-found' | 'unresolved' }
+  | { ok: false; code: 'not-found' | 'unresolved' | 'quota' | 'oversize' }
 export const unresolved = (): Grant => ({ ok: false, code: 'unresolved' })
 
 /** Copy only the three public-to-the-signer fields. Never serialize a provider's error, pathname or source. */
@@ -67,7 +67,8 @@ export function privateGrant(value: unknown): Grant {
   if (ok === true && typeof work === 'string' && /^h-[a-f0-9]{32}$/.test(work)
     && typeof piece === 'string' && /^held-[a-f0-9]{15}$/.test(piece)
     && typeof openedFrom === 'string' && /^[a-f0-9]{66}$/.test(openedFrom)) return { ok, work, piece, openedFrom }
-  return ok === false && code === 'not-found' ? { ok: false, code } : unresolved()
+  if (ok === false && (code === 'not-found' || code === 'quota' || code === 'oversize')) return { ok, code }
+  return unresolved()
 }
 
 /** The ledger stores only this private equality check. The disk, not the terminal, persists the grant. */

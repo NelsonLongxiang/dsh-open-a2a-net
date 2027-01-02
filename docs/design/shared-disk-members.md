@@ -25,6 +25,29 @@
 4. 每位成员单独设置 `A2A_CLI_HOME`，使用节点的本机回环 `A2A_HOME`，有控制密钥的宿主通过环境提供 `A2A_KEY`。各自用 `init` 和 `publish` 登记。由队伍管理员把完整 handle 加入该画布队。两个人不要共用身份文件。保留在队中且仍持有原公钥的离线成员，其已存版本可供队友读取。本人发请求时须有有效寄存。
 5. 按 [CLI 说明](../../src/skill/references/cli.md#shared-disk) 操作。MCP 启动 `node /absolute/path/to/cli/a2a.mjs disk mcp`，给该进程传入同一成员的环境。参数不能指定作者、密钥、可执行文件、库或磁盘路径。只把返回的 `a2a://` 地址放进消息。`open` 返回的盘符路径仅供同机编辑。
 
+## 运行带原生依赖的 Node 项目
+
+双机接力先选只含源码、没有原生模块的工程。Windows 上从共享盘加载 `.node` 时，即使进程已经退出，盘也可能仍报 `Busy`。请把与当前 Node 和 Windows 架构匹配的依赖放在各自机器上可信的私有 NTFS 目录里。共享盘里只放源码、测试数据和项目配置。每台机器各自准备依赖，不传输本地路径。
+
+例如，已在盘外的 `D:\PrivateTrial\deps\node_modules` 备好本项目所需包时，在工作目录打开 PowerShell，仅在当前进程运行脚本期间设置模块搜索路径。下例中的 `test` 和 `native` 是示例项目已有的两个脚本。
+
+```powershell
+$previousNodePath = $env:NODE_PATH
+try {
+    $env:NODE_PATH = 'D:\PrivateTrial\deps\node_modules'
+    pnpm.cmd run test
+    if ($LASTEXITCODE -ne 0) { throw 'test failed' }
+    pnpm.cmd run native
+    if ($LASTEXITCODE -ne 0) { throw 'native failed' }
+} finally {
+    $env:NODE_PATH = $previousNodePath
+}
+```
+
+这条路径只验证了 CommonJS 的 `require('koffi')`。示例在 Node 24.24.0、pnpm 11.28.5、Koffi 3.1.1 下运行，根目录和子目录均能从盘外加载。项目内已有同名依赖时，不能假定它会用盘外版本。可用 `require.resolve('koffi')` 核对实际来源。原生 ESM 的包查找、在盘内安装依赖和依赖 `realpathSync.native` 的工具未由这次验证覆盖。
+
+脚本执行、原生模块加载、工作区登记仍可查询、工作区已关闭是四个独立结果。已确认保存的交班仍然成立。关闭报忙时请保留工作区，页面显示“已保存，盘还没收掉”。不要反复发关闭请求或强制卸载。
+
 ## 请求与回执
 
 `quotaMiB` 是主人给本机这支队伍设的软限额。默认在 192 MiB 提醒、224 MiB 暂停新开和导入、256 MiB 拒绝新增。遇到 `quota` 保留原工作区和请求号，请主人核对[本机容量、明细及释放条件](shared-disk-capacity.md)。不要靠换请求号重新提交。

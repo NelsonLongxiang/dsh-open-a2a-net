@@ -7,6 +7,7 @@ import { inspectEdit, once, trackEdit, type Admission, type PeerCall, type Reser
 import type { ChangeSet } from './changes.ts'
 import { diskNotice, Handoffs, stopHandler, type StopRef } from './handoff.ts'
 import { CloseCheck, TeamDisk } from './team.ts'
+import { recoverRecordParts } from './record-recovery.ts'
 import type { MainAuthority, OwnerInput } from './main-roles.ts'
 import { openCleanups } from './cleanup.ts'
 import { Capacity, thresholds, type CapacityScope, type DiskLocation } from './capacity.ts'
@@ -72,6 +73,7 @@ export class DiskNode {
   // Recovery runs once, before the first mutation and before this node can have any in-flight saves.
   readonly #startup = new Map<string, Promise<void>>()
   readonly #closeCheck = new CloseCheck()
+  readonly #repaired = new Set<string>()
 
   readonly capacity: Capacity
   constructor(policy: Policy, capacity = new Capacity()) {
@@ -80,6 +82,17 @@ export class DiskNode {
   }
 
   #running?: () => boolean
+
+  // Caller holds the same per-directory queue as edits and capacity checks.
+  // Inspect a pre-existing authority once, before even its first browser read.
+  async #prepare(team: string, where: Binding, admitted: () => boolean) {
+    const key = where.directory.toLowerCase()
+    if (this.#repaired.has(key)) return
+    const check = () => { if (!admitted()) missing() }
+    await recoverRecordParts(where.directory, team, check)
+    check()
+    this.#repaired.add(key)
+  }
 
   /** Installed only for the lifetime of the real host. Opening a client or
    * inspecting a receipt cannot create a background owner. */
@@ -110,18 +123,26 @@ export class DiskNode {
         }
       } finally { checking.delete(key) }
     }
-    const tick = () => {
+    const tick = (startup = false) => {
       if (!running()) return
       try {
         for (const team of teams()) {
           const where = this.#policy.binding(team)
-          if (where && existsSync(join(where.directory, 'cleanup'))) void observe(team, where).catch(() => {})
+          if (!where) continue
+          if (startup && existsSync(join(where.directory, 'team.json'))) {
+            void this.capacity.run(team, where, () => this.#prepare(team, where, () => {
+              const current = this.#policy.binding(team)
+              return running() && current?.directory === where.directory && current.executable === where.executable &&
+                current.quotaMiB === where.quotaMiB
+            })).catch(() => { /* Leave unverified links in place. Reads and admission still verify them. */ })
+          }
+          if (existsSync(join(where.directory, 'cleanup'))) void observe(team, where).catch(() => {})
         }
       } catch { /* An unreadable configuration grants no release authority. */ }
     }
     const timer = setInterval(tick, 1000)
     timer.unref()
-    tick()
+    tick(true)
     return () => {
       if (running()) this.#running = undefined
       clearInterval(timer)
@@ -262,8 +283,11 @@ export class DiskNode {
           if (!exists) await scope.allow(act === 'open' ? 'open' : 'write')
           ready = (async () => {
             if (!admitted()) missing()
-            if (exists) await (await TeamDisk.connect(args)).recover()
-            else await TeamDisk.create(args)
+            if (exists) {
+              const disk = await TeamDisk.connect(args)
+              await this.#prepare(team, binding, admitted)
+              await disk.recover()
+            } else await TeamDisk.create(args)
           })()
           this.#startup.set(directory.toLowerCase(), ready)
         }

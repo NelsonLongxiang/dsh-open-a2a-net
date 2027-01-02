@@ -127,6 +127,28 @@ describe('GET-only terminal view on the real control and owner routes', () => {
     expect(list).toHaveBeenCalledExactlyOnceWith(team)
   })
 
+  it('accepts one browser audit identifier on each read without selecting a stop receipt', async () => {
+    const f = await fixture()
+    f.opt(true)
+    f.closed()
+    const screen = vi.spyOn(TerminalService.prototype, 'ownerScreen').mockImplementationOnce(async address =>
+      ({ address, hand: actor, idleMs: 9, text: 'visible', truncated: false }))
+    for (const path of ['terminals', 'terminal/screen' + f.query, 'terminal/ledger' + f.query]) {
+      const id = randomUUID()
+      const url = path + (path.includes('?') ? '&' : '?') + 'request_id='
+      const res = await f.get(url + id)
+      expect(res.status).toBe(200)
+      expect(res.headers.get('x-dsh-request-id')).toBe(id)
+      expect(await res.text()).not.toContain(id)
+      expect(readFileSync(f.audit, 'utf8')).toContain(id)
+      await missing(await f.get(url + id + '&request_id=' + id))
+      await missing(await f.get(url + 'bad%2Fid'))
+    }
+    const header = randomUUID()
+    expect((await f.get('terminals', { ...f.owner.headers, 'x-dsh-request-id': header })).headers.get('x-dsh-request-id')).toBe(header)
+    expect(screen).toHaveBeenCalledExactlyOnceWith(f.address)
+  })
+
   it('retains history after close, audits only the view and never returns a private request ID', async () => {
     const f = await fixture()
     f.opt(true)

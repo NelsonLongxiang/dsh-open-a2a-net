@@ -32,6 +32,14 @@ function onOpen(verify: Parameters<typeof stopHandler>[3], capture: Parameters<t
 }
 
 describe('a private callback belongs to one lease and to the last verified keyboard hand', () => {
+  it('never grants the original opener a handoff even when named as the last holder', async () => {
+    const capture = vi.fn(async () => source)
+    const self = { handle: opener, publicKey: 'fixture-opener' }
+    const stopped = onOpen(async () => true, capture)
+    expect(await stopped({ ...clean, by: self, hand: self, via: 'named', nominee: opener })).toMatchObject({ code: 'not-found' })
+    expect(capture).not.toHaveBeenCalled()
+  })
+
   it('requires the specific start, even when the same opener reuses the same mounted work', async () => {
     const capture = vi.fn(async () => source)
     const remember = vi.fn(async () => {})

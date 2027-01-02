@@ -49,6 +49,8 @@ describe('shared disk signed envelopes', () => {
       deposits: { get: deposit, heldKey: (id: string) => id === peer ? 'replacement' : user.publicKey },
     }
     expect(roster(api, team, user)).toEqual([user.handle])
+    expect(roster(api, team, { ...user, home: 'http://127.0.0.1:58002' })).toBeUndefined()
+    expect(roster(api, team, { handle: peer, publicKey: 'old-key' })).toBeUndefined()
     expect(roster(api, team, { ...user, publicKey: 'changed' })).toBeUndefined()
     expect(roster(api, team, { ...user, handle: 'alice' })).toBeUndefined()
     expect(roster(api, team, { handle: peer, publicKey: 'replacement' })).toBeUndefined()

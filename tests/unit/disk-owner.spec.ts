@@ -2,13 +2,15 @@
 import { link, mkdir, truncate, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { mkdtempSync } from '../temp-dirs.ts'
 import { uri } from '../../src/disk/address.ts'
 import { currentFiles, ledger, page } from '../../src/disk/catalog.ts'
 import { empty, fingerprint } from '../../src/disk/changes.ts'
 import { History, nonce, type Intent } from '../../src/disk/history.ts'
-import { fileAt } from '../../src/disk/owner.ts'
+import { fileAt, OwnerDisks } from '../../src/disk/owner.ts'
+import { Capacity } from '../../src/disk/capacity.ts'
+import * as settings from '../../src/disk/node.ts'
 import { imageMost, preview, textMost } from '../../src/disk/preview.ts'
 import { compared, mostChanges } from '../../src/disk/publication.ts'
 import { parseDiskQuery } from '../../src/faces/user-disks.ts'
@@ -26,6 +28,42 @@ function entry(order = 1, previous: string | null = null): Intent {
   return { ...artist, order, previous, message: 'not public', attempt, branch: 'v-' + attempt,
     base: previous ?? seed, workspace: 'host:' + '5'.repeat(64), work: nonce() }
 }
+
+
+describe('OwnerDisks host and team consent', () => {
+  it('requires a per-team boolean opt-in for both the list and direct reads, and rechecks it', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'disk-consent-'))
+    const file = join(root, 'shared-disks.json')
+    const teams = { visible: { ownerRead: true }, untouched: {}, off: { ownerRead: false }, typo: { ownerRead: 'true' } }
+    const set = (on: boolean) => writeFile(file, JSON.stringify({ on, teams }))
+    const disks = new OwnerDisks(file, new Capacity())
+    await set(false)
+    expect(() => disks.session(undefined)).toThrow('not-found')
+    await set(true)
+    // Only the Windows executable binding is synthetic. These roots do not exist,
+    // so no Store can be created or opened on a Unix test runner.
+    const bind = vi.spyOn(settings, 'binding').mockImplementation((_, team) => ({
+      directory: join(root, team), executable: join(root, 'layerfs.exe'),
+    }))
+    try {
+      const access = disks.session(undefined)
+      expect(await access.read({ view: 'disks' })).toMatchObject({ items: [{ team: 'visible', state: 'empty' }] })
+      const query = { view: 'disk', section: 'versions', limit: 10 } as const
+      expect(await access.read({ ...query, team: 'visible' })).toMatchObject({ team: 'visible', incomplete: false, items: [] })
+      bind.mockClear()
+      for (const team of ['untouched', 'off', 'typo', 'another']) {
+        await expect(access.read({ ...query, team })).rejects.toThrow('not-found')
+        await expect(access.read({ view: 'disk/file', team, at: uri(team, artist, version, 'a.txt') })).rejects.toThrow('not-found')
+      }
+      expect(bind).not.toHaveBeenCalled()
+      teams.visible.ownerRead = false
+      await set(true)
+      expect(() => access.check()).toThrow('not-found')
+      await expect(access.read({ ...query, team: 'visible' })).rejects.toThrow('not-found')
+      expect(await disks.session(undefined).read({ view: 'disks' })).toMatchObject({ items: [] })
+    } finally { bind.mockRestore() }
+  })
+})
 
 describe('owner disk query is a closed selection', () => {
   it('accepts a doubly URL-encoded team and a file whose name includes a literal @ and %', () => {

@@ -244,6 +244,97 @@ describe('host custody after a confirmed save', () => {
     return { file, work, id, version, close, control }
   }
 
+
+  it('missing status after first Busy leaves an open lease and unknown draft, no cleanup receipt', async () => {
+    const d = await editor()
+    const first = world.before
+    let sawBusy = false
+    world.before = args => {
+      if (args[2] === d.id && args[1] === 'status' && sawBusy) World.fail('NotFound')
+      if (args[2] === d.id && args[1] === 'unmount') sawBusy = true
+      return first?.(args)
+    }
+    const stop = node.startCleanup(() => [team])
+    let reply
+    try { reply = await node.request(who, d.close) } finally { stop() }
+    expect(sawBusy).toBe(true)
+    expect(reply).toMatchObject({ ok: false, code: 'not-found' })
+    expect(guardedCalls()).toHaveLength(1)
+    expect(await inspectCleanup(directory)).toEqual([])
+    expect(await pendingCleanup(directory, team, d.work)).toBeUndefined()
+    expect((await new History(directory).resume(who.handle, d.work)).seen).toBe(d.version)
+    const list = await drafts(directory, null, false, new LayerFS(executable(), join(directory, 'root')))
+    expect(list.incomplete).toBe(true)
+    expect(list.entries).toContainEqual(expect.objectContaining({ item: expect.objectContaining({ source: 'workspace', state: 'unknown' }) }))
+    expect(readFileSync(d.file, 'utf8')).toBe('protected')
+    expect(guardedCalls()).toHaveLength(1)
+  })
+
+  it('missing status in custody stays queued and never detaches, later a changed stamp blocks a stale request', async () => {
+    const d = await queue()
+    const host = await disk()
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(d.job.nextAt)
+    try {
+      world.before = a => { if (a[2] === d.id && a[1] === 'status') World.fail('NotFound') }
+      await host.collect(d.job)
+      const next = await current(d.work)
+      expect(next).toMatchObject({ state: 'queued', heldBy: 'unknown', delay: 4000, confirmedAt: null })
+      clock.mockReturnValue(d.job.requestedAt + 600_002)
+      await (await disk()).collect(next)
+      expect(await inspectCleanup(directory)).toMatchObject([{ state: 'queued', overdue: true, confirmedAt: null, heldBy: 'unknown' }])
+      const again = await current(d.work)
+      clock.mockReturnValue(again.nextAt)
+      world.before = undefined
+      d.control.stamp = 'e'.repeat(168)
+      d.control.heldBy = 'none'
+      await host.collect(again)
+      expect(await inspectCleanup(directory)).toMatchObject([{ state: 'changed', confirmedAt: null }])
+      expect(readFileSync(d.file, 'utf8')).toBe('protected')
+      expect(guardedCalls()).toHaveLength(1)
+    } finally { clock.mockRestore() }
+  })
+
+  it('missing status in custody can close only after the same position is again proven and the original drive acknowledges', async () => {
+    const d = await queue()
+    const host = await disk()
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(d.job.nextAt)
+    try {
+      world.before = a => { if (a[2] === d.id && a[1] === 'status') World.fail('NotFound') }
+      await host.collect(d.job)
+      const next = await current(d.work)
+      expect(next).toMatchObject({ state: 'queued', confirmedAt: null, heldBy: 'unknown' })
+      expect(guardedCalls()).toHaveLength(1)
+      clock.mockReturnValue(next.nextAt)
+      world.before = undefined
+      d.control.heldBy = 'none'
+      d.control.answer = 'ack'
+      await host.collect(next)
+      expect(guardedCalls()).toEqual(Array(2).fill(['workspace', 'unmount', d.id, '--if-unchanged', d.control.stamp]))
+      expect(await inspectCleanup(directory)).toMatchObject([{ state: 'closed', confirmedAt: next.nextAt, version: d.version }])
+      expect(await pendingCleanup(directory, team, d.work)).toBeUndefined()
+    } finally { clock.mockRestore() }
+  })
+
+  it('NotFound from a claimed unmount leaves an unknown receipt even after a host restart', async () => {
+    const d = await queue()
+    const host = await disk()
+    d.control.heldBy = 'none'
+    d.control.answer = 'NotFound'
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(d.job.nextAt)
+    try {
+      await host.collect(d.job)
+      const after = await current(d.work)
+      expect(after).toMatchObject({ state: 'unknown', confirmedAt: null })
+      clock.mockReturnValue(d.job.requestedAt + 600_001)
+      d.control.answer = 'ack'
+      await (await disk()).collect(after)
+      expect(await inspectCleanup(directory)).toMatchObject([{ state: 'unknown', confirmedAt: null }])
+      expect(guardedCalls()).toHaveLength(2)
+      expect(readFileSync(d.file, 'utf8')).toBe('protected')
+      expect((await new History(directory).resume(who.handle, d.work)).seen).toBe(d.version)
+    } finally { clock.mockRestore() }
+  })
+
   async function queue() {
     const draft = await editor()
     const stop = node.startCleanup(() => [team])

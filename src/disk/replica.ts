@@ -8,6 +8,7 @@ import { Outbox, digest } from './outbox.ts'
 import { refused, type Action, type Principal, type Response } from './protocol.ts'
 import { indexClosedCopy, once } from './requests.ts'
 import { TeamDisk } from './team.ts'
+import { recoverRecordParts } from './record-recovery.ts'
 import { Capacity, type CapacityScope } from './capacity.ts'
 
 type Config = Binding & { authority: string; admitted(): boolean }
@@ -52,6 +53,10 @@ export class Replica {
       }
       await this.#ready.get(key)
       const disk = await TeamDisk.connect(options)
+      if (!this.#ready.has(key)) {
+        await recoverRecordParts(directory, team, () => { if (!admitted()) missing() }, authority)
+        this.#ready.set(key, Promise.resolve())
+      }
       if (action.act === 'save') {
         return await disk.withCopy(member, action.work, async path => {
           const box = await Outbox.read(directory, team, authority, who, action.work)

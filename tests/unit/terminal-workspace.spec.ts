@@ -582,6 +582,17 @@ describe('explicit disk binding, stop evidence and private receipts', () => {
       expect(h.stopped).toHaveBeenCalledOnce()
     })
 
+  it.each(['quota', 'oversize'] as const)('reports a clean stop and only the safe %s refusal', async code => {
+    const h = host()
+    await h.nominated()
+    h.stopped.mockReturnValueOnce({ ok: false, code, path: h.folder, work, note: 'private' })
+    const result = await h.call(B, 'stop', { requestId: randomUUID() })
+    expect(result).toMatchObject({ reason: 'closed' })
+    expect(result.ok && result.grant).toEqual({ ok: false, code })
+    expect(h.release).toHaveBeenCalledOnce()
+    expect(h.stopped).toHaveBeenCalledOnce()
+  })
+
   it('keeps an uncertain callback distinct from a clean terminal and recovers only the original answer', async () => {
     const h = host(), requestId = randomUUID()
     await h.nominated()

@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import type { IncomingMessage } from 'node:http'
 import { browserOwnerProof } from '../../src/superagent/host/owner-proof.ts'
 import { diskMainOwner, localOwnerId, type DiskOwnerAction } from '../../src/faces/disk-main.ts'
-import { mkdirSync, readFileSync, writeFileSync, unlinkSync, readdirSync } from 'node:fs'
+import { existsSync, linkSync, statSync, mkdirSync, readFileSync, writeFileSync, unlinkSync, readdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -12,6 +12,7 @@ import { mkdtempSync } from '../temp-dirs.ts'
 import { World } from '../fixtures/disk-cli.ts'
 import { DiskNode } from '../../src/disk/node.ts'
 import { Replica } from '../../src/disk/replica.ts'
+import { addressOf } from '../../src/terminal/protocol.ts'
 import { drafts } from '../../src/disk/drafts.ts'
 import { copyCloseIndex } from '../../src/disk/requests.ts'
 import { empty, fingerprint } from '../../src/disk/changes.ts'
@@ -147,8 +148,30 @@ describe('draft observation after retiring a guest checkout', () => {
           ...(transfer && 'inspect' in transfer ? { unseen: true } : { version: '2'.repeat(66) }) }))
       expect(answer).toMatchObject({ ok: true, version: '2'.repeat(66) })
     }
-    return { work, lease, journal, saveReceipt: journal + '.' + saveId, ticket, close, save }
+    return { work, lease, journal, saveReceipt: journal + '.' + saveId, ticket, close, save, config, path }
   }
+
+  it('never sends a second shipment if a restarted guest hears unseen after sending', async () => {
+    const { work, path, config, journal } = await checkout()
+    writeFileSync(join(path, 'note'), 'sent just once')
+    const action = { act: 'save' as const, team, requestId: randomUUID(), work }
+    let sends = 0
+    const deliver = () => new Replica().request(config, b, action, async transfer => {
+      if (transfer && 'inspect' in transfer) return { ...action, ok: true, caller: b.handle, unseen: true }
+      sends++
+      throw Error('reply lost')
+    })
+    const pending = { code: 'pending', pendingId: action.requestId, delivery: 'uncertain' }
+    expect(await deliver()).toMatchObject(pending)
+    const frozen = readFileSync(journal)
+    const part = journal + '.' + 'c'.repeat(32) + '.part'
+    linkSync(journal, part)
+    expect(await deliver()).toMatchObject(pending)
+    expect(sends).toBe(1)
+    expect(existsSync(part)).toBe(false)
+    expect(readFileSync(journal)).toEqual(frozen)
+    world.kill()
+  })
 
   it('confirms the closed guest copy after an explicit save and retains both journal and receipt', async () => {
     const edit = await checkout()
@@ -273,6 +296,283 @@ describe('draft observation after retiring a guest checkout', () => {
 })
 
 describe('team main publication', () => {
+  it('keeps the opening main version on a different member’s frozen handoff', async () => {
+    const initial = await accept((await publish(a, await write(a, 'base/base', 'original'))).proposal)
+    const opened = await open(a, 'session')
+    const lease = await node.attachTerminal(team, a, opened.work)
+    const address = addressOf(team, randomUUID())
+    let grant
+    try {
+      lease.bindTerminal(address)
+      writeFileSync(join(opened.path, 'mine'), 'handoff')
+      grant = await lease.stopped({ address, requestId: randomUUID(), opener: a.handle, work: opened.work,
+        by: b, hand: b, via: 'named', nominee: b.handle, epoch: 2, reason: 'closed' })
+    } finally { lease.release() }
+    if (!grant.ok) throw Error(grant.code)
+    if (typeof grant.work !== 'string') throw Error('missing handoff')
+    const later = await accept((await publish(a, await write(a, 'other/base', 'advanced'))).proposal)
+    const personal = await save(b, grant.work)
+    const p = await publish(b, personal)
+    expect(p).toMatchObject({ baseMain: initial.version, changeCount: 1, proposedBy: b.handle })
+    expect(await accept(p.proposal)).toMatchObject({ previous: later.version, state: 'accepted' })
+    const reader = await open(c)
+    expect(contents(reader.path, 'base')).toBe('advanced')
+    expect(contents(reader.path, 'mine')).toBe('handoff')
+    expect(contents(opened.path, 'base')).toBe('original')
+    await ok(c, 'close', { work: reader.work })
+    await save(a, opened.work)
+    expect(world.spaces.size).toBe(0)
+  })
+
+  it('keeps the original authoritative base on a remote save after main advances', async () => {
+    const initial = await accept((await publish(a, await write(a, 'base/shared', 'one'))).proposal)
+    const replica = new Replica()
+    // Two independent CLI worlds: each side creates its own main and seed.
+    const guest = new World(mkdtempSync(join(tmpdir(), 'main-guest-')))
+    const root = join(guest.base, 'guest')
+    const config = { directory: root, executable: join(root, 'layerfs.exe'), authority: digest('authority'), admitted: () => true }
+    const site = digest('guest')
+    const remote = { ...b, home: 'http://127.0.0.1:58002', site }
+    members[1] = remote
+    try {
+      const send = async (input: Record<string, unknown>) => {
+        const action = parseAction({ team, requestId: randomUUID(), ...input })!
+        io.world = guest
+        try {
+          const result = await replica.request(config, b, action, async transfer => {
+            io.world = world
+            try {
+              return await node.request(remote, action,
+                !transfer ? { site } : 'inspect' in transfer ? { site, inspect: true, fingerprint: transfer.inspect }
+                  : { site, shipment: transfer.shipment, fingerprint: digest(transfer.shipment) })
+            } finally { io.world = guest }
+          })
+          if (!result.ok) throw Error(JSON.stringify(result))
+          return result
+        } finally { io.world = world }
+      }
+      const opened = await send({ act: 'open', piece: 'remote' })
+      expect(opened.baseMain).toBe(initial.version)
+      writeFileSync(join(String(opened.path), 'guest'), 'two')
+      const later = await accept((await publish(a, await write(a, 'second/shared', 'three'))).proposal)
+      const saved = await send({ act: 'save', work: opened.work })
+      await send({ act: 'close', work: opened.work })
+      const p = await publish(remote, saved)
+      expect(p).toMatchObject({ baseMain: initial.version, changeCount: 1, proposedBy: b.handle })
+      expect(await accept(p.proposal)).toMatchObject({ previous: later.version, state: 'accepted' })
+      const reader = await open(c)
+      expect(contents(reader.path, 'shared')).toBe('three')
+      expect(contents(reader.path, 'guest')).toBe('two')
+      await ok(c, 'close', { work: reader.work })
+      expect(world.spaces.size).toBe(0)
+      expect(guest.spaces.size).toBe(0)
+    } finally { members[1] = b }
+  })
+
+  it('retires a waiting restore if main advances even along a disjoint path', async () => {
+    const initial = await accept((await publish(a, await write(a, 'one/a', '1'))).proposal)
+    const next = await accept((await publish(b, await write(b, 'two/b', '2'))).proposal)
+    const restore = await ok(c, 'restore', { version: initial.version, ifVersion: next.version })
+    await confirm(restore, next.version)
+    const current = await accept((await publish(a, await write(a, 'three/c', '3'))).proposal)
+    const before = count()
+    expect(await accept(restore.proposal)).toMatchObject({ state: 'rejected' })
+    expect((await ok(c, 'review', { view: 'history' })).currentMain).toBe(current.version)
+    expect(count()).toBe(before)
+  })
+
+  it.each(['left', 'replacement'] as const)('requires the original author at acceptance (%s)', async change => {
+    const p = await publish(a, await write(a, 'edit/f', 'draft'))
+    expect(await ask(b, 'review', { proposal: p.proposal })).toMatchObject({ code: 'not-found' })
+    const before = count()
+    const prior = members.slice()
+    try {
+      if (change === 'left') members.splice(0, 1)
+      else members[0] = { ...a, publicKey: 'new-key' }
+      expect(await ask(c, 'accept', { proposal: p.proposal })).toMatchObject({ code: 'not-found' })
+      expect((await ok(c, 'review', { view: 'history' })).revision).toBe(0)
+      expect(count()).toBe(before)
+    } finally { members.splice(0, members.length, ...prior) }
+  })
+
+  it('will not give a replaced member the old publication or holder seat', async () => {
+    const original = await write(a, 'edit/note', 'draft')
+    const replacement = { ...a, publicKey: 'replacement' }
+    const holder = { ...c, publicKey: 'new-holder' }
+    members[0] = replacement
+    try {
+      expect(await ask(replacement, 'publish', { piece: original.piece, version: original.version })).toMatchObject({ code: 'not-found' })
+    } finally { members[0] = a }
+    const p = await publish(a, original)
+    members[2] = holder
+    try {
+      expect(await ask(holder, 'accept', { proposal: p.proposal })).toMatchObject({ code: 'not-found' })
+    } finally { members[2] = c }
+    const stale: OwnerAction = { team, act: 'set-holder', expectedHolder: seat(c), revision: 2, holder: seat(b) }
+    approved = stale
+    await expect(node.decideMain(stale, approved)).rejects.toMatchObject({ code: 'conflict' })
+    expect((await accept(p.proposal)).acceptedBy).toBe(c.handle)
+  })
+
+  it('keeps a proposal pending if the selected source no longer matches its recorded tree', async () => {
+    const draft = await write(a, 'edit/item', 'frozen')
+    const p = await publish(a, draft)
+    const before = count()
+    writeFileSync(join(world.commits.get(draft.version)!.dir, 'files', 'item'), 'different')
+    expect(await ask(c, 'accept', { proposal: p.proposal })).toMatchObject({ code: 'unresolved' })
+    expect(await ok(c, 'review', { proposal: p.proposal })).toMatchObject({ state: 'pending', revision: 0 })
+    expect(count()).toBe(before)
+    expect(world.spaces.size).toBe(0)
+  })
+
+  it('does not borrow a prior acceptance when a different request loses its own receipt', async () => {
+    const p = await publish(a, await write(a, 'item/note', 'final'))
+    const original = randomUUID(), other = randomUUID()
+    const decision = await accept(p.proposal, original)
+    expect(await ask(c, 'accept', { proposal: p.proposal }, other)).toMatchObject({ code: 'conflict' })
+    for (const id of [original, other]) unlinkSync(join(directory, 'requests', digest([team, c.handle, id]) + '.json'))
+    const before = world.calls.length
+    expect(await ask(c, 'accept', { proposal: p.proposal }, other)).toMatchObject({ ok: false, code: 'unresolved' })
+    expect(await accept(p.proposal, original)).toEqual(decision)
+    expect(world.calls).toHaveLength(before)
+  })
+
+  it('preserves pending evidence if staging did not close after a rejection', async () => {
+    const p = await publish(a, await write(a, 'edit/new', 'draft'))
+    let refused = false
+    world.before = args => {
+      if (args[0] !== 'workspace') return
+      if (args[1] === 'commit') {
+        refused = true
+        throw Object.assign(Error('no space'), { code: 125, stdout: '', stderr: JSON.stringify({ error: 'Capacity', message: 'full' }) })
+      }
+      if (args[1] === 'unmount' && refused) World.fail('Busy')
+    }
+    expect(await ask(c, 'accept', { proposal: p.proposal })).toMatchObject({ code: 'unresolved' })
+    expect(refused).toBe(true)
+    expect(readdirSync(join(directory, 'main', 'pending'))).toHaveLength(1)
+    expect(world.spaces.size).toBeGreaterThan(0)
+    world.kill()
+  })
+
+  it.each(['write', 'open from'] as const)('keeps the original base when continuing a personal draft by %s', async route => {
+    const initial = await accept((await publish(b, await write(b, 'start/shared', 'original'))).proposal)
+    const own = await write(a, 'draft/mine', 'v1')
+    const later = await accept((await publish(b, await write(b, 'next/shared', 'colleague'))).proposal)
+    node = start()
+    let revised
+    if (route === 'write') {
+      revised = await write(a, 'draft/mine', 'v2', own.version)
+    } else {
+      const opened = await ok(a, 'open', { piece: 'draft', from: 'draft@' + own.version, ifVersion: own.version })
+      expect(opened).toMatchObject({ openedFrom: own.version, baseMain: initial.version })
+      expect(contents(opened.path, 'shared')).toBe('original')
+      writeFileSync(join(opened.path, 'mine'), 'v2')
+      revised = await save(a, opened.work)
+    }
+    const p = await publish(a, revised)
+    expect(p).toMatchObject({ baseMain: initial.version, changeCount: 1 })
+    expect((await ok(c, 'review', { proposal: p.proposal })).items).toEqual([{ path: 'mine', type: 'file', kind: 'added' }])
+    expect(await accept(p.proposal)).toMatchObject({ state: 'accepted', previous: later.version })
+    const latest = await open(c)
+    expect(contents(latest.path, 'shared')).toBe('colleague')
+    expect(contents(latest.path, 'mine')).toBe('v2')
+    await ok(c, 'close', { work: latest.work })
+    expect(world.spaces.size).toBe(0)
+  })
+
+  it('repairs an interrupted record installation on restart without touching unrelated partial records', async () => {
+    const p = await publish(a, await write(a, 'edit/note', 'remember'))
+    const record = join(directory, 'main', 'proposals', p.proposal + '.json')
+    const part = record + '.' + 'a'.repeat(32) + '.part'
+    const incomplete = record + '.' + 'b'.repeat(32) + '.part'
+    const original = readFileSync(record)
+    linkSync(record, part)
+    writeFileSync(incomplete, 'incomplete')
+    expect(statSync(record).nlink).toBe(2)
+    node = start()
+    expect(await ask(c, 'review')).toMatchObject({ code: 'unavailable' })
+    expect(existsSync(part)).toBe(true)
+    const stop = node.startCleanup(() => [team])
+    try {
+      expect((await ok(c, 'review')).items).toMatchObject([{ proposal: p.proposal }])
+      expect(existsSync(part)).toBe(false)
+    } finally { stop() }
+    const read = await open(b)
+    await ok(b, 'close', { work: read.work })
+    expect(existsSync(part)).toBe(false)
+    expect(readFileSync(incomplete, 'utf8')).toBe('incomplete')
+    expect(readFileSync(record)).toEqual(original)
+    expect(statSync(record).nlink).toBe(1)
+    expect((await ok(c, 'review')).items).toMatchObject([{ proposal: p.proposal }])
+    expect(await accept(p.proposal)).toMatchObject({ state: 'accepted' })
+    expect(count()).toBe(2)
+  })
+
+  it.each(['external', 'third link', 'unrecognised'] as const)('keeps the hard link guard for %s', async kind => {
+    const p = await publish(a, await write(a, 'edit/note', 'remember'))
+    const record = join(directory, 'main', 'proposals', p.proposal + '.json')
+    const other = kind === 'external' ? join(world.base, 'other') : record + '.' + (kind === 'unrecognised' ? 'bogus' : 'f'.repeat(32)) + '.part'
+    linkSync(record, other)
+    if (kind === 'third link') linkSync(record, join(world.base, 'third'))
+    node = start()
+    expect(await ask(b, 'open', { piece: 'independent' })).toMatchObject({ ok: false, code: 'unavailable' })
+    expect(readFileSync(record)).toEqual(readFileSync(other))
+    expect(statSync(record).nlink).toBe(kind === 'third link' ? 3 : 2)
+    expect(count()).toBe(1)
+  })
+
+  it.each([
+    ['Capacity', 'no space', 'quota'],
+    ['Busy', 'disk busy', 'busy'],
+    ['Unavailable', 'WinFsp service declined the requested operation', 'unavailable'],
+  ])('settles an explicit %s refusal without publishing or blocking the team', async (error, message, code) => {
+    const p = await publish(a, await write(a, 'patch/left', 'one'))
+    const q = await publish(b, await write(b, 'edit/right', 'two'))
+    const id = randomUUID()
+    world.before = args => {
+      if (args[0] === 'workspace' && args[1] === 'commit') {
+        throw Object.assign(Error('declined'), { code: 125, stderr: JSON.stringify({ error, message }), stdout: '' })
+      }
+    }
+    expect(await ask(c, 'accept', { proposal: p.proposal }, id)).toMatchObject({ ok: false, code })
+    world.before = undefined
+    expect(readdirSync(join(directory, 'main', 'pending'))).toEqual([])
+    const before = count()
+    node = start()
+    expect(await ask(c, 'accept', { proposal: p.proposal }, id)).toMatchObject({ ok: false, code })
+    expect(count()).toBe(before)
+    expect((await ok(c, 'review', { view: 'history' })).revision).toBe(0)
+    expect(await accept(q.proposal)).toMatchObject({ state: 'accepted', previous: q.baseMain })
+    expect(await ok(c, 'reject', { proposal: p.proposal, reason: 'hold this draft' })).toMatchObject({ state: 'rejected' })
+    expect(count()).toBe(before + 1)
+    expect(world.spaces.size).toBe(0)
+  })
+
+  it.each(['Unknown', 'NotFound', 'Unavailable', 'truncated', 'signalled', 'lookup'] as const)(
+    'keeps ambiguous %s pending across restart without another Commit', async fault => {
+      const p = await publish(a, await write(a, 'piece/file', 'preserve'))
+      world.before = args => {
+        if (args[0] === 'workspace' && args[1] === 'commit') {
+          if (fault === 'lookup') return
+          throw Object.assign(Error('not proven'), {
+            code: 125, stdout: '', signal: fault === 'signalled' ? 'SIGTERM' : undefined,
+            stderr: fault === 'truncated' ? '{"error":"Busy"' : JSON.stringify({
+              error: fault === 'signalled' ? 'Capacity' : fault, message: 'unconfirmed',
+            }),
+          })
+        }
+        if (fault === 'lookup' && args[0] === 'commit' && args[1] === 'get') World.fail('Busy')
+      }
+      expect(await ask(c, 'accept', { proposal: p.proposal })).toMatchObject({ code: 'unresolved' })
+      expect(readdirSync(join(directory, 'main', 'pending'))).toHaveLength(1)
+      const before = count()
+      node = start()
+      expect(await ask(c, 'reject', { proposal: p.proposal, reason: 'later' })).toMatchObject({ code: 'unresolved' })
+      expect(readdirSync(join(directory, 'main', 'pending'))).toHaveLength(1)
+      expect(count()).toBe(before)
+    })
+
   it('accepts disjoint edits, preserves the other commit on a fresh open and replays only the receipt', async () => {
     const aa = await open(a), bb = await open(b)
     expect(aa.baseMain).toBe(bb.openedFrom)
