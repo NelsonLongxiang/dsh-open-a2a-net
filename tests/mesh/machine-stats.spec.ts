@@ -16,6 +16,7 @@ beforeEach(() => { vi.stubGlobal('WebSocket', function throwOnSocket() { throw n
 const open: Array<() => Promise<unknown>> = []
 afterEach(async () => { vi.useRealTimers(); vi.unstubAllGlobals(); for (const close of open.splice(0).reverse()) await close() })
 
+const PACKAGE = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { version: string }
 const T0 = Date.now()
 const MIN = 60_000
 const WIN_ID = 'aa11bb22cc33'
@@ -110,6 +111,8 @@ describe('machineStats & per-session memory over HTTP', () => {
         at: T0 - 2 * MIN,
         cpu: { pct: 22.4, cores: 16, minutes: 15 },
         memory: { usedMiB: 14200, totalMiB: 32768 },
+        // What the host runs is not for a reporter to say.
+        versions: { host: '0.0.1', reporter: '0.8.50' },
       },
       sessions: [
         { id: 'claude-code:11111111-1111-4111-8111-111111111111', name: 'cc-1', harness: 'claude-code', state: 'idle', memory: { mib: 420, how: 'measured' } },
@@ -170,9 +173,11 @@ describe('machineStats & per-session memory over HTTP', () => {
           heapLimitMiB: expect.any(Number),
           wakeLineMiB: expect.any(Number),
         })
+        expect(own?.versions).toEqual({ host: PACKAGE.version })
       }
     }, { timeout: 5_000 })
 
+    // The one in WSL names no version, so none is told for the two.
     const winEntry = gotReader.machineStats.find((m: any) => m.id === WIN_ID)
     expect(winEntry).toEqual({
       id: WIN_ID,
@@ -265,5 +270,6 @@ describe('machineStats & per-session memory over HTTP', () => {
     const entry = got.machineStats.find((m: any) => m.id === 'aabbccddeeff')
     expect(entry).toBeDefined()
     expect(entry.system).toBe(sentPayload.stats.system)
+    expect(entry.versions).toEqual({ reporter: PACKAGE.version })
   })
 })
