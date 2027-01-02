@@ -37,7 +37,7 @@ export interface HeldDeps {
   readonly warn?: (message: string) => void
   readonly auditRefusal: (proof: DeferredOwnerProof, action: string, target: unknown, requestId: string, code: string) => void
 }
-interface ReqIds { readonly auditRequestId: string; readonly clientRequestId?: string }
+export interface ReqIds { readonly auditRequestId: string; readonly clientRequestId?: string }
 
 const SILENT_NEXT = 'send the same again with the same request_id: what was done already is not done twice'
 

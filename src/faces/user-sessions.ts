@@ -18,7 +18,7 @@ import { dshEventsPage, dshLast, dshShift, readEventsPage, readsOn, standing, ty
 import { ANSWER_BODY_MAX_BYTES, askedFor, MachineAsks } from '../machine-asks.ts'
 import { AWAY_BYTES_MOST, lookAway, openAway, type Away } from '../machine-files.ts'
 import { dshOpenInfo, type DshOpenDeps } from '../dsh-open.ts'
-import { heldAnswer, heldAsks, heldLets, heldModel, heldModels, heldOpen, heldRecall, heldRename, heldStop, type HeldDeps, type HeldOutcome } from '../held-session-control.ts'
+import { heldAnswer, heldAsks, heldLets, heldModel, heldModels, heldOpen, heldRecall, heldRename, heldStop, type HeldDeps, type HeldOutcome, type ReqIds } from '../held-session-control.ts'
 import { sayInWindow, SayFlights } from '../machine-say.ts'
 import { IMAGE_MAX_BYTES, SessionImages } from '../session-images.ts'
 import { OwnerReleases, releaseFile, RELEASE_POLL_MS } from '../user-session-release.ts'
@@ -38,6 +38,7 @@ import { sessionTemplates } from '../session-templates.ts'
 import { scheduleRow, USER_SCHEDULES_MAX, type OwnerScheduleRow } from '../user-schedules.ts'
 import { thrown } from '../unattended.ts'
 import { registerFace } from './route-policy.ts'
+import { registerTeamSayFaces, type TeamSayHost } from './team-say.ts'
 import { readMachineReport, REPORT_BODY_MAX_BYTES, REPORTED_ID_SHAPE, reporterOf, SAID_MAX, type MachineReports, type OwnerMatter } from '../machine-reports.ts'
 import type { Machine } from '../machine.ts'
 import { mergeMachineStats, type MachineStatsEntry, type SessionMemory } from '../machine-stats.ts'
@@ -52,6 +53,8 @@ type Body = { readonly id?: unknown; readonly name?: unknown; readonly action?: 
 const LISTEN_MS = 100, LOG_MS = 250
 
 export interface UserSessionFaceDeps {
+  /** The teams of this host, and the mailboxes of their members, for what is said to several of them. */
+  readonly teamSay?: TeamSayHost
   readonly ctx: Context
   readonly controlRoute: (handler: (req: IncomingMessage, res: ServerResponse) => void) => (req: IncomingMessage, res: ServerResponse) => void
   readonly readJsonBody: (req: IncomingMessage, res: ServerResponse, use: (body: Body) => void, maxBytes?: number, asWritten?: boolean) => void
@@ -467,6 +470,11 @@ function unlessRead(req: IncomingMessage, res: ServerResponse, proof: DeferredOw
   res.once('finish', () => { if (!read) auditRefusal(proof, action, undefined, requestId, res.statusCode === 413 ? 'body-too-large' : res.statusCode === 500 ? 'deliver-failed' : [401, 403, 503].includes(res.statusCode) ? 'owner-proof' : 'bad-body') })
   return () => { read = true }
 }
+
+/** What was said under `fields` stands under in the audit. */
+const promptAction = ({ id, mode }: Record<string, unknown>): string => isReported(id) ? 'prompt-window' : mode === 'queue' || mode === 'steer' || mode === 'trigger' ? `prompt-${mode}` : 'prompt'
+/** What came of saying one thing to one session. `auditId`: the number it has in the audit; `unsure`: it did not go well, and yet the session may have the words. */
+interface OneSaid { readonly status: number; readonly response: object; readonly auditId: string; readonly auditRefused?: true; readonly unsure?: true }
 
 const NO_REQUEST_ID = { status: 400, response: { ok: false, code: 'request-id', error: 'request_id must be 1 to 64 of letters, digits, . _ : -' } }
 /** @param asleep - why the session is not loaded. */
@@ -967,6 +975,13 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
     }),
   }), 'a2a: user session lets route')
 
+  const recallHere = (waits: QueueDeps, proof: DeferredOwnerProof, { id, said, speaker }: Record<string, unknown>, asked: ReqIds, commit: (fields: Readonly<Record<string, unknown>>) => boolean) => recallOwnerWords(waits, recallIdem, {
+    id, said, speaker, requestId: asked.clientRequestId, auditRequestId: asked.auditRequestId,
+    delegate: proof.delegate ?? { id: null, name: 'browser-owner' }, scope: proof.scope, onBehalfOf: proof.onBehalfOf,
+    archived: d.archived,
+    logPath: id => findSessionLogPath(d.sessionLogRoots(), id),
+  }, commit)
+
   d.ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/user/session/asks',
@@ -990,7 +1005,6 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       if (req.method !== 'POST') { sendJson(res, 405, { ok: false, code: 'method', error: 'POST only' }); return }
       const proof = prove(req, res); if (proof === undefined) return
       const read = unlessRead(req, res, proof, 'recall')
-      const delegate = proof.delegate ?? { id: null, name: 'browser-owner' }
       d.readJsonBody(req, res, async body => {
         read()
         const f = body as Record<string, unknown>, asked = resolveRequestIdForAction(f.request_id, req.headers[OWNER_REQUEST_ID_HEADER])
@@ -1000,12 +1014,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
         let begun = false
         const done = queue === undefined
           ? { status: 409, response: { ok: false, code: 'no-recall', why: 'no-entry', error: 'this host does not show what waits for a session' } }
-          : await recallOwnerWords(queue, recallIdem, {
-              id: f.id, said: f.said, speaker: f.speaker, requestId: asked.clientRequestId, auditRequestId: asked.auditRequestId,
-              delegate, scope: proof.scope, onBehalfOf: proof.onBehalfOf,
-              archived: d.archived,
-              logPath: id => findSessionLogPath(d.sessionLogRoots(), id),
-            }, fields => { begun = true; return proof.commit(fields) })
+          : await recallHere(queue, proof, f, asked, fields => { begun = true; return proof.commit(fields) })
         answer(res, proof, 'recall', f.id, done, asked.auditRequestId, begun)
       }, 10_000)
     }),
@@ -1222,6 +1231,38 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
     }),
   }), 'a2a: user session image upload route')
 
+  /** Says one thing to one session, of this host or of another machine, for whoever `proof` proves: the owner's page does, and so does what is said to several of a team. */
+  const sayOne = async (proof: DeferredOwnerProof, fields: Record<string, unknown>, reqId: ReqIds, asleep?: NotWoken): Promise<OneSaid> => {
+    const window = isReported(fields.id), action = promptAction(fields), auditId = reqId.auditRequestId
+    const refused = (out: { readonly status: number; readonly code: string }, response: object = out): OneSaid => { auditRefusal(proof, action, fields.id, auditId, out.code); return { status: out.status, response, auditId } }
+    const words = {
+      id: fields.id, mode: fields.mode, text: fields.text, images: fields.images, requestId: reqId.clientRequestId, speaker: fields.speaker, timeZone: fields.time_zone,
+      callerTaint: '', delegate: proof.delegate ?? { id: null, name: 'browser-owner' }, scope: proof.scope, onBehalfOf: proof.onBehalfOf,
+    }
+    if (window) {
+      let begun = false
+      const done = await sayInWindow({
+        row: id => d.machineReports?.sessions().find(row => row.id === id), hears: reporter => asks.hears(reporter, 'say'), ask: (reporter, id, said, ms) => asks.ask(reporter, id, said, 'say', ms),
+        commit: line => { begun = true; return proof.commit(line) },
+        images: sessionImages, flights: sayFlights,
+      }, { ...words, id: fields.id as string, browser: fields.browser })
+      if (!begun && done.status >= 400) auditRefusal(proof, action, fields.id, auditId, String(done.response.code))
+      return { ...done, auditId }
+    }
+    const store = attachments(), prepared = prepareOwnerPrompt(store === undefined ? hostDeps : { ...hostDeps, promptImages: { images: sessionImages, store, lines: imageLines } }, words)
+    if (!prepared.ok) return refused(prepared, withWhy(prepared, asleep))
+    if (prepared.replay !== undefined) return { status: 200, response: prepared.replay, auditId }
+    if (fields.images !== undefined) {
+      const noVision = await modelImageRefusal(fields.id as string)
+      if (noVision !== undefined) return refused(noVision)
+    }
+    if (!proof.commit(prepared.audit)) return { status: 503, response: {}, auditId, auditRefused: true }
+    const done = prepared.run === undefined ? prepared.deliver() : await prepared.run(), sentId = String(prepared.audit.request_id)
+    if (done.ok) return { status: 200, response: done.response, auditId: sentId }
+    proof.commit({ ...prepared.audit, phase: 'delivery-failed', outcome: 'delivery-failed', code: done.code })
+    return { status: done.status, response: done, auditId: sentId, ...(done.status >= 500 ? { unsure: true } : {}) }
+  }
+
   d.ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/user/session/prompt',
@@ -1233,53 +1274,33 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       readSeatBody(req, res, async (body, asleep) => {
         read()
         const fields = body as Record<string, unknown>
-        const window = isReported(fields.id), action = window ? 'prompt-window' : fields.mode === 'queue' ? 'prompt-queue' : fields.mode === 'steer' ? 'prompt-steer' : fields.mode === 'trigger' ? 'prompt-trigger' : 'prompt'
         const reqId = resolveRequestIdForAction(fields.request_id, req.headers[OWNER_REQUEST_ID_HEADER])
         if (!reqId.ok) {
-          auditRefusal(proof, action, fields.id, reqId.auditRequestId, 'request-id')
+          auditRefusal(proof, promptAction(fields), fields.id, reqId.auditRequestId, 'request-id')
           sendJson(res, 400, { ok: false, code: 'request-id', error: 'request_id must be 1 to 64 of letters, digits, . _ : -' }, { 'X-DSH-Request-Id': reqId.auditRequestId })
           return
         }
-        const words = {
-          id: fields.id, mode: fields.mode, text: fields.text, images: fields.images, requestId: reqId.clientRequestId, speaker: fields.speaker, timeZone: fields.time_zone,
-          callerTaint: '', delegate: proof.delegate ?? { id: null, name: 'browser-owner' }, scope: proof.scope, onBehalfOf: proof.onBehalfOf,
-        }
-        if (window) {
-          let begun = false
-          const done = await sayInWindow({
-            row: id => d.machineReports?.sessions().find(row => row.id === id), hears: reporter => asks.hears(reporter, 'say'), ask: (reporter, id, said, ms) => asks.ask(reporter, id, said, 'say', ms),
-            commit: line => { begun = true; return proof.commit(line) },
-            images: sessionImages, flights: sayFlights,
-          }, { ...words, id: fields.id as string, requestId: reqId.clientRequestId, browser: fields.browser, images: fields.images })
-          answer(res, proof, action, fields.id, done, reqId.auditRequestId, begun)
-          return
-        }
-        const store = attachments(), prepared = prepareOwnerPrompt(store === undefined ? hostDeps : { ...hostDeps, promptImages: { images: sessionImages, store, lines: imageLines } }, words)
-        if (!prepared.ok) {
-          auditRefusal(proof, action, fields.id, reqId.auditRequestId, prepared.code)
-          sendJson(res, prepared.status, withWhy(prepared, asleep), { 'X-DSH-Request-Id': reqId.auditRequestId })
-          return
-        }
-        if (prepared.replay !== undefined) { sendJson(res, 200, prepared.replay, { 'X-DSH-Request-Id': reqId.auditRequestId }); return }
-        if (fields.images !== undefined) {
-          const noVision = await modelImageRefusal(fields.id as string)
-          if (noVision !== undefined) {
-            auditRefusal(proof, action, fields.id, reqId.auditRequestId, noVision.code)
-            sendJson(res, noVision.status, noVision, { 'X-DSH-Request-Id': reqId.auditRequestId })
-            return
-          }
-        }
-        if (!proof.commit(prepared.audit)) { auditRefused(res); return }
-        const done = prepared.run === undefined ? prepared.deliver() : await prepared.run()
-        if (!done.ok) {
-          proof.commit({ ...prepared.audit, phase: 'delivery-failed', outcome: 'delivery-failed', code: done.code })
-          sendJson(res, done.status, done, { 'X-DSH-Request-Id': String(prepared.audit.request_id) })
-          return
-        }
-        sendJson(res, 200, done.response, { 'X-DSH-Request-Id': String(prepared.audit.request_id) })
+        const said = await sayOne(proof, fields, reqId, asleep)
+        if (said.auditRefused === true) auditRefused(res); else sendJson(res, said.status, said.response, { 'X-DSH-Request-Id': said.auditId })
       }, OWNER_PROMPT_BODY_MAX_BYTES, body => !isReported(body.id))
     }),
   }), 'a2a: user session prompt route')
+
+  if (d.teamSay !== undefined) registerTeamSayFaces(webServer, {
+    ...d.teamSay, ctx: d.ctx, controlRoute: d.controlRoute, readJsonBody: d.readJsonBody,
+    speaks: id => { const row = d.machineReports?.sessions().find(one => one.id === id); return row !== undefined && !row.ambiguous && row.mute === undefined },
+    say: async (proof, fields, asked, still) => {
+      const id = String(fields.id), asleep = isReported(id) ? undefined : await d.awaken?.(id)
+      // That may take half a minute: whoever asked is proved again, as for a single session.
+      return still() ? await sayOne(proof, fields, asked, asleep) : { status: 403, response: { code: 'owner-proof', error: 'the right to speak ended before this one was told' } }
+    },
+    page: async (id, before) => { const page = await eventsOf(id, { limit: TRANSCRIPT_MAX_LIMIT, chars: 1, ...(before === undefined ? {} : { before }) }); return 'code' in page ? undefined : page },
+    recall: async (proof, fields, asked) => {
+      if (isReported(fields.id)) return await heldRecall(heldDeps, proof, fields, asked)
+      await d.resets?.over(String(fields.id))
+      return queue === undefined ? { status: 409, response: { ok: false, code: 'no-recall' } } : await recallHere(queue, proof, fields, asked, line => proof.commit(line))
+    },
+  })
 
   d.ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
