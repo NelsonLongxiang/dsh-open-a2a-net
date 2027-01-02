@@ -4027,11 +4027,38 @@ export function apply(ctx: Context, bootConfig: Config): void {
     const { [id]: _removed, ...rest } = ownerSeatNames
     try {
       const out = writeSeatNames(rest)
-      if (!out.ok) logger.warn(`a2a: session ${id} renamed, but clearing its seatName failed: ${out.error}`)
+      if (!out.ok) logger.warn(`a2a: clearing seatName for session ${id} failed: ${out.error}`)
     } catch (error) {
-      logger.warn(`a2a: session ${id} renamed, but clearing its seatName failed: ${error instanceof Error ? error.message : String(error)}`)
+      logger.warn(`a2a: clearing seatName for session ${id} failed: ${error instanceof Error ? error.message : String(error)}`)
     }
   }
+  // DSH 0.4 permanent session deletion (`workspace/session-deleted`, `{ sessionIds }`):
+  // `agent/disposed` already drops `liveRoots`, `joinedSessions.onChange` reconciles `nodeBinder`,
+  // and the periodic sweep clears `idleReleased`/`kept`/`keptRecalled`/`droppedAt`/`openInPageAt`/`stored`
+  // once the session leaves `joinedSessions`. Here we only remove state that does not self-clean
+  // (canvas membership, join intent, mounted node if still present, persisted goal pickup, and seatName).
+  const onSessionDeleted = ctx.on.bind(ctx) as (name: 'workspace/session-deleted', handler: (payload: { readonly sessionIds?: readonly unknown[] } | undefined) => void) => unknown
+  onSessionDeleted('workspace/session-deleted', payload => {
+    const rawIds = payload?.sessionIds
+    if (!Array.isArray(rawIds) || rawIds.length === 0) return
+    for (const rawId of rawIds) {
+      let id: string
+      try { id = typeof rawId === 'string' ? rawId : String(rawId ?? '') } catch (error) { logger.warn(`a2a: invalid deleted session id skipped: ${String(error)}`); continue }
+      if (id === '') continue
+      const wasTracked = joinedSessions.has(id) || sessionNodes.has(id)
+      if (wasTracked) {
+        try { revokeCanvasMember(id, 'leave') } catch (error) { logger.warn(`a2a: canvas cleanup on deleted session ${id8(id)} failed: ${String(error)}`) }
+        try { joinedSessions.remove(id) } catch (error) { logger.warn(`a2a: join removal on deleted session ${id8(id)} failed: ${String(error)}`) }
+      }
+      sessionNodes.delete(id)
+      try { goalPickup?.forget(id, true) } catch (error) { logger.warn(`a2a: goal pickup cleanup on deleted session ${id8(id)} failed: ${String(error)}`) }
+      clearSeatName(id)
+      if (wasTracked) {
+        recordTeamAudit('leave', `deleted session pruned from join surface: ${id8(id)}`, id, true)
+        logger.info(`a2a: deleted session ${id8(id)} left the node network`)
+      }
+    }
+  })
   if (superagentTeams !== undefined) staffing = createStaffing({ hostId: () => `${config.team}@${ownCanvasFingerprint}`, path: join(home, 'a2a', 'superagent', 'staffing.json'), teams: superagentTeams, canvasStore, canvasNameReserved,
     sessionValid: id => joinedSessions.has(id) && archivedSessionFilter()?.(id) !== true, presetOf: sessionPresetOf, memberForWrite: (id, peer) => canvasMemberForWrite(id, peer), cliHomeForAdd, cliDeposited: h => cliDeposits.directoryRows().some(row => row.team === h), a2aHome: home, a2aConfig: config as unknown as Record<string, unknown>, sessionOps: { join: joinLocalSession, leave: id => { let staged: ReturnType<JoinedSessions['prepareRemove']> | undefined; let canvasRollback: ReturnType<CanvasStore['captureRevokeRollback']> | undefined; let canvasRevoked = false; try { syncJoinedFromDisk(); staged = joinedSessions.prepareRemove(id); canvasRollback = canvasStore.captureRevokeRollback(); canvasRevoked = revokeCanvasMember(id, 'leave'); staged.commit(); sessionNodes.delete(id); return true } catch { staged?.abort(); if (canvasRevoked && canvasRollback !== undefined) { try { canvasStore.restoreRevokeRollback(canvasRollback) } catch (rollbackError) { logger.warn(`a2a: sessionOps leave rollback of canvas store failed for ${id}: ${String(rollbackError)}`) } } return false } }, joined: id => joinedSessions.has(id) }, seatNames: { read: () => ownerSeatNames, write: writeSeatNames },
     sessionTitles: { awaken, read: id => { const title = titleOf(id)?.title; return { live: titleOf(id) !== undefined, ...(title !== undefined ? { title } : {}) } }, rename: (id, title) => { const agent = liveRoots.get(id), titles = ctx.get('sessionTitle'); if (agent === undefined || titles === undefined) return { ok: false, error: `no live local session ${id} or no session-title service` }; try { return { ok: true, title: titles.rename(agent.session, title).title } } catch (error) { return { ok: false, error: error instanceof Error ? error.message : String(error) } } }, reset: async id => { const agent = liveRoots.get(id), titles = ctx.get('sessionTitle'); if (agent === undefined || titles === undefined) return false; try { await titles.refresh(agent.session) } catch { return false } return titles.get(agent.session)?.source.kind !== 'user' }, available: () => ctx.get('sessionTitle') !== undefined },
