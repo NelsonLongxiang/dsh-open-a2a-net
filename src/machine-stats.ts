@@ -1,7 +1,7 @@
 /**
  * Lightweight 15-minute machine resource & per-session memory sampling and merging (TASK-198).
  *
- * Privacy boundary: only numeric usage figures, OS kind, opaque machine/home/group ids, and bare process
+ * Privacy boundary: only numeric usage figures, OS kind, versions of this package, opaque machine/home/group ids, and bare process
  * names (never command lines, environment variables, or filesystem paths) are read, kept, or transmitted.
  * @module @nelsonlongxiang/dsh-open-a2a-net/machine-stats
  */
@@ -22,6 +22,7 @@ const HOME_KEY = /^[0-9a-f]{12}$/
 const GROUP_KEY = /^[a-z0-9][a-z0-9:_-]{0,63}$/i
 const SYSTEMS: ReadonlySet<unknown> = new Set<MachineSystem>(['windows', 'mac', 'linux', 'wsl'])
 const HOWS: ReadonlySet<unknown> = new Set<SessionMemoryHow>(['measured', 'shared', 'estimate'])
+const VERSION = /^\d+\.\d+\.\d+(-[0-9a-z.-]+)?$/i
 const HOSTS_MAX = 16
 const MAX_MIB = 16 * 1024 * 1024
 
@@ -47,12 +48,19 @@ export interface MachineHostStats {
   readonly wakeLineMiB: number
 }
 
+/** The versions of this package that run on a machine: as the plugin of its DSH, and as the program that reports its sessions (`a2a-net user report`). Each is put in place by itself. */
+export interface MachineVersions {
+  readonly host?: string
+  readonly reporter?: string
+}
+
 export interface MachineStatsReport {
   readonly system: MachineSystem
   readonly at: number
   readonly cpu?: MachineCpuStats
   readonly memory?: MachineMemoryStats
   readonly hosts?: readonly MachineHostStats[]
+  readonly versions?: MachineVersions | undefined
 }
 
 export interface MachineStatsEntry extends MachineStatsReport {
@@ -124,6 +132,16 @@ function readHostStats(value: unknown): MachineHostStats | undefined {
   }
 }
 
+function readVersions(value: unknown): MachineVersions | undefined {
+  if (!isObj(value)) return undefined
+  const read = (one: unknown): string | undefined => typeof one === 'string' && one.length <= 40 && VERSION.test(one) ? one : undefined
+  const host = read(value.host), reporter = read(value.reporter)
+  return host === undefined && reporter === undefined ? undefined : { ...(host !== undefined ? { host } : {}), ...(reporter !== undefined ? { reporter } : {}) }
+}
+
+/** Of two that run on one machine the one further behind: that is the one still to be changed. `-hotfix.N` comes after the version it mends; other endings are not released. */
+const older = (a: string | undefined, b: string | undefined): string | undefined => a === undefined || (b !== undefined && b.localeCompare(a, 'en', { numeric: true }) < 0) ? b : a
+
 /**
  * Strict validation/sanitization of a machine's `stats` block.
  * Strips unknown fields (paths/cmdlines/env) and enforces the WSL invariant (never `cpu` or `memory` on `system: 'wsl'`).
@@ -147,12 +165,14 @@ export function readMachineStatsReport(value: unknown): MachineStatsReport | und
     }
     if (list.length > 0) hosts = list
   }
+  const versions = readVersions(value.versions)
   return {
     system,
     at: value.at,
     ...(cpu !== undefined ? { cpu } : {}),
     ...(memory !== undefined ? { memory } : {}),
     ...(hosts !== undefined ? { hosts } : {}),
+    ...(versions !== undefined ? { versions } : {}),
   }
 }
 
@@ -161,6 +181,7 @@ export function readMachineStatsReport(value: unknown): MachineStatsReport | und
  * - `system: 'wsl'` never contributes `cpu` or `memory` (only `hosts`).
  * - Multiple sources for one machine combine `hosts` by `home` (newest `at` wins per home), take newest non-WSL `cpu` & `memory`,
  *   prefer non-WSL `system` over `'wsl'`, and keep the newest `at` without rewriting stale (>40m) timestamps.
+ * - Of several reporters on one machine `versions.reporter` is the one furthest behind, and absent when one of them names none.
  */
 export function mergeMachineStats(entries: readonly MachineStatsEntry[]): MachineStatsEntry[] {
   interface Bucket {
@@ -176,6 +197,8 @@ export function mergeMachineStats(entries: readonly MachineStatsEntry[]): Machin
     memory?: MachineMemoryStats
     memoryAt: number
     hosts: Map<string, { readonly host: MachineHostStats; readonly at: number }>
+    /** What each of its programs says of its version: the host, or a reporter. */
+    said: { readonly at: number; readonly versions: MachineVersions | undefined }[]
   }
   const byId = new Map<string, Bucket>()
   for (const raw of entries) {
@@ -195,6 +218,7 @@ export function mergeMachineStats(entries: readonly MachineStatsEntry[]): Machin
         cpuAt: -1,
         memoryAt: -1,
         hosts: new Map(),
+        said: [],
       }
       byId.set(raw.id, bucket)
     }
@@ -217,6 +241,7 @@ export function mergeMachineStats(entries: readonly MachineStatsEntry[]): Machin
       bucket.memory = clean.memory
       bucket.memoryAt = clean.at
     }
+    bucket.said.push({ at: clean.at, versions: clean.versions })
     for (const h of clean.hosts ?? []) {
       const prev = bucket.hosts.get(h.home)
       if (prev === undefined || clean.at >= prev.at) bucket.hosts.set(h.home, { host: h, at: clean.at })
@@ -224,6 +249,9 @@ export function mergeMachineStats(entries: readonly MachineStatsEntry[]): Machin
   }
   return [...byId.values()].map(b => {
     const hosts = [...b.hosts.values()].map(v => v.host).sort((a, c) => (a.home < c.home ? -1 : a.home > c.home ? 1 : 0))
+    // One that stopped long ago runs no more. A reporter that says none is older than all that do: then none is told, not the newer one's.
+    const runs = b.said.filter(one => b.at - one.at <= MACHINE_STATS_STALE_MS).map(one => one.versions), reporters = runs.filter(one => one?.host === undefined).map(one => one?.reporter)
+    const versions = readVersions({ host: runs.map(one => one?.host).reduce(older, undefined), reporter: reporters.includes(undefined) ? undefined : reporters.reduce(older, undefined) })
     return {
       id: b.id,
       name: b.name,
@@ -232,6 +260,7 @@ export function mergeMachineStats(entries: readonly MachineStatsEntry[]): Machin
       ...(b.cpu !== undefined ? { cpu: b.cpu } : {}),
       ...(b.memory !== undefined ? { memory: b.memory } : {}),
       ...(hosts.length > 0 ? { hosts } : {}),
+      ...(versions !== undefined ? { versions } : {}),
     }
   })
 }

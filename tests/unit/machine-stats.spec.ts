@@ -8,7 +8,7 @@
  * - old reporter <-> new host and new reporter <-> old host compatibility
  * - privacy boundary (numbers and harness kind only; zero paths/cmdlines/env)
  */
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
@@ -340,6 +340,28 @@ describe('validation, privacy boundary, and compatibility', () => {
     expect(readSessionMemory({ mib: -5, how: 'measured' })).toBeUndefined()
   })
 
+  it('tells which versions run on a machine, and takes nothing for one that is none', () => {
+    const of = (versions: unknown) => readMachineStatsReport({ system: 'mac', at: T0, versions })?.versions
+    expect(of({ host: '0.8.9', reporter: '0.8.10-hotfix.1', path: '/home/helper' })).toEqual({ host: '0.8.9', reporter: '0.8.10-hotfix.1' })
+    expect(of({ reporter: '0.8.10' })).toEqual({ reporter: '0.8.10' })
+    for (const none of [undefined, '0.8.10', {}, { host: 'latest' }, { host: 8 }, { reporter: '/home/helper/0.8.10' }, { reporter: '0.8.10 /home/helper' }, { reporter: `0.8.10-${'a'.repeat(40)}` }]) expect(of(none)).toBeUndefined()
+  })
+
+  it('names of two reporters on one machine the version further behind, and keeps the host apart from them', () => {
+    const one = (versions: MachineStatsEntry['versions'], at = T0): MachineStatsEntry => ({ id: ID_A, name: 'box', system: 'windows', at, ...(versions === undefined ? {} : { versions }) })
+    const rows = [one({ reporter: '0.8.10' }), one({ reporter: '0.8.9' }, T0 + MIN), one({ host: '0.8.11' })]
+    expect(mergeMachineStats(rows)[0]?.versions).toEqual({ host: '0.8.11', reporter: '0.8.9' })
+    expect(mergeMachineStats([...rows].reverse())[0]?.versions).toEqual({ host: '0.8.11', reporter: '0.8.9' })
+    expect(mergeMachineStats([one(undefined)])[0]).not.toHaveProperty('versions')
+    // One that names none is older than all that do: the newer one beside it does not stand for both.
+    for (const mixed of [[one(undefined), ...rows], [...rows, one(undefined)]]) expect(mergeMachineStats(mixed)[0]?.versions).toEqual({ host: '0.8.11' })
+    // One that stopped long ago counts no more, whether it named one or not.
+    for (const gone of [one({ reporter: '0.8.1' }), one(undefined)]) {
+      expect(mergeMachineStats([gone, one({ reporter: '0.8.12' }, T0 + 41 * MIN)])[0]?.versions).toEqual({ reporter: '0.8.12' })
+      expect(mergeMachineStats([gone, one({ reporter: '0.8.12' }, T0 + 39 * MIN)])[0]?.versions).not.toEqual({ reporter: '0.8.12' })
+    }
+  })
+
   it('old reporter (no stats/memory) works with new host, and new payload preserves stats/memory without breaking old fields', () => {
     // Old reporter -> new host
     const oldBody = {
@@ -522,6 +544,7 @@ describe('reporter daemon mode never blocks first report or asked pollers on sta
         system: 'mac',
         at: T0,
         memory: { usedMiB: 9000, totalMiB: 16384 },
+        versions: { reporter: (JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { version: string }).version },
       })
       expect(sent[1]?.sessions?.[0]?.memory).toEqual({ mib: 320, how: 'measured' })
     } finally {

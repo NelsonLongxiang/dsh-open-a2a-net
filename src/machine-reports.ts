@@ -281,7 +281,9 @@ export function readMachineReport(body: unknown): { readonly report: MachineRepo
     ? [...new Set(rawFolders.filter(isAbsFolder).slice(0, 20))]
     : undefined
   const closed = readClosedSessions(rawClosed)?.filter(({ id }) => !indexedChat(id.split(':', 1)[0]!))
-  const stats = readMachineStatsReport(rawStats)
+  const read = readMachineStatsReport(rawStats), reporter = read?.versions?.reporter
+  // Which version the host runs only the host itself says.
+  const stats = read === undefined ? undefined : { ...read, versions: reporter === undefined ? undefined : { reporter } }
   const lets = !Array.isArray(rawLets) ? undefined : rawLets.slice(0, LETS_MAX).flatMap(one => {
     const { session } = object(one), its = letIn(one)
     return typeof session === 'string' && REPORTED_ID_SHAPE.test(session) && its !== undefined ? [{ session, ...its }] : []

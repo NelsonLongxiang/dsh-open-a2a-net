@@ -5,7 +5,7 @@
  * their answer to what it asks (`asked-codex.mjs`), (`--files`) gives a file of a session (`files.mjs`), or (`--open`) opens and controls held ACP
  * sessions inside allowed folders. This program asks the host each time; the machine opens no port.
  */
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { format } from 'node:util'
 import { gzipSync } from 'node:zlib'
@@ -30,6 +30,8 @@ import { browserGate, noteSaid, processes, sayer, shownBy, since, terminalAsker 
 import { windowsProcesses, WINDOWS_PROCS_TIMEOUT_MS } from './windows-console.mjs'
 
 const HERE = '/__dsh_a2a/user/sessions'
+/** The version this program runs, not the one that lies on the disk by now: read once, when it starts. */
+const { version: VERSION } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
 /** So many questions for pages are worked on at once: on a slow line a long page does not hold up the next. */
 const PAGES_AT_ONCE = 3
 /** And so many for files, which are longer still. */
@@ -263,7 +265,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
       return withHeldRecall(withGoal)
     })]
     const images = speaking ? { images: true } : {}
-    const statsField = sample?.stats !== undefined ? { stats: sample.stats } : {}
+    const statsField = sample?.stats !== undefined ? { stats: { ...sample.stats, versions: { reporter: VERSION } } } : {}
     const payload = acp === undefined
       ? { machine, home, sessions, ...images, renames: true, lets: lets.list(), ...statsField }
       : { machine, home, sessions, ...images, renames: true, lets: lets.list(), ...statsField, opens: acp.installed(), folders: collectFolders(openRoots, held, recentSessionFolders(files, skip), { homeDir: files }), closed: closedNow(new Set([...held, ...rows.filter(row => row.why !== 'exited')].map(row => row.id))) }
