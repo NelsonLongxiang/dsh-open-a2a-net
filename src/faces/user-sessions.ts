@@ -80,7 +80,7 @@ export interface UserSessionFaceDeps {
   readonly nameOf: (agent: unknown) => string
   readonly teamOf: (agent: unknown) => string
   /** What is known of a session the host unloaded or has not loaded: its name and team, the model it goes on with, how its goal stands and what that is. */
-  readonly asleepRow?: (id: string) => { readonly name?: string | undefined; readonly team: string; readonly choice?: ModelChoice | null | undefined; readonly goal?: SessionGoal | undefined; readonly objective?: string | undefined } | undefined
+  readonly asleepRow?: (id: string) => { readonly name?: string | undefined; readonly team: string; readonly choice?: ModelChoice | null | undefined; readonly goal?: SessionGoal | undefined; readonly goalRead?: boolean | undefined; readonly objective?: string | undefined } | undefined
   /** Reads the host's list of its stored sessions again. Until then `asleepRow` leaves out the model of one that was loaded since it was read last. */
   readonly readStored?: () => Promise<void>
   /** The sessions of this host that have not joined: how many there are, and those whose goal is not finished. */
@@ -586,6 +586,8 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
     const agent = loaded(id), told = agent === undefined ? undefined : hostSays(() => (service('goals') as { get?(of: unknown): unknown } | undefined)?.get?.(agent))
     return agent === undefined ? d.asleepRow?.(id) ?? {} : { goal: sessionGoalFrom(told, true), objective: objectiveFrom(told) }
   }
+  /** The host's list says `null` of a session without a goal. One it says nothing of may have one. */
+  const goalUnread = (id: string): boolean => service('goals') !== undefined && loaded(id) === undefined && d.asleepRow?.(id)?.goalRead !== true
   const goalOf = (id: string): SessionGoal | undefined => { const { goal } = goalHere(id), pickup = d.pickup?.(id); return goal === undefined ? undefined : goalWithPickup(goal, pickup) }
   /**
    * How a session of this host stands: as a loaded one holds it, or as the log of one that rests says, and the host's list where the newest page of it
@@ -683,7 +685,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
         ...hostDeps,
         accepting: id => d.memberAccept?.get(id),
         ids: () => ids,
-        said: id => words.get(id)?.said, failed: id => words.get(id)?.failed, unanswered: id => words.get(id)?.unanswered, goal: goalOf, wake: id => wake?.(id, sizes.get(id)), memory: id => d.sessionMemory?.(id, sizes.get(id)), asked: id => d.asked?.(id) ?? [],
+        said: id => words.get(id)?.said, failed: id => words.get(id)?.failed, unanswered: id => words.get(id)?.unanswered, goal: goalOf, goalUnread, wake: id => wake?.(id, sizes.get(id)), memory: id => d.sessionMemory?.(id, sizes.get(id)), asked: id => d.asked?.(id) ?? [],
         machine,
         name: id => { const agent = d.liveSessions.get(id); return agent === undefined ? d.asleepRow?.(id)?.name ?? id : d.nameOf(agent) },
         team: id => { const agent = d.liveSessions.get(id); return agent === undefined ? d.asleepRow?.(id)?.team ?? null : d.teamOf(agent) },

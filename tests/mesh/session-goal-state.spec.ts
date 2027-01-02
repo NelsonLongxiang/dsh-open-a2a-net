@@ -62,6 +62,25 @@ describe('goal state on GET /__dsh_a2a/user/sessions', () => {
     expect(h.controller.resolveAgent).not.toHaveBeenCalled()
   })
 
+  it('says of a session that is not loaded whether nobody has read yet if it has a goal', async () => {
+    const goal = { goal: { id: 'g-1', revision: 1, objective: 'work', phase: 'active', maxGoalRounds: 20 }, roundsStarted: 6 }
+    for (const [what, values, told] of [['the list has none', { goal: null }, {}], ['the list has one', { goal }, { goal: { id: 'g-1', state: 'stopped', why: 'disarmed', rounds: 6, maxRounds: 20 } }], ['the list does not say', {}, { goalUnread: true }]] as const) {
+      const h = await asleep({ values }), row = async (): Promise<Record<string, unknown>> => { const { goal: has, goalUnread } = await h.row(); return { ...(has === undefined ? {} : { goal: has }), ...(goalUnread === undefined ? {} : { goalUnread }) } }
+      // A host without goals has none to read.
+      await new Promise(resolve => setTimeout(resolve, 20)); if ('goalUnread' in told) expect(await row(), what).toEqual({})
+      h.node.ctx.provide('goals' as never, { get: () => undefined } as never); expect(await row(), what).toEqual(told); expect(h.controller.resolveAgent).not.toHaveBeenCalled()
+    }
+  })
+
+  it('says so as well until the list was read, and where it cannot be; of a loaded session never', async () => {
+    const h = await host({ home: known() }), row = async (): Promise<Record<string, unknown>> => (await h.call('GET', 'user/sessions')).sessions.find(({ id }: { id: string }) => id === HAS)
+    h.node.ctx.provide('goals' as never, { get: () => undefined } as never); h.controller.list = (() => Promise.reject(new Error('not now'))) as never
+    expect(await row()).not.toHaveProperty('goalUnread'); h.unload(); expect(await row()).toMatchObject({ live: false, goalUnread: true })
+    const start = Date.now(); vi.spyOn(Date, 'now').mockImplementation(() => start + 61_000); await row(); expect(await row()).toHaveProperty('goalUnread', true)
+    h.controller.list = (async () => ({ items: [{ sessionId: HAS, projections: { values: { goal: null } } }] })) as never; vi.spyOn(Date, 'now').mockImplementation(() => start + 122_000)
+    await vi.waitFor(async () => { expect(await row()).not.toHaveProperty('goalUnread') }); expect(await row()).not.toHaveProperty('goal')
+  })
+
   it('says what the goal is on the newest page of the session alone, in its own words, whether the session is loaded or sleeps', async () => {
     const h = await host({ home: known() }), page = async (query = '', delegate = h.token('session.read')): Promise<any> => await h.call('GET', `user/session?id=${HAS}&format=events${query}`, undefined, delegate)
     let current: unknown = undefined

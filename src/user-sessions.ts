@@ -568,6 +568,8 @@ export interface UserSessionRow extends Omit<ReportedSession, 'state'> {
   readonly failed?: BrokenOff
   /** Current goal status of a session of this host, absent when no goal is set. */
   readonly goal?: SessionGoal
+  /** Of a session of this host that is not loaded: nobody has read yet whether it has a goal. */
+  readonly goalUnread?: true
   /** Of a session of this host with a large log, once that was counted. */
   readonly wake?: SessionWake
   readonly unanswered?: { readonly what: string; readonly at: number }
@@ -615,6 +617,8 @@ export interface UserSessionListDeps extends UserSessionsDeps {
   failed?(id: string): BrokenOff | undefined
   /** Current goal status of a session of this host, without loading it. */
   goal?(id: string): SessionGoal | undefined
+  /** Whether nobody can tell yet if it has one. */
+  goalUnread?(id: string): boolean
   /** What loading it takes, when its log is large and was counted. */
   wake?(id: string): SessionWake | undefined
   /** Estimated memory footprint of a live DSH session (omitted for sleeping sessions). */
@@ -656,7 +660,7 @@ export function listUserSessions(deps: UserSessionListDeps, filter: { team?: str
       id, name: deps.name(id), team, joined, live, archived, role: deps.role(id), harness: 'dsh', ...(deps.machine === undefined ? {} : { machine: deps.machine }),
       can: [...(mtimeMs !== undefined ? ['read', 'files'] : []), ...(hears ? ['say'] : []), ...(hears && deps.images === true ? ['image'] : []), ...(hears && deps.deputy === true ? ['via'] : []), ...(hears && live ? ['stop'] : []), ...(hears && deps.chooses === true ? ['model'] : []), ...(hears && deps.renames === true ? ['rename'] : []), ...(hears && deps.recalls === true ? ['recall'] : [])],
       ...(hears && deps.recalls === false ? { cannot: { recall: 'no-entry' } } : {}),
-      ...standsNow(live ? atWork(deps.agent(id), deps.heardAt?.(id)) : { state: 'idle' }, asked.length > 0, () => deps.failed?.(id)), ...(asked.length > 0 ? { waiting: asked } : {}), ...(unanswered !== undefined ? { unanswered } : {}), ...(goal !== undefined ? { goal } : {}), ...(wake !== undefined ? { wake } : {}), ...(memory !== undefined ? { memory } : {}),
+      ...standsNow(live ? atWork(deps.agent(id), deps.heardAt?.(id)) : { state: 'idle' }, asked.length > 0, () => deps.failed?.(id)), ...(asked.length > 0 ? { waiting: asked } : {}), ...(unanswered !== undefined ? { unanswered } : {}), ...(goal !== undefined ? { goal } : deps.goalUnread?.(id) === true ? { goalUnread: true as const } : {}), ...(wake !== undefined ? { wake } : {}), ...(memory !== undefined ? { memory } : {}),
       ...(deps.accepting?.(id) !== undefined ? { accepting: deps.accepting(id) } : {}),
       ...(live ? seat : queued > 0 ? { queued } : {}), ...(said !== undefined ? { said } : {}), ...(mtimeMs !== undefined ? { mtimeMs } : {}),
     })
