@@ -6,17 +6,14 @@
  */
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { createPrivateKey, sign as edSign } from 'node:crypto'
+import { createPrivateKey } from 'node:crypto'
+import { signOriginClaim } from '../../src/origin-claim.ts'
 
-export function envelopeFor(home: string, port: number, zone: string): Record<string, string> {
+export function envelopeFor(home: string, port: number, zone: string, targetPath = '/.well-known/agent-card.json', method = 'GET'): Record<string, string> {
   const key = createPrivateKey(readFileSync(join(home, 'a2a', 'node-key.pem'), 'utf8'))
   const callerUrl = `http://127.0.0.1:${String(port)}`
-  const ts = Date.now()
-  const signature = edSign(undefined, Buffer.from(JSON.stringify([zone, callerUrl, ts]), 'utf8'), key).toString('base64')
-  return {
-    'X-A2A-Caller': zone,
-    'X-A2A-Caller-Url': callerUrl,
-    'X-A2A-Caller-Ts': String(ts),
-    'X-A2A-Caller-Sig': signature,
-  }
+  return signOriginClaim(
+    { url: `${callerUrl}${targetPath}`, method },
+    { caller: zone, callerUrl, privateKey: key, unbound: false, now: Date.now() },
+  )
 }

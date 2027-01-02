@@ -28,7 +28,7 @@ import type WebServer from '@deepseek-ai/dsh-host-webserver'
 import type { Config } from '../index.ts'
 import { LOCAL_TICKET_BLOB_PREFIX, BLOB_FILE_MAX, formatFileRef, type BlobGrant, type BlobStore } from '../blob-store.ts'
 import type { CanvasStore } from '../canvas-store.ts'
-import { isRootOriginUrl, unknownHostText } from '../origin-claim.ts'
+import { isRootOriginUrl, originClaimRefusalNext, unknownHostText } from '../origin-claim.ts'
 import { claimCovers } from '../task-auth.ts'
 import { splitQualifiedMember } from '../canvas-member.ts'
 import type { OriginClaimResult } from './wire.ts'
@@ -47,7 +47,7 @@ const PULL_CALLERS_MAX = 1024
  * CLI stage face, so the default text must hold for every one of them. `caller: 'cli'` selects the two entries whose
  * correct action depends on WHO is calling; only the signed stage face passes it.
  */
-export function fileRefusalNext(code: string, caller?: 'cli'): string {
+export function fileRefusalNext(code: string, caller?: 'cli', reason?: string): string {
   switch (code) {
     // The stage face refuses a linked peer key from a CLI identity, so a CLI caller must configure its home host key.
     // A session pulling cross-host (a2a_file_pull) uses a link key, for which the generic text is the right one.
@@ -55,7 +55,8 @@ export function fileRefusalNext(code: string, caller?: 'cli'): string {
       return caller === 'cli'
         ? 'configure this CLI with the home host apiKey (A2A_KEY or --key) and retry'
         : 'pass this host apiKey or a linked peer key in X-API-Key'
-    case 'untrusted-origin': return 'retry with a signed, audience-bound OriginClaim (for CLI stage/grants, run `a2a-net publish` on your home host first)'
+    case 'untrusted-origin':
+      return originClaimRefusalNext(reason) ?? 'retry with a signed, audience-bound OriginClaim (for CLI stage/grants, run `a2a-net publish` on your home host first)'
     case 'unknown-host': return 'ask the owner of the host that holds the file to list this host in its `peers`, or to pair the two hosts, then retry'
     case 'not-granted': return 'ask the sender to run a2a_file_send / `a2a-net file send` targeting your handle or canvas team'
     case 'rate-limited': return 'wait up to 60 seconds before retrying this file pull'
@@ -166,7 +167,7 @@ export function registerFileFaces(webServer: WebServer, d: FileFaceDeps): void {
       }
       if (caller === '') { refuse(403, 'untrusted-origin', 'caller_session is required', 'pass ?caller_session=<handle> together with a signed, audience-bound OriginClaim'); return }
       const claim = await verifyOriginClaim(req, { cli: true })
-      if (!claim.ok) { refuse(403, 'untrusted-origin', `OriginClaim verification failed (${claim.reason}) — a file is pulled only with a signed envelope`); return }
+      if (!claim.ok) { refuse(403, 'untrusted-origin', `OriginClaim verification failed (${claim.reason}) — a file is pulled only with a signed envelope`, fileRefusalNext('untrusted-origin', undefined, claim.reason)); return }
       // A deposited CLI handle proves exactly itself (R1: `H/child` is not H); a host proves its zone.
       const proven = claim.cli === true
         ? caller === claim.caller
@@ -238,7 +239,7 @@ export function registerFileFaces(webServer: WebServer, d: FileFaceDeps): void {
           const claim = await verifyOriginClaim(req, { cli: true, rawBody })
           if (!claim.ok || claim.cli !== true || claim.bodyBound !== true) {
             recordActivity('in', 'blob-stage', String(req.headers['x-a2a-caller'] ?? 'unknown'), false)
-            json(res, 403, { ok: false, code: 'untrusted-origin', error: `a deposited CLI identity's signed, body-bound OriginClaim is required (${claim.ok ? 'not a body-bound CLI claim' : claim.reason})`, next: fileRefusalNext('untrusted-origin') })
+            json(res, 403, { ok: false, code: 'untrusted-origin', error: `a deposited CLI identity's signed, body-bound OriginClaim is required (${claim.ok ? 'not a body-bound CLI claim' : claim.reason})`, next: fileRefusalNext('untrusted-origin', 'cli', claim.ok ? undefined : claim.reason) })
             return
           }
           const newline = rawBody.indexOf(0x0a)
@@ -276,7 +277,7 @@ export function registerFileFaces(webServer: WebServer, d: FileFaceDeps): void {
           const claim = await verifyOriginClaim(req, { cli: true, rawBody })
           if (!claim.ok || claim.cli !== true || claim.bodyBound !== true) {
             recordActivity('in', 'blob-grants', String(req.headers['x-a2a-caller'] ?? 'unknown'), false)
-            json(res, 403, { ok: false, code: 'untrusted-origin', error: `a deposited CLI identity's signed, body-bound OriginClaim is required (${claim.ok ? 'not a body-bound CLI claim' : claim.reason})`, next: fileRefusalNext('untrusted-origin') })
+            json(res, 403, { ok: false, code: 'untrusted-origin', error: `a deposited CLI identity's signed, body-bound OriginClaim is required (${claim.ok ? 'not a body-bound CLI claim' : claim.reason})`, next: fileRefusalNext('untrusted-origin', 'cli', claim.ok ? undefined : claim.reason) })
             return
           }
           const by = claim.caller

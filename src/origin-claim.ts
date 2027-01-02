@@ -60,6 +60,17 @@ export type OriginClaimRefusal = 'absent' | 'bad-caller-shape' | 'bad-ts' | 'no-
 export const unknownHostText = (caller: string, callerUrl: string): string =>
   `"${caller}" is signed by the host at ${callerUrl.slice(0, 256)}, which the receiving host does not know. Sending again changes nothing: the owner of the receiving host has to list that address in its \`peers\`, or to pair the two hosts`
 
+/**
+ * Shared actionable next step when OriginClaim verification fails because the unbound window
+ * is closed (`unbound-closed`) or the signed audience is not listed on this host (`wrong-audience`).
+ * Returns `undefined` for other reasons so each face keeps its own default guidance.
+ */
+export function originClaimRefusalNext(reason?: string): string | undefined {
+  if (reason === 'unbound-closed') return 'upgrade the caller to a version that sends audience-bound signatures (X-A2A-Caller-Aud, -Sig2/-Sig3), or set originClaimUnboundWindow: true on the receiving host'
+  if (reason === 'wrong-audience') return 'dial an address this host lists as its card URL, or add the dialled origin to originClaimAudiences on the receiving host'
+  return undefined
+}
+
 /** Only the canonical origin root can claim that origin's identity. */
 export function isRootOriginUrl(value: string): boolean {
   try {

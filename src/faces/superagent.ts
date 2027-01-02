@@ -18,7 +18,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Config } from '../index.ts'
 import type { A2aPeerCard } from '../types.ts'
 import type { CardCacheEntry } from '../runtime.ts'
-import type { OriginClaimVerdict } from '../origin-claim.ts'
+import { originClaimRefusalNext, type OriginClaimVerdict } from '../origin-claim.ts'
 import type { PeerStore } from '../peer-store.ts'
 import type { JoinedSessions } from '../joined-store.ts'
 import { BLOB_FILE_MAX, formatFileRef, type BlobStore } from '../blob-store.ts'
@@ -147,7 +147,7 @@ function withRetire(view: TicketDirsView, report: TicketDirRetireReport): unknow
  * #282 S1: map a superagent-face refusal code to one concrete next step the caller can take.
  * Every refusal carries exactly one `next`; none leaks tokens, delegate credentials or internal paths.
  */
-export function superagentFaceRefusalNext(code: string): string {
+export function superagentFaceRefusalNext(code: string, reason?: string): string {
   switch (code) {
     case 'method':
       return 'read the route docs for /__dsh_a2a/superagent* and resend with the method it names (GET to read, POST to write)'
@@ -277,7 +277,7 @@ export function superagentFaceRefusalNext(code: string): string {
     case 'splitPart':
       return 'nothing to resend; follow the ticket the error names'
     case 'untrusted-origin':
-      return 'send a signed, body-bound OriginClaim with the request (the host refuses an unbound or untrusted origin) and retry'
+      return originClaimRefusalNext(reason) ?? 'send a signed, body-bound OriginClaim with the request (the host refuses an unbound or untrusted origin) and retry'
     default:
       // Codes the services hand back through this face (staffing, scheduling, recovery) are not enumerated
       // one by one. Their `error` names the refused input, so the honest next step is to read it and resend.
@@ -341,7 +341,8 @@ export function superagentRefusal(status: number, value: unknown): unknown {
   const isRefusal = payload.ok === false || (status >= 400 && typeof payload.code === 'string')
   if (!isRefusal) return value
   const code = superagentRefusalCode(status, payload)
-  return { ...payload, ok: false, code, next: superagentFaceRefusalNext(code) }
+  const next = typeof payload.next === 'string' && payload.next.length > 0 ? payload.next : superagentFaceRefusalNext(code)
+  return { ...payload, ok: false, code, next }
 }
 /**
  * Register every superagent face on the settled web server.
@@ -753,7 +754,8 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
               if (!claim.ok || !claim.bound || claim.bodyBound !== true || typeof claim.card.publicKey !== 'string') {
                 recordActivity('in', path, String(req.headers['x-a2a-caller'] ?? 'unknown'), false)
                 superagentHost.noteRefusal('superagent-untrusted-origin', { caller: String(req.headers['x-a2a-caller'] ?? 'unknown'), target: path })
-                send({ ok: false, code: 'untrusted-origin', error: `a signed, body-bound OriginClaim is required (${claim.ok ? 'unbound' : claim.reason})` })
+                const reason = claim.ok ? undefined : claim.reason
+                send({ ok: false, code: 'untrusted-origin', error: `a signed, body-bound OriginClaim is required (${claim.ok ? 'unbound' : claim.reason})`, next: superagentFaceRefusalNext('untrusted-origin', reason) })
                 return
               }
               if (body === null || typeof body !== 'object' || Array.isArray(body)) { send({ ok: false, code: 'arguments' }); return }

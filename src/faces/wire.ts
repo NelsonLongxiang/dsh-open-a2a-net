@@ -35,7 +35,7 @@ import { archivedBySameReceipt } from '../task-ledger-rows.ts'
 import { buildAuthorization, claimCovers, nextOf, refusalOf, type Admission, type AuthProof, type RemoteCliProof, type SettlementRefusal, type Settler } from '../task-auth.ts'
 import { AdmittedBookkeepingError, ADMITTED_BOOKKEEPING_NOTE } from '../admitted-bookkeeping.ts'
 import { capacityRefusalOf, capacityRefusalNote, type CapacityRefusal } from '../task-delivery-capacity.ts'
-import { isRootOriginUrl, unknownHostText, type OriginClaimVerdict } from '../origin-claim.ts'
+import { isRootOriginUrl, originClaimRefusalNext, unknownHostText, type OriginClaimVerdict } from '../origin-claim.ts'
 import { hasOriginClaimFields, completeInboundVerification, verifiedInboundAdmission, WIRE_ERROR_INBOUND_VERIFICATION } from '../inbound-verification.ts'
 import type { RelayGrantScope } from '../relay-grants.ts'
 import { carriesRelayHeader } from '../relay-hop.ts'
@@ -65,12 +65,13 @@ export type WireRefusalKey =
   | 'session-unavailable' | 'team-message' | 'task-id' | 'recovery-consent' | 'recovery-fence' | 'router'
   | 'acceptance-unknown' | 'cancel' | 'handoff' | 'unknown-host'
 
-export function wireFaceRefusalNext(key: WireRefusalKey | (string & {})): string {
+export function wireFaceRefusalNext(key: WireRefusalKey | (string & {}), reason?: string): string {
   switch (key) {
     case 'canvas-method': return 'send POST /a2a/canvas-op with a signed JSON body { op, name, id }'
     case 'too-large': return 'shrink the request body below this route\'s size cap (or send the file over the file channel) and retry'
     case 'malformed': return 'send the request body as one JSON object and retry'
-    case 'untrusted-origin': return 'sign the request with your node card key (X-A2A-Caller, -Url, -Ts, -Sig headers) and retry'
+    case 'untrusted-origin':
+      return originClaimRefusalNext(reason) ?? 'sign the request with your node card key (X-A2A-Caller, -Url, -Ts, -Sig headers) and retry'
     case 'self-envelope': return 'change this host\'s own canvas through its local control route, not the peer face'
     case 'not-linked': return 'ask this host\'s owner to link your host (bilateral seed, canvas ref, or same-host membership), then retry'
     case 'superagent-team': return 'ask the owner of the host that runs this superagent team to make the change there'
@@ -415,7 +416,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
             const claim = await verifyOriginClaim(req, { rawBody })
             if (!claim.ok) {
               logger.warn(`a2a: canvas-op claim failed (${claim.reason}) — caller=${String(req.headers['x-a2a-caller'] ?? '')} url=${String(req.headers['x-a2a-caller-url'] ?? '')} ts=${String(req.headers['x-a2a-caller-ts'] ?? '')}`)
-              send(200, JSON.stringify({ ok: false, error: `untrusted-origin: OriginClaim verification failed (${claim.reason}) — canvas regulation requires a signed envelope`, code: -32000, next: wireFaceRefusalNext('untrusted-origin') }))
+              send(200, JSON.stringify({ ok: false, error: `untrusted-origin: OriginClaim verification failed (${claim.reason}) — canvas regulation requires a signed envelope`, code: -32000, next: wireFaceRefusalNext('untrusted-origin', claim.reason) }))
               return
             }
             // This host edits its own canvas through the local control, never
@@ -537,7 +538,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
       if (!logClaim.ok) {
         if (logClaim.reason !== 'absent' || config.originClaimWindow !== true) {
           recordActivity('in', 'log', caller, false)
-          send(200, { ok: false, error: `untrusted-origin: OriginClaim verification failed (${logClaim.reason}) — present a signed envelope or upgrade your node`, code: -32000, next: wireFaceRefusalNext('untrusted-origin') })
+          send(200, { ok: false, error: `untrusted-origin: OriginClaim verification failed (${logClaim.reason}) — present a signed envelope or upgrade your node`, code: -32000, next: wireFaceRefusalNext('untrusted-origin', logClaim.reason) })
           return
         }
         d.bumpLegacyInbound(req, caller)
@@ -867,7 +868,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
           const gate=verifiedInboundAdmission(earlyClaim,envelopePresent,memberClaim,key=>a2aCallerAdmission(caller,mailTeam,undefined,key))
           const refuseUnverified=(reason:string)=>{
             recordActivity('in',team,caller,false)
-            const payload=JSON.stringify({error:'untrusted-origin: OriginClaim verification failed ('+reason+')',code:WIRE_ERROR_INBOUND_VERIFICATION,reason,team,task_status:'TASK_STATE_FAILED',delivered:false,next:wireFaceRefusalNext('untrusted-origin')})
+            const payload=JSON.stringify({error:'untrusted-origin: OriginClaim verification failed ('+reason+')',code:WIRE_ERROR_INBOUND_VERIFICATION,reason,team,task_status:'TASK_STATE_FAILED',delivered:false,next:wireFaceRefusalNext('untrusted-origin',reason)})
             res.writeHead(200,{'Content-Type':'application/json','Content-Length':Buffer.byteLength(payload)});res.end(payload)
           }
           if(!gate.ok){refuseUnverified(gate.reason);return}
@@ -967,7 +968,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
           if (!claim.ok) {
             if (claim.reason !== 'absent' || config.originClaimWindow !== true) {
               recordActivity('in', team, caller, false)
-              const payload = JSON.stringify({ error: `untrusted-origin: OriginClaim verification failed (${claim.reason}) — present a signed envelope (X-A2A-Caller/-Url/-Ts/-Sig with your card key) or upgrade your node`, code: -32000, team, task_status: 'TASK_STATE_FAILED', next: wireFaceRefusalNext('untrusted-origin') })
+              const payload = JSON.stringify({ error: `untrusted-origin: OriginClaim verification failed (${claim.reason}) — present a signed envelope (X-A2A-Caller/-Url/-Ts/-Sig with your card key) or upgrade your node`, code: -32000, team, task_status: 'TASK_STATE_FAILED', next: wireFaceRefusalNext('untrusted-origin', claim.reason) })
               res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
               res.end(payload)
               return

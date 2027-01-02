@@ -324,7 +324,7 @@ Row config overlays in the profile's patch layers; every key has a schema defaul
 | `peerPort` | `0` | A port of A2A's own for other hosts and command-line clients, so that a login in front of DSH does not turn them away ([below](#a-login-in-front-of-dsh)); `0` opens none. |
 | `peerHost` | `'0.0.0.0'` | The interface `peerPort` opens on. |
 | `originClaimByPeer` | `{}` | #787: map a target peer (exact origin or exact mounted card URL) to the local card URL this host declares in OriginClaim to that peer. Empty keeps the global `originClaimUrl` / derived card URL for every peer. Does not change node keys, `linkKeys`, or receive-side `originClaimAudiences`. Malformed, userinfo, non-http(s), query/fragment, and conflicting entries are ignored. File-channel `from` still uses the default card origin (not covered by this map). |
-| `originClaimUnboundWindow` | `true` | OriginClaim audience-binding window: also sign and accept the legacy envelope that names no audience (accepted ones counted as `unboundInbound`; those whose bound form missed here also as `boundMissInbound`); `false` signs and accepts the audience-bound form only. |
+| `originClaimUnboundWindow` | `false` | OriginClaim audience-binding window, closed by default since #64 step 2: signs and accepts the audience-bound form only; unbound-only v1 envelopes reject with `unbound-closed`. Set `true` to reopen during rollback (also signs and accepts the legacy envelope that names no audience, counted as `unboundInbound`; those whose bound form missed here also as `boundMissInbound`). |
 | `originClaimPinnedKeys` | `false` | #1477 C-min: verify a paired host's OriginClaim with the Ed25519 key pinned when the owner confirmed the pairing, without fetching its card, so a paired host this host cannot call back still gets through. Callers whose team has no pairing keep the online check; a paired caller that fails here is refused, never sent online. Hot: the owner-settings face sets it (`network: { originClaimPinnedKeys: true }`), and `false` turns it off at once. While it is on, an active pairing the owner reviewed also links its host to this one (the full card, canvas management), so taking that host out of `peers` does not unlink it: unpair or revoke the pairing. See docs/protocol/delivery-origin-auth-c-min.md. |
 | `canvasLegacyBareMembers` | `true` | #335 migration window: unsuspended historical bare canvas members retain legacy inference; suspended slots never route or authorize. Close only by owner decision after migration and observation. |
 | `originClaimAudiences` | `[]` | Extra origins this host answers to as an envelope audience, for port-mapped or proxied hosts whose dialed URL is neither the card URL nor the arrival address. |
@@ -547,8 +547,11 @@ import { A2aClient } from '@nelsonlongxiang/dsh-open-a2a-net/a2a-client'
 Implement your own signed card, `GET /.well-known/agent-card.json`, and
 `POST /a2a/direct`. The wire shapes these modules encode are the contract.
 Anonymous card fetches get the minimal discovery face **without `peers`** (#312). The referral list requires a verified OriginClaim **and** either a caller URL explicitly seeded by this host (origin match, exact mount for path-prefixed claims) or an existing operator link. An unrelated self-signed stranger gets no topology; a configured seed may obtain referrals before a bilateral full-card link exists. Session/organization fields still require the full-card link gate. Signed `?discovery=1` requests explicitly ask for only core plus referrals, avoiding recursive full-card bootstrapping. Anonymous-only legacy crawlers must use explicit seeds (or upgrade to signed requests); missing `peers` remains a valid signed card and delegations are unchanged. The full card needs a
-verified OriginClaim envelope (`X-A2A-Caller` / `-Url` / `-Ts` / `-Sig`,
-signed with your own card key) **and** a link to the serving host: your card
+verified audience-bound OriginClaim envelope (`X-A2A-Caller` / `-Url` / `-Ts`
+plus `X-A2A-Caller-Aud` and `X-A2A-Caller-Sig2`, signed with your own card
+key, and `X-A2A-Caller-Sig3` on POST with a body; unbound `X-A2A-Caller-Sig`
+alone is refused by default unless the receiver sets
+`originClaimUnboundWindow: true`) **and** a link to the serving host: your card
 URL shares its origin, your handle is one of its joined session handles, its
 operator added your exact handle as a canvas remote member, or both operators
 seeded each other (its `peers` names your origin and your card's `peers` names

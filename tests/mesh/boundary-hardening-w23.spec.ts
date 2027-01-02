@@ -6,7 +6,8 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { createPrivateKey, sign as edSign } from 'node:crypto'
+import { createPrivateKey } from 'node:crypto'
+import { signOriginClaim } from '../../src/origin-claim.ts'
 import { bootNode, reservePort, tmpHome, type MeshNode } from './harness.ts'
 import { seedCanvasHistory } from '../fixtures/canvas-history.ts'
 
@@ -15,13 +16,14 @@ beforeEach(() => {
 })
 afterEach(() => { vi.unstubAllGlobals() })
 
-/** Craft a raw four-header envelope signed with `node`'s own card key. */
-function rawEnvelope(node: MeshNode, caller: string): Record<string, string> {
+/** Craft an audience-bound envelope signed with `node`'s own card key. */
+function rawEnvelope(node: MeshNode, caller: string, target: MeshNode): Record<string, string> {
   const key = createPrivateKey(readFileSync(join(node.home, 'a2a', 'node-key.pem'), 'utf8'))
   const callerUrl = `http://127.0.0.1:${String(node.port)}`
-  const ts = Date.now()
-  const sig = edSign(undefined, Buffer.from(JSON.stringify([caller, callerUrl, ts]), 'utf8'), key).toString('base64')
-  return { 'X-A2A-Caller': caller, 'X-A2A-Caller-Url': callerUrl, 'X-A2A-Caller-Ts': String(ts), 'X-A2A-Caller-Sig': sig }
+  return signOriginClaim(
+    { url: `http://127.0.0.1:${String(target.port)}/.well-known/agent-card.json`, method: 'GET' },
+    { caller, callerUrl, privateKey: key, unbound: false, now: Date.now() },
+  )
 }
 
 /** Add one member (local or remote-ref) to a canvas via the workbench seam. */
@@ -80,10 +82,10 @@ describe('W3 basis-1 origin equality: single-zone fleet shapes', () => {
       // Same-zone stranger: envelope verifies (its card genuinely says
       // team 'dsh'), but its origin is foreign and no record links it —
       // MINIMAL card.
-      const foreign = await (await globalThis.fetch(`http://127.0.0.1:${String(target.port)}/.well-known/agent-card.json`, { headers: rawEnvelope(sameZoneStranger, 'dsh') })).json() as { sessionTeams?: unknown }
+      const foreign = await (await globalThis.fetch(`http://127.0.0.1:${String(target.port)}/.well-known/agent-card.json`, { headers: rawEnvelope(sameZoneStranger, 'dsh', target) })).json() as { sessionTeams?: unknown }
       expect(foreign.sessionTeams).toBeUndefined()
       // The true self face: our own card URL origin — full card.
-      const self = await (await globalThis.fetch(`http://127.0.0.1:${String(target.port)}/.well-known/agent-card.json`, { headers: rawEnvelope(target, 'dsh') })).json() as { sessionTeams?: Array<{ team: string }> }
+      const self = await (await globalThis.fetch(`http://127.0.0.1:${String(target.port)}/.well-known/agent-card.json`, { headers: rawEnvelope(target, 'dsh', target) })).json() as { sessionTeams?: Array<{ team: string }> }
       expect(Array.isArray(self.sessionTeams)).toBe(true)
       expect(self.sessionTeams?.some(entry => entry.team === 'dsh/01234567')).toBe(true)
     } finally {
@@ -116,15 +118,15 @@ describe('W3: full card = verify ∧ link (#18 X1)', () => {
       // X1: stranger's envelope VERIFIES (fresh node, own key, real card)
       // but no link exists — canvas empty, not same-host, no seeding at
       // all. Minimal card.
-      const strangerCard = await (await globalThis.fetch(`http://127.0.0.1:${String(target.port)}/.well-known/agent-card.json`, { headers: rawEnvelope(stranger, 'stranger-zone') })).json() as { sessionTeams?: unknown }
+      const strangerCard = await (await globalThis.fetch(`http://127.0.0.1:${String(target.port)}/.well-known/agent-card.json`, { headers: rawEnvelope(stranger, 'stranger-zone', target) })).json() as { sessionTeams?: unknown }
       expect(strangerCard.sessionTeams).toBeUndefined()
       // Adversarial probe pin: the one-sided seeder STILL gets the minimal
       // card from a target that does not seed it back.
-      const oneCard = await (await globalThis.fetch(`http://127.0.0.1:${String(target.port)}/.well-known/agent-card.json`, { headers: rawEnvelope(oneSided, 'one-zone') })).json() as { sessionTeams?: unknown }
+      const oneCard = await (await globalThis.fetch(`http://127.0.0.1:${String(target.port)}/.well-known/agent-card.json`, { headers: rawEnvelope(oneSided, 'one-zone', target) })).json() as { sessionTeams?: unknown }
       expect(oneCard.sessionTeams).toBeUndefined()
       // Bilateral pin: the target-seeded twin serves the full card to the
       // caller whose own card reciprocates.
-      const biCard = await (await globalThis.fetch(`http://127.0.0.1:${String(targetSeeded.port)}/.well-known/agent-card.json`, { headers: rawEnvelope(bilateral, 'bi-zone') })).json() as { sessionTeams?: Array<{ team: string }> }
+      const biCard = await (await globalThis.fetch(`http://127.0.0.1:${String(targetSeeded.port)}/.well-known/agent-card.json`, { headers: rawEnvelope(bilateral, 'bi-zone', targetSeeded) })).json() as { sessionTeams?: Array<{ team: string }> }
       expect(Array.isArray(biCard.sessionTeams)).toBe(true)
       expect(biCard.sessionTeams?.some(entry => entry.team === 'target-zone/01234567')).toBe(true)
       // #19 D1 (ruling final) FLIPPED pin: canvas remote refs link by
@@ -137,7 +139,7 @@ describe('W3: full card = verify ∧ link (#18 X1)', () => {
       await canvasAddMember(target, 'fleet', 'ref-zone/11112222')
       const refNode = await bootNode({ name: 'refnode', session: 'mesh-ref', team: 'ref-zone' })
       try {
-        const refCard = await (await globalThis.fetch(`http://127.0.0.1:${String(target.port)}/.well-known/agent-card.json`, { headers: rawEnvelope(refNode, 'ref-zone') })).json() as { sessionTeams?: unknown }
+        const refCard = await (await globalThis.fetch(`http://127.0.0.1:${String(target.port)}/.well-known/agent-card.json`, { headers: rawEnvelope(refNode, 'ref-zone', target) })).json() as { sessionTeams?: unknown }
         expect(refCard.sessionTeams).toBeUndefined()
       } finally {
         await refNode.dispose()
