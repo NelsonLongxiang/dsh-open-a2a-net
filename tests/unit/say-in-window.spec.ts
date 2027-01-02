@@ -526,9 +526,9 @@ describe('a console window of Windows', () => {
     const two = await console({}, () => two.typed().length > 0 ? undefined : own); const both = await Promise.all([two.say('one'), two.say('two')]); expect(both).toEqual([{ delivered: 'steered' }, not('off')]); expect(two.typed()).toHaveLength(1)
   }, 20_000)
   it('a key that fails is no end of it: whether the words were taken is looked for, and what came of them is noted', async () => {
-    const d = await console({ takes: 'box' }), saying = d.say('go on'); await vi.waitFor(() => { expect(d.typed()).toHaveLength(1) }, 5_000)
-    // Keep the typed words in the box so the follow-up Enter actually runs and throws when the helper exits.
-    d.set({ breaks: 'before', screen: SCREENS['claude-code']('go on\n（本人从网页发来）') }); hurry(); expect(await saying).toEqual(not('unsent')); expect(d.typed()).toHaveLength(1); expect(d.notes().at(-1)).toMatchObject({ typed: true, code: 'window', why: 'unsent' })
+    // The words stay in the box, and the Enter that follows them is the key that fails.
+    const d = await console({ takes: 'box', breaks: 'next' }), saying = d.say('go on'); await vi.waitFor(() => { expect(d.typed()).toHaveLength(1) }, 5_000)
+    hurry(); expect(await saying).toEqual(not('unsent')); expect(d.typed()).toHaveLength(1); expect(d.notes().at(-1)).toMatchObject({ typed: true, code: 'window', why: 'unsent' })
     // Where it cannot be read at all no turn is ended either, and nothing is noted as typed.
     const shut = await console({ allowed: false }); shut.session({ status: 'busy' }); expect(await shut.stop()).toEqual({ ok: false, ...not('access') }); expect(await shut.say('go on')).toEqual(not('access')); expect(shut.notes().some(note => note.typed === true)).toBe(false)
   }, 20_000)
