@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   AFTER, AFTER_TURN_MS, APART_MS, AUTO_INJECTED_SOURCES, argsCheckpoint, assistantCheckpoint, BUSY_MS, checkpointOf,
   GoalPickup, IDLE_REST, isOwnerSpoke, isTurnInput, PASSES,
-  REST_MAX, REST_MIN, RESTART_COOLDOWN_MS, RESTART_MAX_AGE_MS, RESTART_MAX_IN_WINDOW,
+  REST_MAX, REST_MIN, RESTART_COOLDOWN_MS, RESTART_MAX_AGE_MS, RESTART_MAX_IN_WINDOW, STILL_MS,
   SAME_MARK_REST, toolError, type GoalPickupRecord, type GoalState,
 } from '../../src/goal-pickup.ts'
 import { NEUTRAL_SOURCES } from '../../src/node-self.ts'
@@ -414,6 +414,53 @@ describe('GoalPickup', () => {
     ])
     await vi.advanceTimersByTimeAsync(60_000)
     expect(h3.resumed).toHaveLength(0)
+  })
+
+  it('a round that went on for longer than 6 hours until the host stopped is taken up; a goal that was over before is not', async () => {
+    const t0 = 20_000_000, store = new Map<string, GoalPickupRecord>()
+    const before = makeHarness(t0, { store })
+    before.pickup.boot()
+    before.add('s-long', 'g-long'); before.startTurn('s-long')
+    before.add('s-over', 'g-over'); before.startTurn('s-over'); before.endTurn('s-over', { kind: 'completed' })
+    await vi.advanceTimersByTimeAsync(RESTART_MAX_AGE_MS + 3 * 3_600_000)
+    before.pickup.end()
+    const stopped = Date.now()
+    expect(stopped - store.get('s-long')!.at).toBeLessThanOrEqual(STILL_MS)
+    expect(store.get('s-over')!.at).toBe(t0)
+    // A host that is down writes nothing down: it is that time that counts.
+    await vi.advanceTimersByTimeAsync(3_600_000)
+    expect(stopped - store.get('s-long')!.at).toBeLessThanOrEqual(STILL_MS)
+    expect(vi.getTimerCount()).toBe(0)
+
+    const after = makeHarness(Date.now(), { store })
+    for (const [id, goal] of [['s-long', 'g-long'], ['s-over', 'g-over']] as const) after.add(id, goal).goal = { id: goal, revision: 2, phase: 'active', activation: 'disarmed' }
+    after.pickup.boot()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(after.resumed.map(r => r.id)).toEqual(['s-long'])
+    expect(after.audits).toContainEqual(expect.objectContaining({ session: 's-over', ok: false, why: 'restart-old' }))
+  })
+
+  it('a goal that only waits to be taken up again is not written down as going on, and the count of restarts stays', async () => {
+    const t0 = 30_000_000, store = new Map<string, GoalPickupRecord>([
+      ['s-asleep', { goal: 'g-asleep', at: t0 - 5 * 3_600_000 }],
+      ['s-busy', { goal: 'g-busy', at: t0 - 5 * 3_600_000 }],
+      ['s-again', { goal: 'g-again', at: t0 - 60_000, resumes: [t0 - 60_000] }],
+    ])
+    const h = makeHarness(t0, { store, wake: async () => 'memory-budget' })
+    h.add('s-again', 'g-again').goal = { id: 'g-again', revision: 1, phase: 'active', activation: 'disarmed' }
+    // Loaded, and at something else all the while.
+    Object.assign(h.add('s-busy', 'g-busy'), { idle: false, goal: { id: 'g-busy', revision: 1, phase: 'active', activation: 'disarmed' } })
+    h.pickup.boot()
+    await vi.advanceTimersByTimeAsync(STILL_MS + 1_000)
+    expect(h.resumed.map(r => r.id)).toEqual(['s-again'])
+    expect(store.get('s-again')).toMatchObject({ at: t0 + STILL_MS, resumes: [t0 - 60_000, h.resumed[0]!.at] })
+    await vi.advanceTimersByTimeAsync(2 * 3_600_000)
+    for (const id of ['s-asleep', 's-busy']) expect(store.get(id)!.at, id).toBe(t0 - 5 * 3_600_000)
+    h.pickup.end()
+
+    const next = makeHarness(Date.now(), { store: new Map([['s-asleep', store.get('s-asleep')!]]) })
+    next.pickup.boot()
+    expect(next.pickup.told('s-asleep')).toMatchObject({ over: true, why: 'restart-old' })
   })
 
   it('clean host shutdown (aborted disposed/parent) and interrupted armed turns leave stored record intact', () => {
