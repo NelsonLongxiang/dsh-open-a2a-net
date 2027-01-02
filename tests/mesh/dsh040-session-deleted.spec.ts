@@ -206,7 +206,8 @@ describe('DSH 0.4 workspace/session-deleted cleanup', () => {
     expect([ROOT_ID, CHILD_ID, SECOND_ID].map(id => left.filter(row => row.id === id).length)).toEqual([1, 0, 1])
   }, 30_000)
 
-  it('continues cleaning remaining sessions when one session throws during cleanup', async () => {
+  // On Windows a folder is written to all the same when its rights are taken away.
+  it.skipIf(process.platform === 'win32')('continues cleaning remaining sessions when one session throws during cleanup', async () => {
     vi.stubGlobal('WebSocket', function () { throw Error('no socket') })
     const n = await bootNode({
       name: 'del040-err',

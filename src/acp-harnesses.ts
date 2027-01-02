@@ -62,8 +62,8 @@ export const ACP_HARNESSES: readonly AcpHarness[] = [
     id: 'claude-code', file: home => findBinary('claude-agent-acp', home), args: () => [], onePlace: true,
     // Its own choice is `auto`, or what the user's settings say; `default` is the mode that asks.
     asksIn: 'default',
-    // Keep user CLAUDE.md and OAuth login, disable all hooks, and prevent bypassPermissions from skipping asks.
-    meta: { claudeCode: { options: { settingSources: ['user', 'project', 'local'], settings: { disableAllHooks: true }, allowDangerouslySkipPermissions: false } } },
+    // The user's CLAUDE.md, login and hooks hold as in a window of theirs; `bypassPermissions` cannot be chosen, whether it asks is decided here.
+    meta: { claudeCode: { options: { settingSources: ['user', 'project', 'local'], allowDangerouslySkipPermissions: false } } },
     log: (home, _own, rawId) => {
       if (!safeRawId(rawId)) return undefined
       const base = join(home, '.claude', 'projects')

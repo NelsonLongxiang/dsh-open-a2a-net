@@ -130,13 +130,15 @@ describe('what the owner can do from here with the turn of a session elsewhere',
       // Its machine does not wait here for the one, or for the other.
       [{ say: true, ways: all }, false, true, { steer: 'lost', queue: 'lost', stop: true, recall: true, model: true }], [{ say: true, ways: all }, true, false, { ...all, stop: 'lost', recall: 'lost', model: 'lost' }], [{ say: true, ways: some }, false, false, { ...some, queue: 'lost' }],
       // Its report program is of an earlier release. It could already end the turns of sessions that were opened from here.
-      [{ say: true }, true, true, both('older')], [{ say: true, ...held }, true, true, { steer: 'no-entry', queue: true, stop: true, recall: 'older', model: 'no-entry' }],
+      [{ say: true }, true, true, both('older')], [{ say: true, ...held }, true, true, { steer: 'no-entry', queue: true, stop: true, recall: 'older', model: 'no-entry', asks: 'older' }],
+      // Only one that was opened from here is told whether to ask, by a report program that knows of it, also while it asks.
+      ...[[{}, 'older'], [{ asks: true }, true]].map(([more, asks]) => [{ say: true, ...held, state: 'stopped', why: 'dialog', ways: { ...all, ...more as object } }, true, true, { ...all, model: 'no-entry', asks }] as const), [{ say: true, ...held, ways: { ...all, asks: true } }, true, false, { ...all, stop: 'lost', recall: 'lost', model: 'no-entry', asks: 'lost' }], [{ say: true, ways: { ...all, asks: true } }, true, true, all],
       [{ say: true, ways: all, ambiguous: true }, true, true, both('ambiguous')], [{ say: true, ways: all, state: 'lost' }, true, true, both('lost')], [{ ways: all, mute: 'window' }, true, true, both('window')],
       // What waits for a window that is closed can be taken back all the same.
       [{ ways: { recall: true }, mute: 'exited' }, true, true, { ...both('exited'), recall: true }], [{ ways: { recall: true }, mute: 'exited' }, true, false, { ...both('exited'), recall: 'lost' }], [{ mute: 'exited' }, true, true, both('exited')],
       [{ ways: all }, true, true, { ...both('off'), recall: true }], [{ ways: { steer: true, stop: true } }, true, true, both('off')], [{ ways: all, state: 'stopped', why: 'dialog' }, true, true, both('dialog')],
       // Only Claude Code has a list of models to choose from, in a window of its own: whatever else stands in the way of the others, they have none.
-      ...[{ harness: 'codex', delivery: 'native' }, { harness: 'antigravity' }, { delivery: 'native' }, held].flatMap(other => [[{ say: true, ways: all, ...other }, true, true, { ...all, model: 'no-entry' }], [{ ways: all, mute: 'exited', ...other }, true, true, { ...both('exited'), recall: true, model: 'no-entry' }]] as const),
+      ...[{ harness: 'codex', delivery: 'native' }, { harness: 'antigravity' }, { delivery: 'native' }, held].flatMap(other => [[{ say: true, ways: all, ...other }, true, true, { ...all, model: 'no-entry', ...(other === held ? { asks: 'older' } : {}) }], [{ ways: all, mute: 'exited', ...other }, true, true, { ...both('exited'), recall: true, model: 'no-entry', ...(other === held ? { asks: 'exited' } : {}) }]] as const),
     ] as ReadonlyArray<readonly [object, boolean, boolean, object]>) expect(turn(told(more), says, does), `${JSON.stringify(more)} ${String(says)} ${String(does)}`).toEqual(ways)
   })
 

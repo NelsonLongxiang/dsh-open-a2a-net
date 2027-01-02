@@ -97,9 +97,14 @@ const NO_LETS: Readonly<Record<string, string>> = {
   'no-entry': 'that session takes no words from here',
   older: 'the a2a-net on that machine is of an earlier release and does not support opening a session to an agent',
 }
+/** Why it cannot be chosen from here whether a session asks before a step. */
+const NO_ASKS: Readonly<Record<string, string>> = {
+  'no-entry': 'whether this session asks is chosen in its own window',
+  older: 'the a2a-net on that machine is of an earlier release, which takes this only when a session is opened',
+}
 /** What a machine says stood in the way, in this host's own words: its own never leave it. Undefined for a code nobody here knows. */
 export function refusedThere(code: unknown, why: unknown): { readonly status: number; readonly code: string; readonly error: string; readonly why?: string } | undefined {
-  const words = code === 'window' ? WHY : code === 'no-stop' ? NO_STOP : code === 'no-recall' ? NO_RECALL : code === 'no-model' ? NO_MODEL : code === 'no-lets' ? NO_LETS : undefined
+  const words = code === 'window' ? WHY : code === 'no-stop' ? NO_STOP : code === 'no-recall' ? NO_RECALL : code === 'no-model' ? NO_MODEL : code === 'no-lets' ? NO_LETS : code === 'no-asks' ? NO_ASKS : undefined
   if (words !== undefined) return typeof why === 'string' && Object.hasOwn(words, why) ? { status: 409, code: code as string, error: words[why]!, why } : undefined
   if (typeof code !== 'string' || !Object.hasOwn(NOT_SAID, code)) return undefined
   const [status, error] = NOT_SAID[code]!
@@ -117,7 +122,8 @@ export function browserIn(value: unknown): BrowserMark | undefined {
   return { mark: createHash('sha256').update(id).digest('hex'), name: name.trim() }
 }
 
-type Answer = { readonly status: number; readonly response: Record<string, unknown> }
+/** `unsure`: the words may have gone in all the same. */
+type Answer = { readonly status: number; readonly response: Record<string, unknown>; readonly unsure?: true }
 
 type Went = 'steered' | 'queued'
 /** `click`: that window holds them back until somebody lets them in there. */
@@ -239,7 +245,8 @@ export async function sayInWindow(d: WindowDeps, input: OwnerPromptInput & { rea
     const answer = known === undefined ? silent(`${row.machine.name} did not say in time whether it typed them`)
       : refuse(known.status, known.code, known.error, typeof confirm === 'string' && /^[A-Z]{4}$/.test(confirm) ? { confirm } : code === 'image-gone' ? { images: [...new Set(pictures.ids)].filter(one => Array.isArray(images) && images.includes(one)) } : reason)
     d.commit({ ...line, phase: 'delivery-failed', outcome: 'delivery-failed', code: answer.response.code, ...reason })
-    return { answer }
+    // That machine had them, and does not say, or cannot, that it left them alone.
+    return { answer: known === undefined || known.status >= 500 || known.why === 'unsent' ? { ...answer, unsure: true } : answer }
   }
   if (held === undefined) return (await hand(TYPES_MS)).answer
   const grant = d.images!.grant(row.reporter, pictures.ids!)

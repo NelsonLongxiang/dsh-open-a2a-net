@@ -120,7 +120,7 @@ export class TaskLedger {
   }
   updateDelivery(taskId:string, state:TaskDelivery['state']): void {
     const row=this.deliveries.find(r=>r.taskId===taskId);if(!row)throw Error('unknown task delivery correspondence')
-    row.state=state
+    row.state=state;row.changedAt=this.now()
     if(state==='claimed'){const task=this.tasks.find(r=>r.taskId===taskId);if(task)task.consumed=true}
     this.persist()
   }
@@ -263,7 +263,7 @@ export class TaskLedger {
         return {
           ...entry,
           status: 'dead' as const,
-          deadAt: now,
+          deadAt: this.overdueAt(entry),
           reason: entry.receiptExpected === false ? 'fire-forget' : 'unconsumed',
         }
       }
@@ -335,7 +335,7 @@ export class TaskLedger {
       const row=this.deliveryFor(taskId)
       if(row===undefined){refused.push({taskId,why:'no such delivery'});continue}
       if(!this.orphanDelivery(taskId)){refused.push({taskId,why:'not an orphan (it has a ledger or archive row, or is not a claimed/enqueued task delivery)'});continue}
-      this.deliveries=this.deliveries.map(d=>d.taskId===taskId?{...d,state:'failed'}:d)
+      this.deliveries=this.deliveries.map(d=>d.taskId===taskId?{...d,state:'failed',changedAt:at}:d)
       this.deliveryVoids=[...this.deliveryVoids,{taskId,sessionId:row.sessionId,at,reason,...actor}].slice(-200)
       voided.push(taskId)
     }
@@ -769,15 +769,17 @@ export class TaskLedger {
     const callerEnded = settled.endedBy !== undefined
       ? settled.endedBy === 'abandoned' || settled.endedBy === 'cancelled'
       : CALLER_ENDED_PREFIX.test(settled.summary ?? '')
+    // One reading of the clock for both: that they are the same says that this late one was accepted.
+    const at = this.now()
     this.archived = [
       {
         ...settled,
         ...(callerEnded
-          ? { lateReceiptAt: this.now(), outcome: 'abandoned' as const }
+          ? { lateReceiptAt: at, outcome: 'abandoned' as const }
           : {
-              resolvedAt: this.now(),
+              resolvedAt: at,
               // It had left the book unanswered: this is its answer, in place of the words that said so.
-              ...(settled.endedBy === 'evicted' ? { lateReceiptAt: this.now(), summary: undefined, outcome: undefined } : {}),
+              ...(settled.endedBy === 'evicted' ? { lateReceiptAt: at, summary: undefined, outcome: undefined } : {}),
               ...(summary !== '' ? { summary } : {}),
               ...(envelopeOutcome !== undefined ? { outcome: envelopeOutcome } : {}),
               ...(disposition !== undefined ? { disposition } : {}),
@@ -1028,11 +1030,13 @@ export class TaskLedger {
     if (rows.length > 0) this.persist()
   }
 
+  /** How long it is waited for. A row its target acknowledged stays owed for the acknowledged TTL counted from the acknowledgement. */
+  private overdueAt(entry: TaskRecord): number {
+    return entry.acknowledgedAt !== undefined ? entry.acknowledgedAt + this.acknowledgedTtlMs : entry.startedAt + this.staleTtlMs
+  }
+
   private isOverdue(entry: TaskRecord, now: number): boolean {
-    // A row its target acknowledged stays owed for the acknowledged TTL counted from the acknowledgement.
-    return entry.acknowledgedAt !== undefined
-      ? now - entry.acknowledgedAt > this.acknowledgedTtlMs
-      : now - entry.startedAt > this.staleTtlMs
+    return now > this.overdueAt(entry)
   }
 
   /** Lazy dead-letter sweep: overdue pending rows flip status, at most once. */

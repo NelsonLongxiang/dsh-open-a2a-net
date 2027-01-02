@@ -1066,7 +1066,7 @@ async function cmdThread() {
   const before = m === null ? undefined : { at: Number(m[1]), dir: m[2], ...(m[2] === 'in' ? { seq: Number(m[3]) } : { task_id: m[3] }) }
   if (before?.dir === 'in' && !Number.isInteger(before.seq)) usage(`--before: an "in" cursor ends in a mailbox seq (got "${beforeRaw}")`)
   const handle = identity().handle
-  const box = await fetchMail(handle)
+  const box = await fetchMail(handle, { only: contextId })
   const inbound = box.mail.filter(r => r?.context_id === contextId && typeof r.at === 'number').map(r => ({
     dir: 'in', at: r.at, seq: Number.isInteger(r.seq) ? r.seq : 0, from: r.from, ...(typeof r.task_id === 'string' ? { task_id: r.task_id } : {}),
     ...(typeof r.proof === 'string' ? { proof: r.proof } : {}), ...(typeof r.receipt_for === 'string' ? { receipt_for: r.receipt_for } : {}), text: r.text,
@@ -1196,7 +1196,7 @@ async function cmdReceipt() {
   if (exitClass() && !has('--json')) usage('receipt: --exit-class needs --json (the class it exits with is the one --json prints)')
   const handle = identity().handle
   if (guardCrossHomeTaskResend('receipt', { task_id: receiptTask, caller_session: handle })) return
-  const box = await fetchMail(handle)
+  const box = await fetchMail(handle, { only: taskId })
   const rows = box.mail.filter(r => r?.task_id === taskId)
   const senders = [...new Set(rows.map(r => r.from))]
   if (to === undefined && senders.length !== 1) {
@@ -2389,12 +2389,15 @@ async function cmdSuperagent() {
   usage('usage: a2a superagent request <text…> [--thread ID] [--json] · a2a superagent reevaluate <trigger id> [--json] · a2a superagent state [--json]')
 }
 
-/** One mailbox read: the rows, plus the gh#113 seq bounds when the host has them. */
-async function fetchMail(handle, { transientOk = false } = {}) {
+/**
+ * One mailbox read: the rows, plus the gh#113 seq bounds when the host has them.
+ * @param only - the task or the conversation it is read for, when not for all that came: the host takes no other row for read.
+ */
+async function fetchMail(handle, { transientOk = false, only } = {}) {
   const id = identity()
   const ts = Date.now()
   const sig = edSign(null, Buffer.from(JSON.stringify(['a2a-cli-inbox', handle, ts])), createPrivateKey(id.privateKeyPem)).toString('base64')
-  const out = await control({ action: 'inbox', handle, ts, sig })
+  const out = await control({ action: 'inbox', handle, ts, sig, ...(only !== undefined ? { only } : {}) })
   if (out.ok !== true || !Array.isArray(out.mail)) {
     // Only a waiting caller sits out a transient host state, decided by the HTTP status rather than the error text
     // (a proxy 502 may carry its own JSON error). A one-shot listing still fails loudly: a broken host is never
@@ -2613,7 +2616,7 @@ async function cmdInbox() {
       await new Promise(resolve => setTimeout(resolve, interval))
     }
   }
-  const box = await fetchMail(handle)
+  const box = await fetchMail(handle, { only: taskId })
   if (has('--new')) {
     const cursor = readCursor(handle)
     const { unread, lost } = unreadOf(box, cursor)

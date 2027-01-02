@@ -5,7 +5,7 @@ import { mkdtempSync } from '../temp-dirs.ts'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { SidebarSends } from '../../src/sidebar-sends.ts'
+import { SidebarSends, TO_SEVERAL } from '../../src/sidebar-sends.ts'
 import { formatReceipt } from '../../src/receipt.ts'
 
 const send = { taskId: 'direct-0a1b2c3d', session: 'session-aaaaaaaa-1', sender: 'dsh/aaaaaaaa', address: 'dsh/canvas/far@abcd1234', text: '把文档补上' }
@@ -90,5 +90,12 @@ describe('the team tab\'s sends', () => {
     expect([kept().length, kept()[0], kept().includes('direct-7')]).toEqual([50, 'direct-0', false])
     s.register({ ...send, taskId: 'direct-51' })
     expect([kept().length, kept()[0], kept().at(-1)]).toEqual([50, 'direct-1', 'direct-51'])
+    // What was said to several of a team takes no place from these, and the other way round.
+    for (let i = 0; i < 513; i++) s.register({ ...send, session: TO_SEVERAL, taskId: `said-${String(i)}` })
+    expect([kept().length, s.of(TO_SEVERAL).length, s.of(TO_SEVERAL).at(-1)!.taskId]).toEqual([50, 512, 'said-1'])
+  })
+  it('takes the answer to what was said to several, and keeps none of its words, for three days', () => {
+    let now = 1_000; const s = new SidebarSends(undefined, () => now); s.register({ ...send, session: TO_SEVERAL, taskId: 'said-1' }); expect(s.take(send.sender, '[A2A receipt] task said-1 forty', 'x', true)).toBe(true); expect(s.of(TO_SEVERAL)).toMatchObject([{ ended: true, returns: [] }])
+    now += 73 * 3_600_000; s.register({ ...send, taskId: 'direct-1' }); expect(s.of(TO_SEVERAL)).toEqual([])
   })
 })

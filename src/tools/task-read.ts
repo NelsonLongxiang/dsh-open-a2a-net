@@ -15,7 +15,7 @@ type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string
 export interface TaskReadDeps {
   readonly ctx: Context
   readonly taskBodies: Pick<TaskBodies, 'read'>
-  readonly markConsumed: (taskId: string) => void
+  readonly markConsumed: (taskId: string, by: string) => void
   readonly alias?: DescriptionAlias
 }
 
@@ -54,7 +54,7 @@ export function registerTaskRead(d: TaskReadDeps): void {
           next: 'call a2a_tasks to list task ids delivered to this session (kept for 72 hours) and pass a matching task_id',
         }
       }
-      d.markConsumed(taskId)
+      d.markConsumed(taskId, me)
       return { ok: true, task_id: body.taskId, from: body.from, received_at: new Date(body.at).toISOString(), text: body.text, ...(body.truncated ? { truncated: true } : {}) }
     },
   } as never))

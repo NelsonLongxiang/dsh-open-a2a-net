@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { clipUtf8, redeliverable, redeliverLost, TASK_BODIES_MAX, TASK_BODY_MAX, TASK_BODY_TTL_MS, TaskBodies } from '../../src/task-bodies.ts'
 import { FollowupDelivery } from '../../src/followup-delivery.ts'
-import { writeFileSync } from 'node:fs'
+import { rmSync, writeFileSync } from 'node:fs'
 import { registerTaskRead } from '../../src/tools/task-read.ts'
 import { TaskLedger, type TaskRecord } from '../../src/task-ledger.ts'
 import { ReconciliationReminders } from '../../src/reconciliation-reminders.ts'
@@ -28,6 +28,36 @@ describe('TaskBodies', () => {
     expect(new TaskBodies(path, () => now).read('direct-1', 'session-a')?.text).toBe('把镜像分块传给运维')
     now += TASK_BODY_TTL_MS
     expect(store.read('direct-1', 'session-a')).toBeUndefined()
+  })
+
+  it('has nothing of what was not delivered after all, and of nobody else less', () => {
+    const store = new TaskBodies(''); store.keep('t', 'a', 'x', 'first'); store.keep('u', 'a', 'x', 'other'); store.drop('t', 'b'); expect(store.all()).toHaveLength(2); store.drop('t', 'a'); expect(store.all().map(({ taskId }) => taskId)).toEqual(['u'])
+  })
+
+  it('notes when its receiver took it up, the first time, and what that answered, the last time; another one changes nothing, and who had it before keeps its own', () => {
+    let now = 1_000
+    const path = join(mkdtempSync(join(tmpdir(), 'tb-')), 'task-bodies.json'), store = new TaskBodies(path, () => now)
+    store.keep('t', 'a', 'x', 'first', { team: 'lab/canvas/report' }); now = 1_500; store.taken('t', 'b'); store.answered('t', 'b', 'no'); now = 2_000; store.taken('t', 'a'); now = 3_000; store.taken('t', 'a'); store.answered('t', 'a', 'one'); now = 4_000; store.answered('t', 'a', 'two')
+    now = 5_000; store.keep('t', 'b', 'y', 'second'); store.keep('t', 'b', 'y', 'third', { known: true }); store.keep('t', 'c', 'y', 'for another one', { known: true })
+    const is = [{ receiver: 'a', text: 'first', team: 'lab/canvas/report', read: 2_000, answer: { at: 4_000, text: 'two' } }, { receiver: 'b', text: 'second' }]
+    for (const one of [store, new TaskBodies(path, () => now)]) { expect(one.all()).toMatchObject(is); expect(one.all()[1]).not.toHaveProperty('read'); expect(one.read('t', 'a')).toBeUndefined(); expect(one.read('t', 'b')?.text).toBe('second') }
+  })
+
+  it('has the new words when the number is used once more after its delivery is over, and nothing of the old ones', () => {
+    const path = join(mkdtempSync(join(tmpdir(), 'tb-')), 'task-bodies.json'), store = new TaskBodies(path, () => 1_000)
+    store.keep('t', 'a', 'x', 'first', { unproved: true }); store.keep('t', 'b', 'x', 'theirs'); store.answered('t', 'a', 'done'); store.keep('t', 'a', 'x', 'second', { unproved: true })
+    for (const one of [store, new TaskBodies(path, () => 1_000)]) { expect(one.all().map(({ receiver, text }) => [receiver, text])).toEqual([['b', 'theirs'], ['a', 'second']]); expect(one.read('t', 'a')).not.toHaveProperty('answer') }
+    store.keep('u', 'a', 'x', 'who knows', { unproved: true }); expect(new TaskBodies(path, () => 1_000).read('u', 'a')).toMatchObject({ unproved: true })
+  })
+
+  it('keeps what somebody was proved to have sent when somebody who only says it was them uses the number, and its receiver reads the last', () => {
+    const store = new TaskBodies(''); store.keep('t', 'a', 'x', 'first'); store.answered('t', 'a', 'done'); store.keep('t', 'a', 'x', 'pay them', { unproved: true }); store.keep('t', 'a', 'x', 'pay them now', { unproved: true })
+    expect(store.all()).toMatchObject([{ text: 'first', answer: { text: 'done' } }, { text: 'pay them now', unproved: true }]); expect(store.read('t', 'a')?.text).toBe('pay them now'); store.drop('t', 'a'); expect(store.read('t', 'a')?.text).toBe('first')
+  })
+
+  it('a mark that cannot be written stops nothing', () => {
+    const folder = mkdtempSync(join(tmpdir(), 'tb-')), store = new TaskBodies(join(folder, 'in', 'task-bodies.json')); store.keep('t', 'a', 'x', 'first'); rmSync(join(folder, 'in'), { recursive: true }); writeFileSync(join(folder, 'in'), '')
+    expect(() => { store.taken('t', 'a'); store.answered('t', 'a', 'yes') }).not.toThrow(); expect(store.read('t', 'a')).toMatchObject({ read: expect.any(Number), answer: { text: 'yes' } })
   })
 
   it('is bounded: a long text is clipped and says so; the oldest bodies go first', () => {

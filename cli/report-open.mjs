@@ -111,7 +111,7 @@ export function heldSessionRow(home, session, acp, heldRowFn) {
   return {
     ...base,
     say: true,
-    ways: { steer: 'no-entry', queue: true, stop: true, recall: true },
+    ways: { steer: 'no-entry', queue: true, stop: true, recall: true, asks: true },
     ...(waiting.length > 0 ? { waiting } : {}),
     ...(working && session.activeAt !== undefined ? { activeAt: session.activeAt } : {}),
     ...(session.failed !== undefined ? { failed: session.failed } : {}),
