@@ -78,6 +78,8 @@ export function heldWindowQueue(folder, log, deps) {
 
   /** The agent whose words an entry holds; undefined for the owner's. */
   const agentOf = ({ speaker }) => speaker?.kind === 'agent' ? speaker.id : undefined
+  /** Whether an agent said it under an opening that stands no more. */
+  const isOver = entry => agentOf(entry) !== undefined && opened(entry) === undefined
   /** Of an entry that has no words any more: whose it was, when that is an agent. */
   const whose = entry => agentOf(entry) === undefined ? {} : { speaker: entry.speaker, opened: entry.opened }
   /** When it was sent, how long its session's log was then, and the number of its words there: that is enough to look for it, without the words. What never set out (a picture of it is gone) has none of it. */
@@ -242,6 +244,8 @@ export function heldWindowQueue(folder, log, deps) {
     return true
   }
   const setWhy = (entry, why) => { if (waitsFor(entry, why)) persist() }
+  /** What kept one out of the window is in the way of each that could have gone in there instead. */
+  const allWait = (head, others, why) => { for (const entry of [head, ...others]) if (items.includes(entry) && (entry === head || (browserOk(head) && browserOk(entry)))) setWhy(entry, why) }
 
   const removeAt = idx => {
     const [removed] = items.splice(idx, 1)
@@ -298,14 +302,14 @@ export function heldWindowQueue(folder, log, deps) {
     return lost === undefined ? [[said, done]] : []
   })
   /**
-   * Takes back all that an agent said to a session and is not in there yet; what did not arrive is not told of any more.
+   * Takes back all that an agent said to a session before that was closed to it, or opened anew, and is not in there yet; what did not arrive is not told of any more.
    * @returns of each that waited its number, and whether it came back: not one that was on its way already.
    */
-  const takeOut = (session, agent) => takeBack(items.filter(e => e.session === session && agentOf(e) === agent))
+  const takeOut = (session, agent) => takeBack(items.filter(e => e.session === session && agentOf(e) === agent && isOver(e)))
 
   /** The browser that lets it in: the one it came from, or the one its session was opened to the agent from. */
   const browserOk = entry => letIn.knows((agentOf(entry) === undefined ? entry : opened(entry))?.browser, entry.atConsole === true ? true : { dest: entry.session.startsWith('pi-web:') ? 'pi-web' : 'window' })
-  const flushOne = (session, head) => {
+  const flushOne = (session, [head, ...others]) => {
     flushing.add(session)
     let done
     const flight = new Promise(go => { done = go })
@@ -346,7 +350,8 @@ export function heldWindowQueue(folder, log, deps) {
         if (idx >= 0 && items[idx] === head) {
           const hadTyping = head.typing !== undefined
           delete head.typing
-          if (waitsFor(head, res?.hold ?? 'busy') || hadTyping) persist()
+          if (hadTyping) persist()
+          allWait(head, others, res?.hold ?? 'busy')
         }
         done('held')
       } catch (error) {
@@ -360,7 +365,7 @@ export function heldWindowQueue(folder, log, deps) {
             changed()
           } else {
             // Its window could not be looked at.
-            setWhy(head, 'access')
+            allWait(head, others, 'access')
             done('held')
           }
         } else {
@@ -378,7 +383,7 @@ export function heldWindowQueue(folder, log, deps) {
   const look = rows => {
     sweep()
     lookAgain()
-    takeBack(items.filter(e => agentOf(e) !== undefined && !inFlight.has(e.said) && opened(e) === undefined))
+    takeBack(items.filter(isOver))
     justFlushed.clear()
     const byId = new Map((rows ?? []).map(r => [r.id, r]))
     /** Why words may not go to a session now, as its row stands. */
@@ -396,8 +401,8 @@ export function heldWindowQueue(folder, log, deps) {
     for (const session of new Set(items.filter(e => e.lost === undefined).map(e => e.session))) {
       if (flushing.has(session)) continue
       // One with each report: what keeps it out of the window at that moment lets none of the others pass it.
-      const [head] = firsts(session).filter(entry => { const why = barred(entry, byId.get(session)); if (why !== undefined) setWhy(entry, why); return why === undefined })
-      if (head !== undefined) started.push(flushOne(session, head))
+      const free = firsts(session).filter(entry => { const why = barred(entry, byId.get(session)); if (why !== undefined) setWhy(entry, why); return why === undefined })
+      if (free.length > 0) started.push(flushOne(session, free))
     }
     return started
   }

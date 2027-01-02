@@ -251,7 +251,8 @@ function typed(text, tty) {
     else { mkdirSync(dirname(d.pbtxt), { recursive: true }); writeFileSync(d.pbtxt, 'title: ' + JSON.stringify(nextName) + '\\n') }
     return
   }
-  const heard = words || d.stands
+  // Claude Code writes them down without some signs that do not show, and a letter and its mark as one.
+  const said = words || d.stands, heard = claude ? said.replace(/[\\u200b\\ufe0f]/g, '').normalize('NFC') : said
   const works = () => { if (claude) write(d.file, { ...JSON.parse(readFileSync(d.file, 'utf8')), status: 'busy', statusUpdatedAt: Date.now() }); log(claude ? { type: 'user', message: { content: heard }, origin: { kind: 'human' }, promptSource: 'typed' } : { type: 'USER_INPUT', step_index: 0, content: heard }) }
   const waits = () => { log({ type: 'queue-operation', operation: 'enqueue', content: heard }) }, once = d.takes === 'box once' && words === '' && enter
   if (d.takes === 'works' || (once && !claude)) works()

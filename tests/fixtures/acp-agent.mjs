@@ -337,6 +337,7 @@ async function handlePrompt(reqId, params) {
     if (!cancelled && !text.includes('[[chunks]]') && !burstMatch) {
       send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', messageId: `msg_${++msgCounter}`, content: { type: 'text', text: `reply:${text}` } } } })
     }
+    record('turn-done', { sid, text, cancelled, stopReason, model: currentModel, effort: currentEffort })
     if (profile === 'agy' || profile === 'claude-code') {
       reply(reqId, { stopReason, usage: { inputTokens: 10, outputTokens: cancelled ? 0 : 4, totalTokens: 14 } })
       if (profile === 'claude-code' && titleUpdate && !cancelled) {
@@ -347,7 +348,6 @@ async function handlePrompt(reqId, params) {
     } else {
       reply(reqId, { stopReason, model: currentModel, effort: currentEffort })
     }
-    record('turn-done', { sid, text, cancelled, stopReason, model: currentModel, effort: currentEffort })
     if (text.includes('[[ask-after]]')) askOutsideTurn(sid)
   } finally {
     activeTurns.delete(sid)

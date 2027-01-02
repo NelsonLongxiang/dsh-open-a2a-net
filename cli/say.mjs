@@ -71,14 +71,16 @@ const ASIDE = home => { try { return /"ctrl\+s"/i.test(readFileSync(join(home, '
 const wordsIn = row => { const { content } = row.message ?? row; return typeof content === 'string' ? content : (Array.isArray(content) ? content : []).map(part => part?.text ?? '').join('') }
 /**
  * Of each program: how words go in, and what puts aside what is half typed; `stopped`, whether a row of its log says that its user ended the turn: `command` when what
- * it ran ended with it; and `begins`, whether one has its user's next words.
+ * it ran ended with it; `begins`, whether one has its user's next words; and `unnamed`, an agent's words so that they name no file: one that is named with `@` goes before the
+ * model without a question, wherever it lies. Claude Code takes an `@` for that at the beginning, behind a gap, also one that does not show, and behind some signs of Chinese, and
+ * never behind a sign of ASCII. When Antigravity's CLI does is not known.
  */
 const PROGRAMS = {
   'claude-code': {
-    typed: inPieces, aside: ASIDE, begins: row => row.type === 'user',
+    typed: inPieces, aside: ASIDE, begins: row => row.type === 'user', unnamed: text => text.replace(/(?<![!-~])@/g, '\\@'),
     stopped: row => { const [all, tool] = row.type === 'user' ? /^\[Request interrupted by user( for tool use)?\]/.exec(wordsIn(row)) ?? [] : []; return tool === undefined ? all && 'turn' : 'command' },
   },
-  antigravity: { typed: agyPasted, aside: () => '', begins: row => row.type === 'USER_INPUT', stopped: row => row.status === 'CANCELED' ? 'command' : undefined },
+  antigravity: { typed: agyPasted, aside: () => '', begins: row => row.type === 'USER_INPUT', unnamed: text => text.replaceAll('@', '＠'), stopped: row => row.status === 'CANCELED' ? 'command' : undefined },
 }
 /**
  * Escape as a terminal of today writes it. The Mac's Terminal can only be given a line with Enter at its end, and Escape as one byte would make another key of the
@@ -175,7 +177,7 @@ export function typeIn(boxOf, window, harness, words, aside) {
 }
 /** One more Enter, where what was typed still stands in the box: anything else that is shown there would take it for an answer. @returns whether it was pressed. */
 export function enterIn(boxOf, window, harness, end) {
-  const box = boxOf(harness, window.screen()), stands = box !== undefined && box.text.replace(/\s+/g, '').includes(end)
+  const box = boxOf(harness, window.screen()), stands = box !== undefined && box.text.normalize('NFC').replace(/[\s\p{Default_Ignorable_Code_Point}]+/gu, '').includes(end)
   if (stands) window.type('')
   return stands
 }
@@ -360,7 +362,7 @@ function consoleWindow({ pid }, at, not) {
 
 // ── Whether the session took them ──
 
-const bare = text => String(text).replace(/\s+/g, '')
+const bare = text => asLogged(String(text)).replace(/\s+/g, '')
 /** What stands for the words of one saying in the notes, and for which pictures came with them. */
 const numberOf = (session, text) => createHash('sha256').update(`${session}\n${text}`).digest('hex')
 /** Who speaks when the home is of a release that does not say it: nobody else's words come here. */
@@ -485,6 +487,8 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), let
   const recallKey = (session, said, by, agent = '') => `${session}\0${said}\0${typeof by === 'string' ? by : ''}\0${agent}`
   /** The agent whose words a note or an entry is about; undefined for the owner's. */
   const agentOf = one => one?.speaker?.kind === 'agent' ? one.speaker.id : undefined
+  /** Whether an agent said this under an opening that stands no more. */
+  const isOver = one => agentOf(one) !== undefined && lets?.one(one.session, agentOf(one), one.by, one.opened) === undefined
   const remember = (row, answer = row.delivered !== undefined ? { delivered: row.delivered, ...(row.until !== undefined ? { until: row.until } : {}) } : row.code !== undefined ? { code: row.code, why: row.why } : {}, atMs) => {
     outcomes.delete(row.request_id); outcomes.set(row.request_id, { ...row, answer })
     if (Number.isSafeInteger(atMs) && atMs > 0) saidAt.set(row.request_id, atMs)
@@ -949,7 +953,8 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), let
       // The lines that this program puts there itself it takes from no agent, whatever stands around them.
       const own = plain(String(said).split(/\r\n?|[\n\v\f\u0085\u2028\u2029]/).filter(line => ![FROM_PAGE, AGENT_ENDS].map(readable).includes(readable(line))).join('\n'))
       if (/^[/!]/.test(own)) return { code: 'command' }
-      text = own === '' ? '' : `${agentLead(its.name)}\n\n${own}`
+      const all = `${agentLead(its.name)}\n\n${own}`
+      text = own === '' ? '' : PROGRAMS[session.split(':')[0]]?.unnamed(all) ?? all
     }
     const words = numberOf(session, [text, ...images.map(({ image }) => image)].join('\0')), earlier = outcomes.get(id)
     if (earlier !== undefined) return earlier.words === words ? { ...await earlier.answer, replayed: true } : { code: 'request-id-conflict' }
@@ -1166,27 +1171,26 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), let
   /** What is seen not to stand in Codex' own line any more: it has been read, or was taken out there. */
   const leftLine = new Set()
   /**
-   * Takes what agents said to sessions that are closed to them by now out of Codex' own line, and out of that of the sessions that were opened from the page.
+   * Takes what agents said under an opening that stands no more out of Codex' own line, and out of that of the sessions that were opened from the page.
    * @param which - of which session and agent, when not of all.
-   * @param tells - is told of each that stands there, or of which nobody can tell, and once more with `true` when it came back.
+   * @param tells - is told of each that stands there, or of which nobody can tell.
    */
   const outOfLine = async (which = () => true, tells = () => undefined) => {
     const cameOut = (said, session, agent) => { write({ do: 'recall', session, said, agent, ok: true, recalled: true }); markRecalled(said, session, undefined, agent) }
-    for (const { session, said, agent } of acp?.()?.takeClosed() ?? []) { cameOut(said, session, agent); if (which(session, agent)) tells(said, true) }
+    for (const { session, said, agent } of acp?.()?.takeClosed() ?? []) { cameOut(said, session, agent); if (which(session, agent)) tells(said) }
     const its = new Map()
     for (const [said, one] of outcomes) {
       const agent = agentOf(one)
-      if (agent === undefined || typeof one.queue_id !== 'string' || one.recalled === true || one.place !== undefined || leftLine.has(said) || !which(one.session, agent) || lets?.one(one.session, agent, one.by, one.opened) !== undefined) continue
+      if (!isOver(one) || typeof one.queue_id !== 'string' || one.recalled === true || one.place !== undefined || leftLine.has(said) || !which(one.session, agent)) continue
       its.set(one.session, [...its.get(one.session) ?? [], [said, one.queue_id, agent]])
     }
     await Promise.all([...its].map(async ([session, all]) => {
       const route = native?.(session), there = await route?.listQueue?.().catch(() => undefined)
       for (const [said, queued, agent] of all) {
         if (there !== undefined && !there.includes(queued)) { leftLine.add(said); continue }
-        tells(said, false)
+        tells(said)
         const out = await route?.recall?.(queued).catch(() => undefined)
         if (out?.recalled === true) cameOut(said, session, agent)
-        if (outcomes.get(said)?.recalled === true) tells(said, true)
       }
     }))
   }
@@ -1198,34 +1202,33 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), let
     return out
   }
   /**
-   * Closes a session to an agent, and takes back what it said there and the session does not have yet. One that the owner opened again after `before` stays as it is.
+   * Takes back what an agent said to a session before that was closed to it, or opened anew, and the session does not have yet.
    * @returns the numbers of what came `back`, and of what was on its way in already, is not seen to have been read, or nobody can tell of: `going`.
    */
-  const shut = async (session, agent, before) => {
-    const back = new Set(), going = new Set()
-    if (lets === undefined || lets.close(session, agent, before)) return { back: [], going: [] }
-    const isIts = (at, whose) => at === session && whose === agent, mine = () => [...outcomes].filter(([, one]) => isIts(one.session, agentOf(one)))
+  const unsay = async (session, agent) => {
+    const its = new Set(), isIts = (at, whose) => at === session && whose === agent, mine = () => [...outcomes].filter(([, one]) => isIts(one.session, agentOf(one)) && isOver(one))
+    /** Also when somebody else took it back: this may be asked twice, and with each report what was said under an opening that is over comes back by itself. */
+    const isBack = said => outcomes.get(said)?.recalled === true || recalledOutside.has(recallKey(session, said, undefined, agent))
     /** Also what has gone out since the session was last at rest, and stands in no log yet. */
     const told = () => {
       follow(session)
-      for (const [said, { recalled, place, out }] of mine()) if (recalled !== true && place === undefined && out?.at > (rested.get(session) ?? 0)) going.add(said)
-      return { back: [...back], going: [...going].filter(said => !back.has(said)) }
+      for (const [said, { recalled, place, out }] of mine()) if (recalled !== true && place === undefined && out?.at > (rested.get(session) ?? 0)) its.add(said)
+      return { back: [...its].filter(isBack), going: [...its].filter(said => !isBack(said)) }
     }
-    const isBack = said => { back.add(said); markRecalled(said, session, undefined, agent) }
-    const takeBack = () => Promise.all([...heldQueue.takeOut(session, agent).map(async ([said, done]) => { going.add(said); if (await done) isBack(said) }), outOfLine(isIts, (said, isOut) => { if (isOut) isBack(said); else going.add(said) })])
+    const takeBack = () => Promise.all([...heldQueue.takeOut(session, agent).map(async ([said, done]) => { its.add(said); if (await done) markRecalled(said, session, undefined, agent) }), outOfLine(isIts, said => { its.add(said) })])
     const all = async () => {
       const under = mine().filter(([, { answer }]) => answer instanceof Promise)
-      for (const [said] of under) going.add(said)
+      for (const [said] of under) its.add(said)
       await takeBack()
       if (under.length === 0) return
       // One that came too late was refused before a key was pressed, and there is no note of it any more; what went into a line on its way comes out of that now.
-      await Promise.all(under.map(async ([said, { answer }]) => { await answer.catch(() => undefined); if (!outcomes.has(said)) going.delete(said) }))
+      await Promise.all(under.map(async ([said, { answer }]) => { await answer.catch(() => undefined); if (!outcomes.has(said)) its.delete(said) }))
       await takeBack()
     }
     await Promise.race([all().catch(error => { log(`what ${session} has of an agent's words could not all be taken back: ${error instanceof Error ? error.message : String(error)}`) }), pause(SHUT_MS)])
     return told()
   }
-  return Object.assign(say, { whose, numbered, settle, handed, stop, rename, answer, pick, placeOf, queuedIds, lookupQueued, markRecalled, wasRecalled, wasReadAfter, heldQueued, heldStuck, hasHeld, flushHeld, recallHeld, shut, boxGone })
+  return Object.assign(say, { whose, numbered, settle, handed, stop, rename, answer, pick, placeOf, queuedIds, lookupQueued, markRecalled, wasRecalled, wasReadAfter, heldQueued, heldStuck, hasHeld, flushHeld, recallHeld, unsay, boxGone })
 }
 
 /** The box on this machine's screen that lets a browser in: true, false, or undefined when nobody pressed anything. Enter presses none of its buttons: somebody may be typing when it comes up. */

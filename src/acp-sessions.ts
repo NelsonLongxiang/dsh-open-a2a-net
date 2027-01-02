@@ -460,7 +460,8 @@ export class AcpSessions {
     this.notEnded()
     const rec = this.requireRecord(id), live = this.liveFor(id)
     if (this.windowsFind(rec)) { this.reconcileNativeWindows(); this.notInWindow(id, rec.harness) }
-    if (more.agent !== undefined && rec.waits.filter(word => word.agent?.id === more.agent?.id).length >= MOST_OF_AGENT) throw new AcpRefusal('queue-full', `Too many words of that agent wait already: ${id}`)
+    // Those that were stopped wait for this very word.
+    if (more.agent !== undefined && rec.waits.filter(word => word.agent?.id === more.agent?.id && word.stopped !== true).length >= MOST_OF_AGENT) throw new AcpRefusal('queue-full', `Too many words of that agent wait already: ${id}`)
     const entry: AcpWait = { key: randomUUID(), text, at: this.now(), ...more, ...(images.length === 0 ? {} : { images: images.map(({ path, type }) => ({ path, type })) }) }
     rec.stoppedByHuman = undefined
     for (const word of rec.waits) if (more.agent === undefined || word.agent?.id === more.agent.id) word.stopped = undefined
