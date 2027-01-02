@@ -27,7 +27,7 @@ import { execFileSync } from 'node:child_process'
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
-import { harnessesIn, harnessId, HARNESS_IDS } from './harness.mjs'
+import { harnessesIn, harnessId, HARNESS_IDS, sessionIn } from './harness.mjs'
 
 // The identity home: A2A_CLI_HOME overrides the base directory (the
 // testability anchor — os.homedir() reads USERPROFILE on Windows, so a
@@ -2525,7 +2525,7 @@ async function publishDeposit({ renew = false } = {}) {
   const declared = kept !== undefined && Array.isArray(kept.declare)
     ? kept.declare.filter(name => DECLARABLE.includes(name))
     : [...(flag('--declare') ?? process.env.A2A_DECLARE ?? '').split(','), ...(has('--pi-seat') ? ['piSeat'] : [])].map(name => name.trim()).filter(name => DECLARABLE.includes(name))
-  const owes = kept !== undefined ? kept.owes === true : has('--owes')
+  const owes = typeof kept?.owes === 'boolean' ? kept.owes : has('--owes')
   // A Pi seat is Pi's; else `--harness` decides. Without it the identity goes on saying what it said; one that never did, made
   // by an older client, takes it from the shell. A renewal only says it again: another's session may be running it.
   const named = harnessNamed(flag('--harness'), '--harness')
@@ -2535,15 +2535,18 @@ async function publishDeposit({ renew = false } = {}) {
   else if (named !== undefined && named !== harness) console.error(`[publish] a Pi seat runs in pi: --harness ${named} is left out; an identity that is no Pi seat is published without --pi-seat`)
   else if (harness !== id.harness) console.error(`[publish] this identity says from now on that it runs in ${harness}; if that is wrong: a2a-net publish --harness <id>`)
   else if (named === undefined && shell !== undefined && shell !== harness) console.error(`[publish] this identity says it runs in ${harness}, and this shell is ${shell}'s; if that is where it runs: a2a-net publish --harness ${shell}`)
-  if (!renew || harness !== id.harness) {
-    const published = renew ? id.published : { declare: [...new Set(declared)], owes }
+  // Which session it speaks for: the one whose shell this is. A renewal from elsewhere says again what was said last.
+  const session = sessionIn(harness, process.env) ?? (renew ? id.published?.session : undefined)
+  if (!renew || harness !== id.harness || session !== id.published?.session) {
+    const published = { ...(renew ? kept : { declare: [...new Set(declared)], owes }), ...(session !== undefined ? { session } : {}) }
     try { writeFileSync(IDENTITY, JSON.stringify({ ...id, harness, published }, null, 2), { mode: 0o600 }) } catch { /* the card still goes out; a later renewal then falls back to its own flags */ }
   }
   const capabilities = { route: true, async: true, ...(harness !== undefined ? { harness } : {}), ...(owes ? { owes: true } : {}), ...Object.fromEntries(declared.map(name => [name, true])) }
   const card = signCard({ name: id.name, session: `cli-${id.name}`, team: id.handle, capabilities, expiresAt: Date.now() + 2 * 24 * 60 * 60 * 1000 }, privateKey)
   const ts = Date.now()
-  const sig = edSign(null, Buffer.from(JSON.stringify(['a2a-cli-publish', id.handle, ts])), privateKey).toString('base64')
-  return await control({ action: 'publish', card: JSON.stringify(card), ts, sig })
+  const signs = what => edSign(null, Buffer.from(JSON.stringify(what)), privateKey).toString('base64')
+  // Beside the card, not in it: only the home host is told.
+  return await control({ action: 'publish', card: JSON.stringify(card), ts, sig: signs(['a2a-cli-publish', id.handle, ts]), ...(session !== undefined ? { session, session_sig: signs(['a2a-cli-session', id.handle, ts, session]) } : {}) })
 }
 
 async function cmdInbox() {

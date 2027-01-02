@@ -41,6 +41,7 @@ const routes = new Map<string, OwnerAction>([
   ['GET /__dsh_a2a/user/sessions/asked', 'session.report'],
   ['POST /__dsh_a2a/user/sessions/asked', 'session.report'],
   ['GET /__dsh_a2a/user/session', 'session.read'],
+  ['GET /__dsh_a2a/user/teams', 'session.list'],
   ['GET /__dsh_a2a/user/session/templates', 'session.read'],
   ['GET /__dsh_a2a/user/session/files', 'session.files'],
   ['GET /__dsh_a2a/user/session/file', 'session.files'],
