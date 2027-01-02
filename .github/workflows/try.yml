@@ -1,0 +1,28 @@
+# Only on a temporary branch: words typed into the window of the real Claude Code on a real Windows.
+name: try
+on: { push: { branches: ['try/**'] } }
+permissions: { contents: read }
+jobs:
+  window:
+    strategy: { fail-fast: false, matrix: { os: [windows-2022, windows-2025], kind: [conpty, conhost] } }
+    name: ${{ matrix.os }} ${{ matrix.kind }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: 24.22.1 }
+      - run: npm install --no-save --no-audit --no-fund --no-package-lock node-pty@1.1.0 @anthropic-ai/claude-code@2.1.358
+        working-directory: try
+      - shell: pwsh
+        run: |
+          $exe = Get-ChildItem try/node_modules/@anthropic-ai -Recurse -Filter claude.exe | Sort-Object Length -Descending | Select-Object -First 1
+          $env:CLAUDE_EXE = $exe.FullName
+          "$($exe.Length) bytes"; & $exe.FullName --version
+          $wrong = 0
+          foreach ($scenes in 'rename guard goals held stats asks agy boxes closed models agent;suggest'.Split(';')) {
+            node try/whole.mjs ${{ matrix.kind }} $scenes.Split(' ') | Tee-Object -FilePath out.txt
+            if (-not (Select-String -Path out.txt -Pattern '^bad 0$' -Quiet)) { $wrong += 1 }
+          }
+          "in all"; "bad $wrong"; exit $wrong
