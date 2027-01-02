@@ -137,7 +137,8 @@ describe('pages of a session whose log was cut', () => {
     expect(told(walk(log.path, { limit: 3, chars: 4000 }))).toEqual(was)
   })
 
-  it('go as far as the log itself does while what says of the cut cannot be read, and are whole again after that', () => {
+  // On Windows a file is read all the same when its rights are taken away.
+  it.skipIf(process.platform === 'win32')('go as far as the log itself does while what says of the cut cannot be read, and are whole again after that', () => {
     const rows = history(), more = later(), log = session(rows), meta = log.cut('k1').replace('.bak', '.meta.json'), says = readFileSync(meta)
     log.add(more)
     // Half of it is there while it is being copied.
@@ -160,7 +161,7 @@ describe('pages of a session whose log was cut', () => {
     }
   })
 
-  it.each(['is not there', 'is cut short', 'cannot be read'])('say at the cut that there is more when the copy %s, and keep what the log has', how => {
+  it.each(['is not there', 'is cut short', ...(process.platform === 'win32' ? [] : ['cannot be read'])])('say at the cut that there is more when the copy %s, and keep what the log has', how => {
     const rows = history(), log = session(rows), copy = log.cut('k1')
     if (how === 'is not there') rmSync(copy)
     else if (how === 'is cut short') truncateSync(copy, statSync(copy).size - 40)
@@ -174,7 +175,7 @@ describe('pages of a session whose log was cut', () => {
     expect(told(walk(log.path, ALL))).toEqual(told(walk(whole(rows), ALL)))
   })
 
-  it('end where the copy cannot be read on, also when that comes later, and go on by themselves once it can', () => {
+  it.skipIf(process.platform === 'win32')('end where the copy cannot be read on, also when that comes later, and go on by themselves once it can', () => {
     const rows = history(), log = session(rows), copy = log.cut('k1'), page = dshEventsPage(log.path, { limit: 4, chars: 4000 }), bytes = readFileSync(copy), told = `更早的内容在备份里，现在读不到：session-cut-backups/${ID}`
     const older = (): PageEvent[] => walk(log.path, { limit: 4, chars: 4000 }, page.next)
     chmodSync(copy, 0)

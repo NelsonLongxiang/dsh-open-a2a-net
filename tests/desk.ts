@@ -56,8 +56,8 @@ export interface Desk {
   unnamed?: boolean
   /** Its step at hand is done just when that key is pressed: what waits is read, and never stands there as on its way. */
   done?: boolean
-  /** The program that types ends with an error, before it has typed or after it, and quotes what it was given. */
-  breaks: false | 'before' | 'after'
+  /** The program that types ends with an error, before it has typed or after it, and quotes what it was given; `next`: before the key that follows words which stand in the box. */
+  breaks: false | 'before' | 'after' | 'next'
   /** What Antigravity's CLI asks there. */
   asks?: Asks | null
   /**
@@ -185,7 +185,7 @@ else {
       const rows = shown().split('\\n').map(row => row.trimEnd()), box = rows.findLastIndex(row => /^[❯>]/.test(row))
       tell({ got: rows.join('\\n').trimEnd(), at: [box + (d.below ?? 0), d.ahead ? 2 : Math.max(2, rows[box]?.length ?? 0)] })
     }
-    else { if (d.breaks !== 'before') typed(text, d.tty); if (d.breaks) process.exit(1); tell({ got: 'typed' }) }
+    else { const breaks = d.breaks === 'next' ? d.stands ? 'before' : false : d.breaks; if (breaks !== 'before') typed(text, d.tty); if (breaks) process.exit(1); tell({ got: 'typed' }) }
   })
 }`
 /** Put in its place at once, here as in the programs: whoever reads meanwhile reads the old or the new, never half of it. */
