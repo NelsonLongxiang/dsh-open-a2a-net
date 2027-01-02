@@ -6197,7 +6197,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       if (machine === undefined) return undefined
       const sample = statsSampler?.latest()
       if (sample === undefined) return undefined
-      return { id: machine.id, name: machine.name, ...sample.stats }
+      return { id: machine.id, name: machine.name, ...sample.stats, versions: { host: PLUGIN_VERSION } }
     }
     const machineReports = new MachineReports(join(home, 'a2a', 'machine-reports.json'), undefined, id => ownerDelegates.ended(id))
     const teamsNow = async (): Promise<Team[]> => {
