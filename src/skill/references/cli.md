@@ -145,6 +145,21 @@ Canvas rows in `a2a-net teams` carry an owner-qualified id, `<zone>/canvas/<name
 
 `a2a-net task cancel <task_id> [--reason TEXT] [--json]` calls `POST /__dsh_a2a/tasks/cancel` on `--home` to cancel an unsettled outbound A2A task and prints whether it was removed before the target read it (`removed: true`), already running with a stop notice sent (`steered: true`), unreachable at the peer (`unreachable: true`), or already settled / not found.
 
+## Shared Bash terminals
+
+Use a published identity on the team's DSH home. The host owner opts in and names trusted writers.
+The shell runs as that OS user without isolation. Anyone on the team can read its output.
+Keep credentials out of it. Only use a terminal when explicitly requested.
+
+- `a2a-net terminal start --team ZONE/canvas/NAME --folder . [--next HANDLE]` returns an address, epoch and nextSeq. Optionally run initial input with `--stdin` or `--text TEXT`. A sleeping host session returns `unavailable`. Opening a terminal never wakes it. The initial folder becomes `HOME`.
+- `a2a-net terminal read ADDRESS [--offset N] [--count N]` reads up to 200 retained lines, counting back from the newest. Check running, wait, reason and exitCode. A timeout or idle prompt does not prove a command completed.
+- `a2a-net terminal type ADDRESS --epoch N --seq N --stdin [--no-enter] [--next HANDLE]` types the exact bytes as UTF-8 plus Enter unless suppressed. Alternatively supply `--text TEXT` or use `--interrupt` alone for Ctrl-C.
+- The current writer's signed actions on this terminal, including reads, renew its idle interval. Other readers and terminal output do not. After `handIdleMs` (host setting, default 600000 ms), a trusted teammate may take over even if the previous registration is still valid.
+- Read the last screen before `a2a-net terminal take ADDRESS --epoch N`. It returns a fresh screen without interrupting jobs. `screen.programs` reports the last child-process sample (`observed`, `none-observed` or `unknown`). A shell builtin can still be running. Use the new epoch and start at sequence 1. If typing returns `not-your-turn`, check `hand` and `takenAt` (Unix milliseconds) against the ledger.
+- `a2a-net terminal stop ADDRESS` ends that terminal. `a2a-net terminal ledger ADDRESS [--member HANDLE] [--before N] [--limit N]` pages backwards through structured actions. Fetch it only on demand. After `gap`, fill the missing sequence and issue the rejected input with a new UUID. For an unconfirmed `stop`, check cleanup before retrying with a new UUID.
+- Reuse `--request-id UUID` on retries of the same action. Keep epoch and sequence unchanged. For `uncertain` or `no-receipt`, check the screen and ledger before doing more.
+- `a2a-net terminal mcp` serves the same six names over stdio. Use a separate `A2A_CLI_HOME` per actor. Only `read` and `ledger` are read-only. No shell data is forwarded to the hosting member's inbox.
+
 ## Files (#91 file channel)
 
 Files do not go through session messages: use the file channel below, never JPFILE-PART/base64 chunks in `route`. Any JPFILE-PART message is refused with `-32008` / `file-channel-required` and `advice.reason: use-file-channel` carrying the send commands; nothing is delivered.

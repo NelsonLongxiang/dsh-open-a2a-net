@@ -1,4 +1,6 @@
 import { tmpdir } from 'node:os'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { ownerRouteActions } from '../../src/superagent/host/owner-delegate-scope.ts'
 import { join } from 'node:path'
 import { mkdtempSync } from '../temp-dirs.ts'
 import { Context, Service } from '@deepseek-ai/cordis'
@@ -113,6 +115,28 @@ describe('#1450 the declared host policy does not open a face (real server, real
   })
 
   describe('the signed host-to-host faces refuse what they always refused', () => {
+    it('shared terminals have no route by default and never admit control keys or owner delegates alone', async () => {
+      const path = '/a2a/terminal'
+      const dshHome = tmpHome()
+      expect(ownerRouteActions({ method: 'POST', url: path })).toEqual([])
+      const off = await mount({ dshHome })
+      try {
+        expect((await fetch(off.baseUrl + path, { method: 'POST' })).status).toBe(404)
+      } finally { await off.dispose() }
+      mkdirSync(join(dshHome, 'a2a'), { recursive: true })
+      writeFileSync(join(dshHome, 'a2a', 'shared-terminals.json'), '{"on":true}')
+      const node = await mount({ dshHome })
+      try {
+        for (const token of ['', 'delegated']) {
+          const res = await fetch(node.baseUrl + path, {
+            method: 'POST', headers: { 'x-api-key': 'sekrit', ...(token ? { 'x-dsh-owner-delegate': token } : {}) },
+            body: '{}',
+          })
+          expect(res.status).toBe(403)
+          expect(await res.json()).toMatchObject({ ok: false, code: 'untrusted-origin', next: expect.any(String) })
+        }
+      } finally { await node.dispose() }
+    })
     it('/a2a/direct: an unsigned delivery is refused, and nothing is routed', async () => {
       const node = await mount()
       try {
